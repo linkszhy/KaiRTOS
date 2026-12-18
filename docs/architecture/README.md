@@ -1,0 +1,65 @@
+# 架构决策 · 我们到底在做哪一层
+
+[首页](../../README.md) · [公共接口](../../include/kairtos/README.md)
+
+## 推荐的项目介绍
+
+KaiRTOS 是一个运行在 Linux 用户空间的机器人实时控制运行时，集成周期任务调度、带时间戳的数据传递、可替换控制器与硬件抽象接口，用于研究计算时序对闭环控制的影响。
+
+这里的“实时”描述设计目标。当前版本适合做功能验证和测量，尚未建立任何硬实时保证。
+
+| 名词 | 在本项目里的含义 |
+|---|---|
+| Linux 内核 | 实际分配 CPU 执行时间，管理地址空间、系统调用和设备驱动 |
+| 控制运行时 | 一个链接进应用的 C 库。调用者给出时间，库触发相应任务 |
+| 中间件 | 宽泛分类也说得通。当前关键能力是驱动控制循环，首版没有跨进程消息总线或服务发现 |
+| 微内核 | 涉及内核权限、隔离与底层资源管理。本工程只运行在进程内 |
+| RTOS | 借用周期任务、数据缓冲、时钟和错误处置等常见机制。没有独立 RTOS 内核，也没有内置 FreeRTOS |
+| HAL | Hardware Abstraction Layer，硬件抽象层。设备按照约定提供读、写、停用操作 |
+
+## 一次执行的具体关系
+
+```mermaid
+sequenceDiagram
+    participant App as 应用
+    participant Run as C 运行时
+    participant HAL as 仿真设备
+    participant Buf as 历史缓冲
+    participant Ctrl as 控制器
+    App->>Run: kr_step(1040)
+    Run->>HAL: read
+    HAL-->>Run: 1040 ms 观测
+    Run->>Buf: 写入新帧
+    Run->>Buf: 查找不晚于 1000 ms 的帧
+    Buf-->>Run: 1000 ms 观测
+    Run->>Ctrl: compute(观测, 40 ms)
+    Ctrl-->>Run: 请求水平力
+    Run->>Run: 检查有限值和限幅
+    Run->>HAL: write
+    App->>HAL: 推进模型 1 ms
+```
+
+1. [应用入口](../../apps/demo.c) 选择虚拟时间或 Linux 时钟，创建设备、算法和配置。
+2. [闭环](../../runtime/loop/loop.c) 先注册采样，再注册控制。注册顺序保持先读后算。新增调度策略时要维护这项依赖。
+3. [调度器](../../runtime/scheduler/scheduler.c) 只知道时间、周期、回调和上下文。回调耗时过长时，后续任务只能等待。
+4. [控制器](../../controllers/balance/balance.cpp) 看见选中帧及其年龄。仿真真值只能用于评估。
+5. [模拟设备](../../hal/sim/cart.c) 在两次控制之间保持上次施力。停用后拒绝继续读写。
+
+## 两层调度
+
+例程是 Linux 进程中的一个线程。Linux 决定该线程什么时候获得 CPU。线程运行到 kr_tick 时，KaiRTOS 决定这一刻依次调用哪些回调。给回调增加优先级无法自动提升整个线程的 Linux 调度优先级。硬件时间、进程唤醒和虚拟时间要分别记录。
+
+## 设计边界
+
+- 运行时源文件仅依赖标准 C 库和公开头文件。控制器、HAL、时钟由应用组装，运行时可用假设备做单元测试。
+- 编译得到静态库 `build/libkairtos.a`，含调度、缓冲和闭环。Linux 时钟单独链接。各对象由调用方持有，控制路径没有显式堆分配。系统调用、缓存与缺页仍可能影响耗时。
+- 每个 kr_loop 都独占一份历史和调度器。它不是线程安全容器，禁止递归进入回调或在其他线程改写它。
+- 当前闭环和消息面向小车，泛用的是周期调度机制。接轮腿时增加带单位的观测、动作以及对应循环。先有第二个对象再提炼公共部分，避免让一种结构体同时表示牛顿与牛米。
+
+## 两条可以独立演进的路线
+
+**树莓派主线**　Linux 时钟与设备接入 → 记录端到端时间 → 测试过载和数据过期策略 → 在固定工作负载上对照不同算法。
+
+**下位机分支**　先验证离线报文和断联处理。若确需在 MCU 运行独立 RTOS，可用它负责本地快速环和故障保护。上位机和下位机约定一套命令有效期、状态回报和时钟映射，避免两边同时争用执行器。
+
+参考阅读可从 [Linux 调度概览](https://man7.org/linux/man-pages/man7/sched.7.html)、[OSTEP](https://pages.cs.wisc.edu/~remzi/OSTEP/) 和 [seL4 FAQ](https://docs.sel4.systems/projects/sel4/frequently-asked-questions.html) 开始。

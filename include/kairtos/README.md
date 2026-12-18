@@ -1,0 +1,27 @@
+# 接口速查与对象生命周期
+
+[首页](../../README.md) · [分工与首个 PR](../../docs/team/README.md) · 主责 全员
+
+把三份头文件看作三份约定。C++ 使用方通过 extern "C" 共享 C 函数声明，跨边界只传普通结构体、数字和指针。
+
+## 从哪里读
+
+| 头文件 | 主要类型与函数 |
+|---|---|
+| [runtime.h](runtime.h) | kr_scheduler、kr_every、kr_tick、kr_sample、kr_history、kr_at |
+| [control.h](control.h) | kr_cart_io、kr_controller、kr_config、kr_frame、kr_loop |
+| [clock.h](clock.h) | kr_clock_ns、kr_wait_until_ns，单位为纳秒 |
+
+**坐标**　小车位移 x_m 和速度 v_mps 向右为正。摆杆竖直时 pitch_rad 为零，向右倾斜为正，rate_rad_s 是角速度。sampled_ms 为同一运行起点下的毫秒。输出仅表示水平力 N。
+
+**生命周期**　把对象置零，保持设备和控制器上下文有效。kr_init 成功后传入从零开始连续的时刻。运行期间避免复制或移动 kr_loop，因为回调保存了原地址。结束时调用 kr_stop，再释放上下文。初始化失败应由调用者释放自己已持有的资源。
+
+## 动手验证
+
+打开 [假设备测试](../../tests/test_runtime.c)，找到 kr_config 的函数指针，逐个对照类型。返回 int 的公共调用以 0 表示成功。
+
+## 容易踩的坑
+
+模型姿态的弧度、CSV 的度、控制时钟的毫秒和主机计时的纳秒需要显式换算。跨语言函数不能泄漏 C++ 异常。
+
+所有命令从项目根目录执行。
