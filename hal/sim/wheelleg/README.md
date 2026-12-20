@@ -4,7 +4,9 @@
 
 这里把 RC_WheelLeg 的 16 自由度轮腿机器人原样引入 KaiRTOS，并提供独立的 MuJoCo 闭环仿真。机器人的几何、质量、惯量、关节顺序与限位直接来自上游模型文件，不在本仓库重新建模。
 
-![轮腿机器人 MuJoCo 渲染](../../../docs/wheelleg_sim.png)
+![轮腿机器人 MuJoCo 渲染动图](../../../docs/wheelleg_sim.gif)
+
+*动图为 MuJoCo 实际渲染：从默认站姿加速到 `0.20 m/s` 并直行；静态截图见 [wheelleg_sim.png](../../../docs/wheelleg_sim.png)。*
 
 ## 模型文件从哪里来
 

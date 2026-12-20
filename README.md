@@ -2,13 +2,13 @@
 
 **面向机器人控制与计算协同设计的 Linux 用户态实时控制运行时**
 
-[系统架构](docs/architecture/README.md) · [公共接口](include/kairtos/README.md) · [实验手册](docs/experiments/README.md) · [硬件路线](docs/hardware/README.md) · [参与贡献](CONTRIBUTING.md)
+[系统架构](docs/architecture/README.md) · [公共接口](include/kairtos/README.md) · [实验手册](docs/experiments/README.md) · [硬件路线](docs/hardware/README.md) · [轮腿仿真](#轮腿机器人-mujoco-仿真) · [参与贡献](CONTRIBUTING.md)
 
 一个每 5 ms 运行一次的控制器，可能一直在使用 40 ms 前的传感器数据。即使每次计算都按时完成，机器人仍可能因反馈滞后而失去平衡。
 
 KaiRTOS 将周期调度、带时间戳的观测缓冲、控制算法和设备接口集成在同一个控制循环中。每次输出都能追溯到对应的采样时刻、控制器请求值和实际施加值。研究者可以固定模型与控制器，单独改变观测延迟，量化时序变化对闭环性能的影响。
 
-当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**。所有示例均可在普通 Linux 主机上运行，无需机器人硬件。
+当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**，并附带可选的 **16 自由度轮腿机器人 MuJoCo 仿真**。C 示例可在普通 Linux 主机上运行，无需机器人硬件。
 
 ## 系统架构
 
@@ -55,22 +55,31 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 
 ## 轮腿机器人 MuJoCo 仿真
 
-[轮腿仿真目录](hal/sim/wheelleg/README.md) 引入 RC_WheelLeg 的 16 自由度轮腿机器人。模型、17 个 STL 网格和原场景文件从上游训练目录逐字节复制，总质量 `18.0377 kg`；每个文件的 SHA-256 记录在[校验清单](hal/sim/wheelleg/mjcf/MANIFEST.json)。仿真按当前训练/Sim2Sim 契约配置执行器与默认站姿，提供 50 Hz 控制、可选观测延迟、CSV 和 MuJoCo 查看器。
+![RC_WheelLeg 16 自由度轮腿机器人在 MuJoCo 中直线行驶](docs/wheelleg_sim.gif)
 
-```bash
-python3 -m pip install -r hal/sim/wheelleg/requirements.txt
-python3 -m hal.sim.wheelleg --info
-python3 -m hal.sim.wheelleg --seconds 5 --vx 0.2
-python3 -m hal.sim.wheelleg --viewer
-```
+*图为 MuJoCo 实际渲染：机器人从默认站姿加速到 `0.20 m/s` 并直行。*
 
-Windows 下可以直接运行[一键启动脚本](start_wheelleg.ps1)，首次运行会自动创建 `.venv` 并安装依赖，之后直接打开查看器：
+[轮腿仿真模块](hal/sim/wheelleg/README.md) 将 RC_WheelLeg 的 16 自由度机器人接入了 KaiRTOS。机器人没有重新建模：17 个 STL 网格、原始场景与 MJCF 从上游训练目录逐字节复制，总质量 `18.0377 kg`。默认站姿、腿/轮执行器、关节顺序，以及 53 维观测 / 16 维动作契约，都按当前训练与 Sim2Sim 配置加载；每个模型文件的来源和 SHA-256 记录在[校验清单](hal/sim/wheelleg/mjcf/MANIFEST.json)。
+
+仿真是独立于小车 C 闭环的 Python HAL 层：物理步长沿用模型的 `2 ms`，参考控制器以 `50 Hz` 运行，目前可以保持站姿、前进和后退。`--delay-ms` 会按“取不晚于目标时刻的最新帧”的语义延迟观测；`--csv` 逐控制周期记录真实状态、选中观测和轮速目标。查看器里按 `W` / `S` 改变前后速度，按 `R` 重置。
+
+**Windows 一键启动**：首次运行会自动创建项目内的 `.venv` 并安装依赖，之后直接打开查看器。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1
 ```
 
-这是独立于小车 C 闭环的可选 Python 仿真，当前参考控制器只做站立和直线行驶。模型选择与一致性边界见[轮腿仿真说明](hal/sim/wheelleg/README.md)。
+**手动运行或无窗口实验**：
+
+```bash
+python3 -m pip install -r hal/sim/wheelleg/requirements.txt
+python3 -m hal.sim.wheelleg --info
+mkdir -p results
+python3 -m hal.sim.wheelleg --seconds 5 --vx 0.2 --csv results/wheelleg.csv
+python3 -m hal.sim.wheelleg --viewer
+```
+
+当前参考控制器只做站立和直线行驶，不包含转向、trot 或策略权重回放，也尚未接入 C 的 `kr_loop`。模型选择理由、一致性边界和完整测试见[轮腿仿真说明](hal/sim/wheelleg/README.md)。
 
 ## 基准实验 · 观测延迟如何影响平衡
 
