@@ -1,0 +1,6 @@
+# Optional dependencies for the RC_WheelLeg MuJoCo simulation.
+# Tested with MuJoCo 3.3.7 / 3.17.0 and NumPy 2.2.6 / 2.5.5 on Python 3.13.
+# MuJoCo 3.x is required because the 4.x split packages changed installation;
+# the APIs used here are stable.
+mujoco>=3.3,<4
+numpy>=1.26

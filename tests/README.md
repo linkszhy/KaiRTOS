@@ -12,6 +12,8 @@
 | `make all` 后运行 `python3 tests/system_test.py` | [系统测试](system_test.py)，仿真回归、CLI、时间戳、400 个主机样本 |
 | `python3 tests/docs_test.py` | [文档检查](docs_test.py)，项目目录 README、相对链接和代码围栏 |
 | `make check` | 合并运行上面所有检查 |
+| `python3 tests/wheelleg_model_test.py` | [轮腿模型来源与结构测试](wheelleg_model_test.py)，核对哈希、XML、质量、关节与执行器，不需要 MuJoCo |
+| `make wheelleg-check` | 额外运行[轮腿仿真测试](wheelleg_sim_test.py)；缺少可选依赖时打印 SKIP |
 
 文档检查跳过生成目录 build、results、缓存和隐藏目录。不要在临时可见目录放个人数据。
 

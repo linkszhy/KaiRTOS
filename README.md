@@ -53,6 +53,25 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 
 构建产物包括静态库 `build/libkairtos.a`、闭环仿真程序 `build/kairtos` 和主机计时工具 `build/timing`。静态库包含调度、缓冲与控制循环，应用在链接时选择控制器、设备实现和时钟后端。
 
+## 轮腿机器人 MuJoCo 仿真
+
+[轮腿仿真目录](hal/sim/wheelleg/README.md) 引入 RC_WheelLeg 的 16 自由度轮腿机器人。模型、17 个 STL 网格和原场景文件从上游训练目录逐字节复制，总质量 `18.0377 kg`；每个文件的 SHA-256 记录在[校验清单](hal/sim/wheelleg/mjcf/MANIFEST.json)。仿真按当前训练/Sim2Sim 契约配置执行器与默认站姿，提供 50 Hz 控制、可选观测延迟、CSV 和 MuJoCo 查看器。
+
+```bash
+python3 -m pip install -r hal/sim/wheelleg/requirements.txt
+python3 -m hal.sim.wheelleg --info
+python3 -m hal.sim.wheelleg --seconds 5 --vx 0.2
+python3 -m hal.sim.wheelleg --viewer
+```
+
+Windows 下可以直接运行[一键启动脚本](start_wheelleg.ps1)，首次运行会自动创建 `.venv` 并安装依赖，之后直接打开查看器：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1
+```
+
+这是独立于小车 C 闭环的可选 Python 仿真，当前参考控制器只做站立和直线行驶。模型选择与一致性边界见[轮腿仿真说明](hal/sim/wheelleg/README.md)。
+
 ## 基准实验 · 观测延迟如何影响平衡
 
 [小车倒立摆模型](hal/sim/cart.c) 从竖直静止状态开始，在第 1 秒受到 1 rad/s 的角速度扰动。实验保持控制器增益、5 ms 控制周期和 ±20 N 施力上限不变，仅改变观测延迟。倾角绝对值达到 30° 或仿真时间达到 7 秒时停止。
@@ -77,13 +96,13 @@ mkdir -p results
 
 ## 项目状态与路线
 
-KaiRTOS 目前处于软件原型阶段。运行时采用单线程非抢占式调度，依赖 Linux 管理线程、内存和硬件资源，尚无硬实时保证。现有设备接口使用小车水平力，尚未接入轮腿执行器。
+KaiRTOS 目前处于软件原型阶段。运行时采用单线程非抢占式调度，依赖 Linux 管理线程、内存和硬件资源，尚无硬实时保证。现有 C 设备接口仍使用小车水平力；轮腿机器人目前通过独立的 MuJoCo 仿真和 16 维动作契约验证，尚未接入 C 运行时和真机执行器。
 
 后续工作围绕三个可验证的目标展开。
 
 - **调度与控制协同**　引入任务计算开销和截止时间，在相同负载下比较不同调度策略的控制误差与逾期率。
 - **时序回放**　将树莓派上的实测时序映射到仿真的观测到达与动作生效时刻，分别评估感知和执行延迟。
-- **轮腿平台接入**　定义轮轴转矩与关节状态接口，完成 STM32 离线报文验证，再开展板端测试。
+- **轮腿平台接入**　已完成原模型引入与 MuJoCo 仿真；下一步定义轮轴转矩与关节状态的 C 接口，完成 STM32 离线报文验证，再开展板端测试。
 
 ## 参与贡献
 

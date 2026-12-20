@@ -4,6 +4,7 @@ WARN := -Wall -Wextra -Wpedantic -Werror
 CFLAGS ?= -O2 -g
 CXXFLAGS ?= -O2 -g
 B := build
+PYTHON ?= python3
 CORE := $(B)/runtime/scheduler/scheduler.o $(B)/runtime/buffer/history.o $(B)/runtime/loop/loop.o
 LIB := $(B)/libkairtos.a
 CLOCK := $(B)/platform/linux/clock.o
@@ -11,7 +12,7 @@ DEMO := $(B)/apps/demo.o $(B)/hal/sim/cart.o $(B)/controllers/balance/balance.o
 TEST := $(B)/tests/test_runtime.o
 EXTRA := $(CLOCK) $(TEST) $(B)/apps/timing.o
 
-.PHONY: all demo compare timing paced c-test check clean
+.PHONY: all demo compare timing paced c-test check clean wheelleg-sim wheelleg-check
 all: $(B)/kairtos $(B)/timing
 $(B)/%.o: %.c
 	@mkdir -p $(@D)
@@ -40,8 +41,17 @@ timing: $(B)/timing
 check: c-test all
 	python3 tests/system_test.py
 	python3 tests/docs_test.py
+	$(PYTHON) tests/wheelleg_model_test.py
+	$(PYTHON) tests/wheelleg_sim_test.py
 clean:
 	rm -rf build
+
+wheelleg-sim:
+	$(PYTHON) -m hal.sim.wheelleg --viewer
+
+wheelleg-check:
+	$(PYTHON) tests/wheelleg_model_test.py
+	$(PYTHON) tests/wheelleg_sim_test.py
 -include $(CORE:.o=.d) $(DEMO:.o=.d) $(EXTRA:.o=.d)
 
 .PHONY: lesson

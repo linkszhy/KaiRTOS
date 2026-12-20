@@ -1,0 +1,215 @@
+{
+  "schema": 1,
+  "name": "RC_WheelLeg 16-DOF wheeled-legged robot",
+  "upstream_project": "RC_WheelLeg-main",
+  "source_archive": "F:/RC_WheelLeg-main.zip",
+  "source_archive_sha256": "91D1C54BD01AFA742178A61450E28149CD3113824ECB252D1F0391EE8C2C6C9E",
+  "selected_tree": "05_software/train/rc_mjlab/mjcf",
+  "why_selected": "The training-tree MJCF is the current model: its inertial masses total 18.0377 kg and its default Rough stance is hip pitch 0.550 rad / knee -1.125 rad at 0.42 m base height. The sim2real and sim2real_v2 copies still total 12.3 kg and are retained upstream only as older snapshots.",
+  "upstream_paths": {
+    "scene": "RC_WheelLeg-main/05_software/train/rc_mjlab/mjcf/scene.xml",
+    "robot": "RC_WheelLeg-main/05_software/train/rc_mjlab/mjcf/wheelleg.xml",
+    "meshes": "RC_WheelLeg-main/05_software/train/rc_mjlab/mjcf/meshes/",
+    "control_contract": "RC_WheelLeg-main/05_software/train/rc_mjlab/src/robot/robot_cfg.py",
+    "training_sim": "RC_WheelLeg-main/05_software/train/rc_mjlab/src/robot/config/env_cfgs.py",
+    "sim2sim_actuators": "RC_WheelLeg-main/05_software/train/rc_mjlab/sim2sim/interface/mujoco_io.py"
+  },
+  "superseded_copies_not_used": {
+    "05_software/real/sim2real/mjcf/wheelleg.xml": {
+      "sha256": "3EC40FA92EEB1312DA6B19FC49ECD45BAA514224FB9622E846D754B70198FA94",
+      "note": "older 12.3 kg robot; not the training-tree model"
+    },
+    "05_software/real/sim2real_v2/mjcf/wheelleg.xml": {
+      "sha256": "3EC40FA92EEB1312DA6B19FC49ECD45BAA514224FB9622E846D754B70198FA94",
+      "note": "same older 12.3 kg robot as sim2real"
+    }
+  },
+  "files": {
+    "meshes/base_link.STL": {
+      "sha256": "EE38C297A980377433BBCCC7A6B15DA0423D5AF257B0442259188BFCF10463C3",
+      "bytes": 9234084
+    },
+    "meshes/fl_hip_abduction_Link.STL": {
+      "sha256": "CACF68BCDBDC6CCC57A733196C0C504AF1856AC355D4C86DD6D61AD04CB149B3",
+      "bytes": 2250484
+    },
+    "meshes/fl_hip_pitch_Link.STL": {
+      "sha256": "9542DE8940FD1C020E0F00AD6737F9959E30B9E4D7241A158F724CDAB3DC8547",
+      "bytes": 2845184
+    },
+    "meshes/fl_knee_Link.STL": {
+      "sha256": "47D03A66A727A15A7B1BE322AE2B1BAFE0783929670C842F08CF7BC4B5229DCF",
+      "bytes": 2540584
+    },
+    "meshes/fl_wheel_Link.STL": {
+      "sha256": "859808B0688607806C9CBE915120BC08E44FC333E3490802EFE34D1B594E99CE",
+      "bytes": 657984
+    },
+    "meshes/fr_hip_abduction_Link.STL": {
+      "sha256": "454913E088D4141D1F5B5F3EC33A8E909F3E116C0D67D54F759416D0E06F536F",
+      "bytes": 2250484
+    },
+    "meshes/fr_hip_pitch_Link.STL": {
+      "sha256": "ED35F997F51C1C3769989AA02AB9A63941E73A319300C8BC264474B08CE41C73",
+      "bytes": 2845184
+    },
+    "meshes/fr_knee_Link.STL": {
+      "sha256": "F6C19919C45EDFD7D5BCB979C1322A237B9B5B81EFC39DE053D2CE05DB86F1B0",
+      "bytes": 2540584
+    },
+    "meshes/fr_wheel_Link.STL": {
+      "sha256": "7E94E67234D92FC36E0EF75376B3CEEC9978248D4C6529F60F1E3135A8AC38CF",
+      "bytes": 657984
+    },
+    "meshes/rl_hip_abduction_Link.STL": {
+      "sha256": "251F22B32E099BF1383CE2A746BF1FEAC1CA551621309ACA067726BAAC7D2E01",
+      "bytes": 2250484
+    },
+    "meshes/rl_hip_pitch_Link.STL": {
+      "sha256": "56C6883B652C8E81D4EDC4123DF0A765F9EF0BB0122DF9602F57150E0306BBB4",
+      "bytes": 2845184
+    },
+    "meshes/rl_knee_Link.STL": {
+      "sha256": "BCC56A8DE79DC992E497D92AE52995DEA981BBFBBCC9014DF676062F79E86978",
+      "bytes": 2540584
+    },
+    "meshes/rl_wheel_Link.STL": {
+      "sha256": "956B57CC3CBC4CE6E07368C6B97B1241B3C8A8084B5058840D13955FF8F72077",
+      "bytes": 657984
+    },
+    "meshes/rr_hip_abduction_Link.STL": {
+      "sha256": "B29847522892C952F4F066B3E33CB71469609D472546B1F33FB2A5F5C247FA24",
+      "bytes": 2250484
+    },
+    "meshes/rr_hip_pitch_Link.STL": {
+      "sha256": "6E4D64FE360860A74132446D7B1A2D69CA90C71ECB22DB5E4F2497829749BC9A",
+      "bytes": 2845184
+    },
+    "meshes/rr_knee_Link.STL": {
+      "sha256": "615923337BC07031EFEA33484A0CE024447C17153A1402C3F393B1A6FED1442A",
+      "bytes": 2540584
+    },
+    "meshes/rr_wheel_Link.STL": {
+      "sha256": "EA854DCB94944CAD5F0E26DB85048B4CAE65561C6144F01DF5F1BD13BD434FD9",
+      "bytes": 657984
+    },
+    "scene.xml": {
+      "sha256": "70C0EF003855AC69D96779E1D2DCFD361EEC018BD6EF71B6A6BC293876A69458",
+      "bytes": 871
+    },
+    "wheelleg.xml": {
+      "sha256": "C4FC13B28BDC411B6972BF89DE23CA943EE748DC2B82C15BD83CFD3B0507C360",
+      "bytes": 15158
+    }
+  },
+  "compiled_model_facts": {
+    "total_mass_kg": 18.0377,
+    "nq": 23,
+    "nv": 22,
+    "nu": 16,
+    "leg_joint_count": 12,
+    "wheel_joint_count": 4,
+    "free_joint_count": 1,
+    "scene_timestep_s": 0.002
+  },
+  "control_contract": {
+    "python_source_of_truth": "src/robot/robot_cfg.py and src/robot/config/env_cfgs.py",
+    "leg_order": [
+      "fl",
+      "fr",
+      "rl",
+      "rr"
+    ],
+    "leg_joint_order": [
+      "hip_abduction_joint",
+      "hip_pitch_joint",
+      "knee_joint"
+    ],
+    "wheel_joint_order": [
+      "fl",
+      "fr",
+      "rl",
+      "rr"
+    ],
+    "default_leg_position_rad": [
+      0.0,
+      0.55,
+      -1.125,
+      0.0,
+      0.55,
+      -1.125,
+      0.0,
+      0.55,
+      -1.125,
+      0.0,
+      0.55,
+      -1.125
+    ],
+    "default_wheel_velocity_rad_s": [
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "default_base_height_m": 0.42,
+    "control_rate_hz": 50.0,
+    "leg_actuator": {
+      "type": "position",
+      "kp": 50.0,
+      "kd": 1.5,
+      "effort_limit_nm": 17.0
+    },
+    "wheel_actuator": {
+      "type": "velocity",
+      "kd": 1.0,
+      "effort_limit_nm": 17.0
+    },
+    "leg_action_scale_rad": {
+      "hip_abduction": 0.125,
+      "hip_pitch": 0.25,
+      "knee": 0.25
+    },
+    "wheel_action_scale_rad_s": 5.0,
+    "leg_action_cutoff_hz": 5.0,
+    "wheel_action_cutoff_hz": 15.0,
+    "actor_observation_dim": 53,
+    "action_dim": 16,
+    "actor_terms": [
+      {
+        "name": "base_ang_vel",
+        "dim": 3,
+        "scale": 0.25
+      },
+      {
+        "name": "projected_gravity",
+        "dim": 3,
+        "scale": 1.0
+      },
+      {
+        "name": "command",
+        "dim": 3,
+        "scale": 1.0
+      },
+      {
+        "name": "joint_pos_rel",
+        "dim": 12,
+        "scale": 1.0
+      },
+      {
+        "name": "joint_vel",
+        "dim": 12,
+        "scale": 0.05
+      },
+      {
+        "name": "wheel_vel",
+        "dim": 4,
+        "scale": 0.05
+      },
+      {
+        "name": "last_action",
+        "dim": 16,
+        "scale": 1.0
+      }
+    ]
+  }
+}

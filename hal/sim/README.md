@@ -1,6 +1,20 @@
-# 仿真小车设备
+# 仿真设备
 
 [首页](../../README.md) · [分工与首个 PR](../../docs/team/README.md) · 主责 负责人
+
+这里有两个互相独立的仿真设备：小车/倒立摆用于验证 C 运行时的观测延迟链路；轮腿机器人用原始 MuJoCo 模型验证机器人的建模与控制契约。
+
+## 轮腿机器人 MuJoCo 仿真
+
+[hal/sim/wheelleg](wheelleg/README.md) 引入 RC_WheelLeg 的原始 MJCF、STL 与控制参数，文件校验记录在 [MANIFEST.json](wheelleg/mjcf/MANIFEST.json)。它是可选依赖的 Python 仿真，不改变现有 C 运行时，也不替代下面的小车模型。
+
+```bash
+python3 -m pip install -r hal/sim/wheelleg/requirements.txt
+python3 -m hal.sim.wheelleg --seconds 5 --vx 0.2
+python3 -m hal.sim.wheelleg --viewer
+```
+
+## 仿真小车设备
 
 这里把无摩擦小车和点质量倒立摆包装成一个软件设备，控制器可以通过统一接口读取观测并发出施力请求。
 
