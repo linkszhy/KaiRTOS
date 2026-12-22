@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import math
 import os
 import subprocess
 import sys
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,10 +16,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 try:
+    import mujoco
     import numpy as np
+    from hal.sim.wheelleg.constants import MJCF_12DOF_DIR, WHEEL_JOINT_NAMES
     from hal.sim.wheelleg.cpp_controller import CppVelocityController
     from hal.sim.wheelleg.model import WheelLegModel
-    from hal.sim.wheelleg.simulation import SimulationConfig, WheelLegSimulation
+    from hal.sim.wheelleg.simulation import (
+        CSV_COLUMNS,
+        SimulationConfig,
+        WheelLegSimulation,
+        _body_velocity,
+    )
     from hal.sim.wheelleg.unified_controller import UnifiedCppController
 except ImportError as exc:  # pragma: no cover - optional dependency path
     if os.environ.get("KAIRTOS_REQUIRE_SIM_DEPS") == "1":
@@ -191,12 +201,161 @@ def test_dll_load_does_not_block_mujoco_model_reload():
     print("PASS DLL-load + MuJoCo model reload compatibility on this platform")
 
 
+def test_contact_mask_on_raised_platform():
+    """在独立 10 cm 高平台上，四轮支撑必须被识别，不能只看 geom 名为 floor 的接触。"""
+    scene_path = MJCF_12DOF_DIR / "scene.xml"
+    original = scene_path.read_text(encoding="utf-8")
+    platform = (
+        '    <geom name="raised_platform" type="box" pos="0 0 0.05" '
+        'size="2 2 0.05" friction="0.8 0.05 0.01"/>\n'
+    )
+    if "</worldbody>" not in original:
+        raise AssertionError("12-DOF scene is missing worldbody close tag")
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".xml",
+            prefix="_wheelleg_platform_test_", dir=MJCF_12DOF_DIR, delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            stream.write(original.replace("</worldbody>", platform + "  </worldbody>"))
+        model = WheelLegModel(scene_xml=temporary_path, profile="12dof")
+        model.reset()
+        model.data.qpos[model._base_qpos_adr + 2] += 0.10
+        mujoco.mj_forward(model.model, model.data)
+        observation = model.observe()
+        check(observation.wheel_contact_mask == 0b1111,
+              f"10 cm 平台上应检测四轮支撑，实际 mask={observation.wheel_contact_mask:04b}")
+        check(all(abs(float(model.data.actuator_force[
+            model.actuator_ids[name]])) >= 0.0 for name in WHEEL_JOINT_NAMES),
+            "平台接触工况应产生真实执行器力")
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+    print("PASS raised 10 cm platform / four-wheel support mask=1111")
+
+
+def test_per_actuator_torque_saturation_mask():
+    """把四个轮实际 forcerange 限到 ±2 N·m，饱和位图必须反映这四个执行器。"""
+    model = WheelLegModel()
+    for name in WHEEL_JOINT_NAMES:
+        actuator_id = model.actuator_ids[name]
+        model.model.actuator_forcelimited[actuator_id] = 1
+        model.model.actuator_forcerange[actuator_id, :] = [-2.0, 2.0]
+    model.reset()
+    model.set_action([0.0, 0.550, -1.125] * 4, [10.0] * 4)
+    model.step()
+    observation = model.observe()
+    wheel_bits = sum(1 << reference for reference in range(12, 16))
+    check((observation.motor_saturated_mask & wheel_bits) == wheel_bits,
+          "四轮 2 N·m 上限下应置位 wheel bits 12..15，"
+          f"实际 mask=0x{observation.motor_saturated_mask:04x}")
+    actual_wheel_torques = [
+        abs(float(model.data.actuator_force[model.actuator_ids[name]]))
+        for name in WHEEL_JOINT_NAMES
+    ]
+    check(all(abs(value - 2.0) < 1e-6 for value in actual_wheel_torques),
+          f"四轮实际力矩应达到 2 N·m：{actual_wheel_torques}")
+    print("PASS per-actuator torque limit / wheel_mask=1111 at 2 N·m")
+
+
+def test_velocity_log_matches_controller_diagnostic():
+    """俯仰 20° 时 CSV observed_vx 必须取 C++ 诊断的机体系速度，而非偏航投影。"""
+    model = WheelLegModel()
+    observation = model.observe()
+    pitch_rad = math.radians(20.0)
+    half = pitch_rad / 2.0
+    quaternion = np.array([math.cos(half), 0.0, math.sin(half), 0.0])
+    world_velocity = np.array([0.2, 0.0, 0.1])
+    tilted = replace(
+        observation,
+        base_quaternion_wxyz=quaternion,
+        base_linear_velocity_mps=world_velocity,
+        pitch_rad=pitch_rad,
+        roll_rad=0.0,
+        yaw_rad=0.0,
+        age_s=0.04,
+    )
+    controller = UnifiedCppController()
+    controller.linear_velocity_mps = 0.2
+    _, wheel_targets = controller.act(tilted)
+    diagnostics = controller.last_diagnostics
+    body_velocity = _body_velocity(tilted)
+    check(diagnostics is not None and close(body_velocity[0], diagnostics.observed_vx_mps),
+          "Python 真值投影必须与 C++ 状态估计器的机体系 vx 一致")
+    yaw_only = math.cos(0.0) * world_velocity[0] + math.sin(0.0) * world_velocity[1]
+    check(abs(yaw_only - diagnostics.observed_vx_mps) > 0.04,
+          "20° 俯仰下两种速度定义应有可观察差异")
+    simulation = WheelLegSimulation(
+        model=model,
+        controller=controller,
+        config=SimulationConfig(duration_s=0.1),
+    )
+    record = simulation._record(tilted, tilted, wheel_targets, 40.0)
+    check(close(record.observed_vx_mps, diagnostics.observed_vx_mps),
+          "CSV observed_vx_mps 应直接等于控制器诊断")
+    check(close(record.forward_vx_mps, body_velocity[0]), "真值 forward_vx 应为机体系 x 速度")
+    check(close(record.vx_mps, 0.2), "世界系 vx_mps 仍保留")
+    check(close(record.body_vx_mps, body_velocity[0]) and
+          close(record.body_vy_mps, body_velocity[1]) and
+          close(record.body_vz_mps, body_velocity[2]), "CSV 应保留完整体系三分量")
+    for column in ("observed_vx_mps", "vx_mps", "body_vx_mps", "body_vy_mps", "body_vz_mps"):
+        check(column in CSV_COLUMNS and column in record.as_row(), f"CSV 缺少列 {column}")
+    controller.close()
+    print(
+        "PASS velocity definition / world_vx=0.20000, body_vx="
+        f"{diagnostics.observed_vx_mps:.5f}, yaw_only=0.20000, CSV matches diagnostic"
+    )
+
+
+def test_cli_controller_matches_profile_dof():
+    """CLI 的 16-DOF profile 必须创建 dof=16 的统一控制器；12-DOF 同理。"""
+    import hal.sim.wheelleg.__main__ as cli
+    from hal.sim.wheelleg import unified_controller as module
+
+    original = module.UnifiedCppController
+    seen_dofs = []
+
+    class SpyController(original):
+        """记录 CLI 实际传入的 dof，再执行真实 C++ 控制器。"""
+
+        def __init__(self, *args, **kwargs):
+            """保存构造时的 dof 参数并调用真实构造函数。
+
+            参数：
+                *args: 透传给 UnifiedCppController 的位置参数。
+                **kwargs: 透传给 UnifiedCppController 的关键字参数。
+            """
+            seen_dofs.append(kwargs.get("dof"))
+            super().__init__(*args, **kwargs)
+
+    module.UnifiedCppController = SpyController
+    try:
+        for profile, expected_dof in (("16dof_reference", 16), ("12dof", 12)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = cli.main([
+                    "--controller", "unified", "--profile", profile,
+                    "--vx", "0.2", "--seconds", "0.1",
+                ])
+            check(code == 0, f"{profile} CLI 运行失败")
+            check(seen_dofs[-1] == expected_dof,
+                  f"{profile} 应由 dof={expected_dof} 控制器驱动，实际 {seen_dofs[-1]}")
+    finally:
+        module.UnifiedCppController = original
+    check(seen_dofs == [16, 12], f"控制器 DOF 序列不正确：{seen_dofs}")
+    print("PASS CLI profile-to-controller DOF / 16dof_reference -> 16, 12dof -> 12")
+
+
 def main():
     """运行统一 C++ 接口的 Python 适配与真实闭环回归。"""
     test_info_and_equivalence()
     test_invalid_state_and_stale_observation()
     test_real_12dof_closed_loop()
     test_dll_load_does_not_block_mujoco_model_reload()
+    test_contact_mask_on_raised_platform()
+    test_per_actuator_torque_saturation_mask()
+    test_velocity_log_matches_controller_diagnostic()
+    test_cli_controller_matches_profile_dof()
     print("PASS wheelleg 12-DOF unified controller integration")
 
 

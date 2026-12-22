@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <new>
 
@@ -134,6 +135,17 @@ MotionCommand to_cpp_command(
     }
     target.yaw_rate_rad_s = source.yaw_rate_rad_s;
     return target;
+}
+
+/// @brief 检查 C ABI 的 uint32 mode 是否为已定义的 MotionMode 数值。
+/// @param mode 调用者传入的 C 枚举数值。
+/// @return 已知模式返回 ok，未知/高位异常值返回 unsupported_command。
+ControlStatus validate_c_mode(std::uint32_t mode) noexcept {
+    if (mode == static_cast<std::uint32_t>(WHEEL_LEG_CONTROLLER_IDLE) ||
+        mode == static_cast<std::uint32_t>(WHEEL_LEG_CONTROLLER_BODY_VELOCITY)) {
+        return ControlStatus::ok;
+    }
+    return ControlStatus::unsupported_command;
 }
 
 /// 把 C++ RobotAction 复制到 C ABI 输出结构体。
@@ -356,6 +368,10 @@ int wheelleg_controller_update_observation(
         action == nullptr) {
         return WHEEL_LEG_CONTROLLER_INVALID_ARGUMENT;
     }
+    const ControlStatus mode_status = validate_c_mode(command->mode);
+    if (mode_status != ControlStatus::ok) {
+        return static_cast<int>(mode_status);
+    }
     const RobotObservation raw = to_cpp_observation(*observation);
     RobotState state{};
     if (!controller->estimator.estimate(raw, controller->config, now_s, state)) {
@@ -387,6 +403,10 @@ int wheelleg_controller_update(
     if (controller == nullptr || state == nullptr || command == nullptr ||
         action == nullptr) {
         return WHEEL_LEG_CONTROLLER_INVALID_ARGUMENT;
+    }
+    const ControlStatus mode_status = validate_c_mode(command->mode);
+    if (mode_status != ControlStatus::ok) {
+        return static_cast<int>(mode_status);
     }
     return update_from_state(
         *controller,

@@ -32,6 +32,8 @@
 
 统一接口的原生测试会覆盖全局 `operator new` 并统计实时路径分配：直接 `VelocityController::update` 10,000 次和 C ABI `wheelleg_controller_update` 1,000 次都必须为零。Windows 下动态库必须带 `-Wl,--exclude-all-symbols`，防止 MinGW/libstdc++ 静态符号干扰随后加载的 MuJoCo 模型；回归会在加载 DLL 前后各建模一次来抓这个原生兼容问题。
 
+审计回归另外覆盖：C ABI mode=256/257 必须返回 `unsupported_command` 且不写动作；在独立 10 cm 高平台上四轮接触位图仍为 `1111`；将四个轮实际 `forcerange` 改为 ±2 N·m 后饱和位图置位；20° 俯仰下 CSV `observed_vx_mps` 与 C++ 控制器诊断同为 `0.15374 m/s`，世界系 `vx_mps` 仍为 `0.20000 m/s`；CLI `--profile 16dof_reference` 必须创建 dof=16 的统一控制器，`12dof` 创建 dof=12。
+
 Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.venv/pyvenv.cfg`。若 `uv` 把 `home` 指向 `WindowsApps` 下的商店 Python 别名，启动器可能在连续子进程间偶发返回 101（`Unable to create process using ...`）；脚本会把 `home` 改成 `py` 启动器找到的同主次版本稳定安装目录，并用虚拟环境 `python.exe` 探测一次。修复失败会恢复原 `pyvenv.cfg`，运行命令只重试一次 101，不改变测试断言或验收标准。
 
 所有命令从项目根目录执行。

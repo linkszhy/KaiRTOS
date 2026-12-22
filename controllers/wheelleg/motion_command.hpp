@@ -5,8 +5,8 @@
 
 namespace kairtos::wheelleg {
 
-/// 上层运动模式；速度控制器只接受 idle 和 body_velocity。
-enum class MotionMode : std::uint8_t {
+/// 上层运动模式；底层宽度与 C ABI 的 uint32_t 一致，避免高位被截成合法模式。
+enum class MotionMode : std::uint32_t {
     idle = 0,          ///< 无运动请求，速度控制器输出零速/站姿。
     body_velocity = 1,  ///< 机体系速度请求，当前只支持 x 向前速度。
 };

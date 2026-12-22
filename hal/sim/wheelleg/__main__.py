@@ -175,9 +175,17 @@ def main(argv: list[str] | None = None) -> int:
         observation_delay_s=args.delay_ms / 1000.0,
         max_observation_age_s=args.max_age_ms / 1000.0,
     )
+    try:
+        model = WheelLegModel(profile=args.profile)
+    except (ImportError, ValueError) as exc:
+        print(f"wheelleg model error: {exc}", file=sys.stderr)
+        return 2
     if args.controller == "unified":
         try:
-            controller = UnifiedCppController(library_path=args.library)
+            # 控制器拓扑必须跟模型 profile 一致，不能固定用默认 12-DOF。
+            controller = UnifiedCppController(
+                library_path=args.library, dof=model.dof
+            )
             controller.linear_velocity_mps = args.vx
         except (CppControllerLibraryError, ValueError) as exc:
             print(f"wheelleg controller error: {exc}", file=sys.stderr)
@@ -195,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         simulation = WheelLegSimulation(
-            model=WheelLegModel(profile=args.profile),
+            model=model,
             controller=controller,
             config=config,
         )

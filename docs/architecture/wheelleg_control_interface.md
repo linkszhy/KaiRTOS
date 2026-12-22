@@ -89,4 +89,6 @@ class Controller {
 
 原生测试 [wheelleg_controller_architecture_test.cpp](../../tests/wheelleg_controller_architecture_test.cpp) 覆盖：配置/整机质量、惯量、状态估计四元数与速度投影、观测超时/NaN/长度错误、非法与不支持指令、失败不写动作、C ABI、以及用全局 `operator new` 计数确认 10000 次 `VelocityController::update` 和 1000 次 C ABI 更新零堆分配。C ABI 句柄只在 `wheelleg_controller_create` 时分配，`update` 不分配。
 
+C ABI 的 `uint32_t mode` 与 `MotionMode` 都使用 32 位底层类型，桥接层还会先验证数值，因此 256/257 不会被截成 0/1 而误判为 idle/body_velocity。Python 适配层的接地检测按“轮 link 与机器人本体之外的其他 geom 接触”判断，适用于地面、台阶和高台；力矩饱和按每个执行器编译后实际的 `actuator_forcerange` 比较，不用全局 17 N·m 常量。日志的 `observed_vx_mps` 直接取控制器诊断，真值另存机体系 `body_vx/vy/vz` 并保留原世界系 `vx/vy`。
+
 旧版 16-DOF 与新版 12-DOF 的名义 MuJoCo 固定 10 组都通过验收门槛；当前 [12-DOF 基线实验](../experiments/wheelleg_phase1.md) 记录了实际数值。v0.1 原始实验和提交保存在 Git 标签 `wheelleg-v0.1`。

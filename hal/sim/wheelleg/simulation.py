@@ -56,6 +56,10 @@ CSV_COLUMNS = (
     "feedback_rad_s",
     "unsaturated_wheel_rad_s",
     "wheel_saturated",
+    # 真值机体系速度三分量；世界系速度仍保留在前面的 vx_mps/vy_mps 列。
+    "body_vx_mps",
+    "body_vy_mps",
+    "body_vz_mps",
 )
 
 
@@ -91,14 +95,17 @@ class ControlRecord:
     contacts: int                                    # 当前 MuJoCo 接触约束数量。
     tilt_deg: float                                  # 真值合成倾角 hypot(roll, pitch)，单位度。
     # 真值车身前进速度，以及控制器实际看到的延迟车身速度和目标值。
-    forward_vx_mps: float | None = None              # 真值车身前进速度（按偏航投影），单位 m/s。
+    forward_vx_mps: float | None = None              # 真值机体系 x 速度，与 body_vx_mps 相同，保留旧列兼容。
     target_vx_mps: float | None = None               # 当前控制器的目标车身前进速度，单位 m/s。
-    observed_vx_mps: float | None = None             # 控制器选中的延迟观测投影后的车身前进速度，单位 m/s。
+    observed_vx_mps: float | None = None             # 控制器诊断中实际看到的机体系 vx；无诊断时用完整四元数投影。
     # C++ 控制器诊断；纯 Python 参考控制器没有这些量时在 CSV 中留空。
     feedforward_rad_s: float | None = None           # 前馈轮速 v_target / radius_m，单位 rad/s。
     feedback_rad_s: float | None = None              # 限幅后的比例反馈，单位 rad/s。
     unsaturated_wheel_rad_s: float | None = None     # 前馈 + 反馈、最终限幅前的轮速，单位 rad/s。
     wheel_saturated: int | None = None               # 最终轮速是否饱和：1 是、0 否；无诊断时为 None。
+    body_vx_mps: float | None = None                 # 真值速度在机体系 x 轴的分量，单位 m/s。
+    body_vy_mps: float | None = None                 # 真值速度在机体系 y 轴的分量，单位 m/s。
+    body_vz_mps: float | None = None                 # 真值速度在机体系 z 轴的分量，单位 m/s。
 
     def as_row(self) -> dict[str, object]:
         """把一条控制记录格式化为 CSV 行；缺失的控制器诊断列留空。"""
@@ -132,6 +139,9 @@ class ControlRecord:
             "wheel_saturated": (
                 "" if self.wheel_saturated is None else str(self.wheel_saturated)
             ),
+            "body_vx_mps": _format_optional(self.body_vx_mps, ".6f"),
+            "body_vy_mps": _format_optional(self.body_vy_mps, ".6f"),
+            "body_vz_mps": _format_optional(self.body_vz_mps, ".6f"),
         }
 
 
@@ -147,20 +157,49 @@ def _format_optional(value: float | None, format_spec: str) -> str:
     return "" if value is None else format(value, format_spec)
 
 
-def _body_forward_vx(observation: WheelLegObservation) -> float:
-    """把世界系水平线速度按偏航角投影到车身 x 轴，得到控制使用的 ``vx``。
+def _body_velocity(observation: WheelLegObservation) -> np.ndarray:
+    """用完整四元数把世界系线速度旋转到机体系，返回 xyz 三分量。
 
     参数：
-        observation: 包含世界系线速度和偏航角的 MuJoCo 观测。
+        observation: 包含世界系线速度和机身四元数的 MuJoCo 观测。
     返回：
-        沿车头方向的车身前进速度，单位 m/s。
+        机体系线速度 [x, y, z]，单位 m/s；与 C++ StateEstimator 使用同一个 R^T 约定。
     """
 
-    velocity = observation.base_linear_velocity_mps
-    return float(
-        math.cos(float(observation.yaw_rad)) * float(velocity[0])
-        + math.sin(float(observation.yaw_rad)) * float(velocity[1])
+    qw, qx, qy, qz = (float(value) for value in observation.base_quaternion_wxyz)
+    norm = math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise ValueError("observation quaternion must be finite and non-zero")
+    qw, qx, qy, qz = qw / norm, qx / norm, qy / norm, qz / norm
+    r00 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    r01 = 2.0 * (qx * qy - qz * qw)
+    r02 = 2.0 * (qx * qz + qy * qw)
+    r10 = 2.0 * (qx * qy + qz * qw)
+    r11 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    r12 = 2.0 * (qy * qz - qx * qw)
+    r20 = 2.0 * (qx * qz - qy * qw)
+    r21 = 2.0 * (qy * qz + qx * qw)
+    r22 = 1.0 - 2.0 * (qx * qx + qy * qy)
+    world = np.asarray(observation.base_linear_velocity_mps, dtype=np.float64)
+    return np.array(
+        [
+            r00 * world[0] + r10 * world[1] + r20 * world[2],
+            r01 * world[0] + r11 * world[1] + r21 * world[2],
+            r02 * world[0] + r12 * world[1] + r22 * world[2],
+        ],
+        dtype=np.float64,
     )
+
+
+def _body_forward_vx(observation: WheelLegObservation) -> float:
+    """返回完整四元数投影后的机体系 x 向速度。
+
+    参数：
+        observation: 包含世界系线速度和机身四元数的 MuJoCo 观测。
+    返回：
+        机体系 x 向线速度，单位 m/s。
+    """
+    return float(_body_velocity(observation)[0])
 
 
 class WheelLegController(Protocol):
@@ -312,8 +351,9 @@ class WheelLegSimulation:
     ) -> ControlRecord:
         """把真值、选中观测、动作和控制器的可选诊断合并为一行记录。
 
-        真值只用于评估和 CSV；C++ 控制器实际看到的是 ``delayed`` 中的
-        车身前进速度，记录中的 observed_vx_mps 也来自同一帧。
+        真值只用于评估和 CSV。若控制器提供 ``last_diagnostics``，
+        observed_vx_mps 直接取控制器实际使用的诊断速度，避免 CSV 与反馈量
+        使用不同的坐标定义；否则用完整四元数把 delayed 的世界系速度投影到机体系。
 
         参数：
             truth: 当前时刻的模型真值，用于评估和 CSV 状态列。
@@ -325,6 +365,13 @@ class WheelLegSimulation:
         """
         diagnostics = getattr(self.controller, "last_diagnostics", None)
         target = getattr(self.controller, "linear_velocity_mps", None)
+        truth_body_velocity = _body_velocity(truth)
+        delayed_body_velocity = _body_velocity(delayed)
+        observed_vx_mps = (
+            float(diagnostics.observed_vx_mps)
+            if diagnostics is not None
+            else float(delayed_body_velocity[0])
+        )
         return ControlRecord(
             t_ms=truth.time_s * 1000.0,
             sample_ms=delayed.time_s * 1000.0,
@@ -341,9 +388,9 @@ class WheelLegSimulation:
             wheel_targets_rad_s=tuple(float(v) for v in wheel_targets),
             contacts=int(self.model.data.ncon),
             tilt_deg=math.degrees(truth.tilt_rad),
-            forward_vx_mps=_body_forward_vx(truth),
+            forward_vx_mps=float(truth_body_velocity[0]),
             target_vx_mps=None if target is None else float(target),
-            observed_vx_mps=_body_forward_vx(delayed),
+            observed_vx_mps=observed_vx_mps,
             feedforward_rad_s=(
                 None
                 if diagnostics is None
@@ -364,6 +411,9 @@ class WheelLegSimulation:
                 if diagnostics is None
                 else int(diagnostics.wheel_saturated)
             ),
+            body_vx_mps=float(truth_body_velocity[0]),
+            body_vy_mps=float(truth_body_velocity[1]),
+            body_vz_mps=float(truth_body_velocity[2]),
         )
 
     def _check_observation_age(self, age_ms: float) -> None:

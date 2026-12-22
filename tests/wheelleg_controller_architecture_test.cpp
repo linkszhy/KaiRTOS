@@ -424,6 +424,29 @@ void test_unified_c_abi() {
           "C ABI direct state update");
     check(close(untouched.velocity_rad_s[8], 2.2), "C ABI direct state output");
 
+    // C 字段是 uint32_t，内部 enum class 也必须保留完整宽度。否则 256/257 会被
+    // 截成 0/1，把非法模式误当成 idle/body_velocity 并输出轮速。
+    check(sizeof(MotionMode) == sizeof(std::uint32_t), "MotionMode width matches C ABI");
+    for (const std::uint32_t invalid_mode : {256U, 257U, 0xFFFFFFFFU}) {
+        WheelLegControllerMotionCommand invalid_command = command;
+        invalid_command.mode = invalid_mode;
+        WheelLegControllerAction guarded{};
+        guarded.position_rad[0] = 789.0;
+        guarded.velocity_rad_s[8] = 987.0;
+        check(wheelleg_controller_update(
+                  controller12, &state, &invalid_command, &guarded, nullptr) ==
+                  WHEEL_LEG_CONTROLLER_UNSUPPORTED_COMMAND,
+              "C ABI high-bit mode must be rejected, not narrowed");
+        check(guarded.position_rad[0] == 789.0 && guarded.velocity_rad_s[8] == 987.0,
+              "invalid C ABI mode keeps action unchanged");
+        check(wheelleg_controller_update_observation(
+                  controller12, &raw, 20.04, &invalid_command, &guarded, nullptr) ==
+                  WHEEL_LEG_CONTROLLER_UNSUPPORTED_COMMAND,
+              "C ABI observation entry rejects high-bit mode");
+        check(guarded.position_rad[0] == 789.0 && guarded.velocity_rad_s[8] == 987.0,
+              "invalid observation-entry mode keeps action unchanged");
+    }
+
     check(wheelleg_controller_set_velocity_gains(controller12, -1.0, 2.0, 13.0) == 1,
           "C ABI invalid gains rejected");
     check(wheelleg_controller_get_info(controller12, &info) == 0 &&

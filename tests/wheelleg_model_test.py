@@ -13,11 +13,24 @@ MANIFEST_PATH = MJCF / "MANIFEST.json"
 
 
 def check(condition, message):
+    """断言条件，失败时抛出带说明的 AssertionError。
+
+    参数：
+        condition: 期望为真的条件。
+        message: 失败时的诊断说明。
+    """
     if not condition:
         raise AssertionError(message)
 
 
 def sha256(path):
+    """分块计算文件 SHA-256 十六进制摘要。
+
+    参数：
+        path: 待读取文件路径。
+    返回：
+        大写十六进制 SHA-256 字符串。
+    """
     digest = hashlib.sha256()
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -26,6 +39,7 @@ def sha256(path):
 
 
 def test_manifest():
+    """核对 19 项来源文件哈希、清单结构和上游训练控制契约。"""
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     check(manifest["schema"] == 1, "manifest schema")
     check(
@@ -79,6 +93,7 @@ def test_manifest():
 
 
 def test_scene():
+    """核对原始场景的 include、2 ms 步长、积分器和地面参数。"""
     scene = ET.parse(MJCF / "scene.xml").getroot()
     check(scene.attrib["model"] == "wheelleg_scene", "scene model name")
     include = scene.find("include")
@@ -95,6 +110,7 @@ def test_scene():
 
 
 def test_robot_xml():
+    """核对原始机器人模型的 link、惯性、关节、执行器及双向映射。"""
     robot = ET.parse(MJCF / "wheelleg.xml").getroot()
     check(robot.attrib["model"] == "wheelleg", "robot model name")
     compiler = robot.find("compiler")
@@ -180,6 +196,13 @@ def test_12dof_derivation():
     check(scene.find("include").attrib["file"] == "wheelleg_12dof.xml", "12-DOF scene include")
 
     def joint_names(root):
+        """从 MJCF 根节点取出全部有名称的关节名。
+
+        参数：
+            root: ElementTree 根节点。
+        返回：
+            按文档顺序排列的关节名列表。
+        """
         return [joint.attrib["name"] for joint in root.findall(".//joint") if "name" in joint.attrib]
 
     abduction = {name for name in joint_names(source) if name.endswith("_hip_abduction_joint")}
@@ -219,6 +242,7 @@ def test_12dof_derivation():
 
 
 def main():
+    """运行来源清单、场景、原始机器人与 12-DOF 派生结构检查。"""
     test_manifest()
     test_scene()
     test_robot_xml()

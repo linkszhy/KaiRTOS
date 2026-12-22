@@ -73,7 +73,7 @@ python3 -m hal.sim.wheelleg.experiments --output results/wheelleg_phase1
 
 ## 产物与后续验证
 
-每次运行把逐周期数据写到 `results/wheelleg_phase1/<工况>.csv`，并生成 `summary.csv` 与 `summary.json`。逐周期 CSV 保留原 18 列并追加 `forward_vx_mps`、`target_vx_mps`、`observed_vx_mps`、`feedforward_rad_s`、`feedback_rad_s`、`unsaturated_wheel_rad_s`、`wheel_saturated`，可直接检查每周期前馈、反馈和限幅。汇总新增 `expected_observation_age_ms` 与 `observation_age_mismatch_updates`，用于追溯实际观测年龄是否真正符合设定延迟。`results/` 默认被 Git 忽略，公开实验时应只保留小样本汇总和条件。
+每次运行把逐周期数据写到 `results/wheelleg_phase1/<工况>.csv`，并生成 `summary.csv` 与 `summary.json`。逐周期 CSV 保留原 18 列并追加 `forward_vx_mps`（真值机体系 x 速度，保留旧列名）、`target_vx_mps`、`observed_vx_mps`（直接取控制器诊断实际使用的机体系速度）、`feedforward_rad_s`、`feedback_rad_s`、`unsaturated_wheel_rad_s`、`wheel_saturated`、`body_vx_mps`、`body_vy_mps`、`body_vz_mps`。原 `vx_mps`/`vy_mps` 继续是世界系真值速度，因此 CSV 同时保留世界系与机体系速度；统一 C++ 状态估计器用完整四元数 `R^T v_world`，不再用仅偏航投影。汇总新增 `expected_observation_age_ms` 与 `observation_age_mismatch_updates`，用于追溯实际观测年龄是否真正符合设定延迟。`results/` 默认被 Git 忽略，公开实验时应只保留小样本汇总和条件。
 
 Phase-1 之后仍按 P7 优先级推进，不在本次伪装成已完成。今天已经建立 12-DOF 本体描述、统一状态/动作/指令接口、最小状态估计器，并将速度控制器迁入新接口；尚未实现的是：
 

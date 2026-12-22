@@ -86,8 +86,8 @@ class WheelLegObservation:
     pitch_rad: float
     yaw_rad: float
     joint_torques_nm: np.ndarray | None = None       # 旧 16 布局的实际关节力矩，长度 16；12-DOF 固定关节位补 0。
-    wheel_contact_mask: int = 0                      # bit0..3 = FL、FR、RL、RR 轮是否接触地面。
-    motor_saturated_mask: int = 0                    # 旧 16 执行器布局的力矩饱和位图。
+    wheel_contact_mask: int = 0                      # bit0..3 = FL、FR、RL、RR 轮是否与任意外部 geom（地面/台阶/平台）接触。
+    motor_saturated_mask: int = 0                    # 旧 16 执行器布局的力矩饱和位图，按各执行器实际 forcerange 判断。
     age_s: float = 0.0                               # 该观测距离当前控制时刻的年龄，单位 s；真值读取为 0。
 
     @property
@@ -204,15 +204,23 @@ class WheelLegModel:
         for active_order, reference_index in enumerate(self.reference_actuator_indices):
             actuator_id = self._actuator_ids[self.actuator_names[active_order]]
             self._actuator_ref_index_by_id[actuator_id] = reference_index
-        self._floor_geom_id = _required_id(
-            self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"
-        )
         self._wheel_contact_bit_by_body = {}
         for leg_index, leg in enumerate(("fl", "fr", "rl", "rr")):
             body_id = _required_id(
                 self.model, mujoco.mjtObj.mjOBJ_BODY, f"{leg}_wheel_Link"
             )
             self._wheel_contact_bit_by_body[body_id] = 1 << leg_index
+        # 预计算属于本机器人本体树的 body；轮接触判定应接受任何外部 geom
+        # （地面、台阶、平台、其他物体），只排除机器人自己的 link 互碰。
+        self._robot_body_ids: set[int] = set()
+        pending = [self._base_body_id]
+        while pending:
+            body_id = pending.pop()
+            if body_id in self._robot_body_ids:
+                continue
+            self._robot_body_ids.add(body_id)
+            children = np.nonzero(self.model.body_parentid == body_id)[0]
+            pending.extend(int(child) for child in children)
 
         self._verify_actuator_targets()
         self._apply_training_actuators()
@@ -382,7 +390,16 @@ class WheelLegModel:
             actuator_id = self._actuator_ids[self.actuator_names[active_order]]
             torque = float(self.data.actuator_force[actuator_id])
             joint_torques[reference_index] = torque
-            if abs(torque) >= EFFORT_LIMIT_NM - 1e-6:
+            # 饱和阈值取编译后模型里该执行器实际的 forcerange，而不是全局 17 N·m。
+            # 这样缩减某类电机的力矩上限后，饱和位图仍能反映真实硬件能力。
+            lower = float(self.model.actuator_forcerange[actuator_id, 0])
+            upper = float(self.model.actuator_forcerange[actuator_id, 1])
+            tolerance = 1e-7 * max(1.0, abs(lower), abs(upper))
+            if (
+                bool(self.model.actuator_forcelimited[actuator_id])
+                and upper > lower
+                and (torque <= lower + tolerance or torque >= upper - tolerance)
+            ):
                 saturated_mask |= 1 << reference_index
 
         wheel_contact_mask = 0
@@ -390,14 +407,14 @@ class WheelLegModel:
             contact = self.data.contact[contact_index]
             geom1 = int(contact.geom1)
             geom2 = int(contact.geom2)
-            if geom1 == self._floor_geom_id:
-                other_geom = geom2
-            elif geom2 == self._floor_geom_id:
-                other_geom = geom1
-            else:
-                continue
-            body_id = int(self.model.geom_bodyid[other_geom])
-            wheel_contact_mask |= self._wheel_contact_bit_by_body.get(body_id, 0)
+            body1 = int(self.model.geom_bodyid[geom1])
+            body2 = int(self.model.geom_bodyid[geom2])
+            bit1 = self._wheel_contact_bit_by_body.get(body1, 0)
+            bit2 = self._wheel_contact_bit_by_body.get(body2, 0)
+            if bit1 and body2 not in self._robot_body_ids:
+                wheel_contact_mask |= bit1
+            if bit2 and body1 not in self._robot_body_ids:
+                wheel_contact_mask |= bit2
 
         return WheelLegObservation(
             time_s=float(self.data.time),

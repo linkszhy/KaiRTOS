@@ -50,6 +50,8 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 
 控制器只依赖 `RobotState + MotionCommand + RobotConfig`，不依赖 MuJoCo/Python。状态无效、长度不符、NaN、观测年龄超时会返回明确状态码，失败时不写动作；控制器 `update` 没有堆分配。完整架构见[轮腿统一控制接口与 12-DOF 架构](../../../docs/architecture/wheelleg_control_interface.md)。
 
+`wheel_contact_mask` 记录轮 link 与机器人本体之外任意外部 geom（floor、台阶、平台）的接触，不再按 `floor` 名字过滤；`motor_saturated_mask` 按每个执行器编译后的实际 `actuator_forcerange` 判断，不假设所有电机都是 17 N·m。逐周期 CSV 保留世界系 `vx_mps/vy_mps`，另记录真值机体系 `body_vx_mps/body_vy_mps/body_vz_mps`；`observed_vx_mps` 直接取控制器诊断实际使用的反馈速度，`forward_vx_mps` 为真值机体系 x 速度的兼容列名。CLI 先按 `--profile` 建模型，再以同一 `dof` 创建统一控制器，支持 12/16-DOF 对照。
+
 ## 安装与运行
 
 依赖固定为 [requirements.txt](requirements.txt) 中的 `mujoco==3.17.0`、`numpy==2.5.5`，CI 与 Windows 一键脚本使用 Python 3.13。
