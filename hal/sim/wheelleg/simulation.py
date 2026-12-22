@@ -6,7 +6,7 @@ import csv
 import math
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional, Protocol
 
@@ -413,7 +413,8 @@ class WheelLegSimulation:
                 delayed = history[0]
                 age_ms = (truth.time_s - delayed.time_s) * 1000.0
                 self._check_observation_age(age_ms)
-                leg_targets, wheel_targets = self.controller.act(delayed)
+                observed = replace(delayed, age_s=age_ms / 1000.0)
+                leg_targets, wheel_targets = self.controller.act(observed)
                 self.model.set_action(leg_targets, wheel_targets)
                 records.append(
                     self._record(truth, delayed, wheel_targets, age_ms)
@@ -556,7 +557,8 @@ class WheelLegSimulation:
                             delayed = history[0]
                             age_ms = (truth.time_s - delayed.time_s) * 1000.0
                             self._check_observation_age(age_ms)
-                            leg_targets, wheel_targets = self.controller.act(delayed)
+                            observed = replace(delayed, age_s=age_ms / 1000.0)
+                            leg_targets, wheel_targets = self.controller.act(observed)
                             self.model.set_action(leg_targets, wheel_targets)
                             if on_update is not None:
                                 on_update(

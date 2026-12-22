@@ -33,6 +33,7 @@ except ImportError as exc:  # pragma: no cover - optional dependency path
 from hal.sim.wheelleg.constants import (  # noqa: E402
     DEFAULT_LEG_POSITION_RAD,
     MAX_WHEEL_VELOCITY_RAD_S,
+    PROFILE_16DOF_REFERENCE,
     WHEEL_RADIUS_M,
 )
 from hal.sim.wheelleg.cpp_controller import (  # noqa: E402
@@ -235,7 +236,7 @@ def test_simulation_and_csv_diagnostics():
     controller = CppVelocityController()
     controller.linear_velocity_mps = 0.2
     simulation = WheelLegSimulation(
-        model=WheelLegModel(),
+        model=WheelLegModel(profile=PROFILE_16DOF_REFERENCE),
         controller=controller,
         config=SimulationConfig(duration_s=3.0),
     )
@@ -257,7 +258,7 @@ def test_simulation_and_csv_diagnostics():
     delayed_controller = CppVelocityController()
     delayed_controller.linear_velocity_mps = 0.2
     delayed = WheelLegSimulation(
-        model=WheelLegModel(),
+        model=WheelLegModel(profile=PROFILE_16DOF_REFERENCE),
         controller=delayed_controller,
         config=SimulationConfig(duration_s=2.0, observation_delay_s=0.040),
     ).run_headless()

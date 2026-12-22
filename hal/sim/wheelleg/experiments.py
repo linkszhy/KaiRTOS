@@ -1,4 +1,4 @@
-"""轮腿 Phase-1 基线的固定 10 组仿真实验。
+"""12-DOF 统一控制器的固定 10 组轮腿仿真基线（由 Phase-1 v0.1 迁移）。
 
 运行：
 
@@ -23,9 +23,9 @@ from pathlib import Path
 from .constants import CONTROL_PERIOD_S, MAX_OBSERVATION_AGE_S
 from .cpp_controller import (
     CppControllerLibraryError,
-    CppVelocityController,
     default_library_path,
 )
+from .unified_controller import UnifiedCppController
 from .simulation import SimulationConfig, WheelLegSimulation
 
 PHASE1_EXPERIMENT_SET = "phase1-baseline-v0.1"  # 写入汇总 JSON 的实验集版本名。
@@ -322,7 +322,7 @@ def run_experiment(
     # 仿真把延迟按物理步长向上量化到“ceil(delay/dt)*dt”；验收期望值必须使用
     # 同一个独立计算出的量化结果，不能直接采用程序自己报告的 max_age。
     expected_age_ms = expected_observation_age_ms(spec, model.physics_dt)
-    controller = CppVelocityController(
+    controller = UnifiedCppController(
         library_path=library_path,
         kp=spec.kp,
         correction_limit_rad_s=spec.correction_limit_rad_s,
@@ -417,7 +417,7 @@ def run_phase1_experiments(
         mujoco_version = "unavailable"
         numpy_version = "unavailable"
 
-    default_config = CppVelocityController(library_path=library_path).config_dict
+    default_config = UnifiedCppController(library_path=library_path).config_dict
     payload = {
         "schema": 1,
         "experiment_set": PHASE1_EXPERIMENT_SET,

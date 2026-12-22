@@ -38,8 +38,19 @@ $Library = Join-Path $OutputDirectory 'libwheelleg_velocity.dll'
 $Inputs = @(
     'controllers\wheelleg\velocity.cpp',
     'controllers\wheelleg\velocity_c_api.cpp',
+    'controllers\wheelleg\velocity_controller.cpp',
+    'controllers\wheelleg\controller_c_api.cpp',
     'controllers\wheelleg\velocity.hpp',
+    'controllers\wheelleg\velocity_controller.hpp',
+    'controllers\wheelleg\controller.hpp',
+    'controllers\wheelleg\motion_command.hpp',
+    'controllers\wheelleg\robot_action.hpp',
+    'controllers\wheelleg\robot_config.hpp',
+    'controllers\wheelleg\robot_observation.hpp',
+    'controllers\wheelleg\robot_state.hpp',
+    'controllers\wheelleg\state_estimator.hpp',
     'include\kairtos\wheelleg_velocity.h',
+    'include\kairtos\wheelleg_controller.h',
     'build_wheelleg_controller.ps1'
 )
 foreach ($InputPath in $Inputs) {
@@ -73,8 +84,11 @@ $CompilerArguments = @(
     '-Wall', '-Wextra', '-Wpedantic', '-Werror',
     '-Iinclude', '-I.',
     '-fPIC', '-shared', '-DWHEEL_LEG_VELOCITY_BUILD_DLL',
+    '-Wl,--exclude-all-symbols',
     'controllers\wheelleg\velocity.cpp',
     'controllers\wheelleg\velocity_c_api.cpp',
+    'controllers\wheelleg\velocity_controller.cpp',
+    'controllers\wheelleg\controller_c_api.cpp',
     '-lm', '-o', $Library
 )
 & $Compiler.Source @CompilerArguments

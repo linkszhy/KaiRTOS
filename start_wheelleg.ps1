@@ -17,9 +17,9 @@ param(
     # 可选：只显示指定秒数后自动关闭；默认 0 表示一直显示，直到手动关闭窗口。
     [double]$Seconds = 0,
 
-    # 默认保持旧版纯 Python 参考控制器；cpp 使用 Phase-1 C++ 控制器 + C ABI。
-    [ValidateSet('reference', 'cpp')]
-    [string]$Controller = 'reference'
+    # 默认使用统一 C++ 12-DOF 接口；reference/cpp 保留用于旧基线对照。
+    [ValidateSet('unified', 'reference', 'cpp')]
+    [string]$Controller = 'unified'
 )
 
 # 下面每一步都显式检查返回码，失败时由 Stop-WithError 提示并退出。
@@ -104,7 +104,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # 选择 C++ 控制器时先增量构建 DLL；构建失败不会回退成另一套算法，避免误把
 # reference 的结果当作 C++ 控制器的实验数据。
-if ($Controller -eq 'cpp') {
+if ($Controller -ne 'reference') {
     $Builder = Join-Path $PSScriptRoot 'build_wheelleg_controller.ps1'
     Write-Host '检查 C++ 控制器动态库 ...'
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Builder

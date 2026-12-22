@@ -130,6 +130,8 @@ Invoke-PythonSuite -Title '真实仿真回归：原始轮腿模型、站立、�
     -Arguments @('tests\wheelleg_sim_test.py')
 Invoke-PythonSuite -Title '真实仿真回归：C++ 控制器 / C ABI / 40 ms 延迟 / CSV 诊断' `
     -Arguments @('tests\wheelleg_controller_test.py')
+Invoke-PythonSuite -Title '12-DOF 统一接口：RobotConfig/State/Action、旧新对照、拒绝过期帧与真实闭环' `
+    -Arguments @('tests\wheelleg_unified_controller_test.py')
 Invoke-PythonSuite -Title '可视化状态机回归：分帧物理推进与正式无窗口实验逐项一致' `
     -Arguments @('tests\wheelleg_visual_session_test.py')
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `

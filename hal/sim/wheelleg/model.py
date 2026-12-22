@@ -23,7 +23,9 @@ except ImportError as exc:  # pragma: no cover - exercised only without deps
     ) from exc
 
 from .constants import (
+    ACTIVE_16DOF_REFERENCE_INDICES,
     ACTUATOR_NAMES,
+    ACTUATOR_NAMES_12DOF,
     DEFAULT_BASE_POSITION_M,
     DEFAULT_LEG_POSITION_RAD,
     DEFAULT_WHEEL_VELOCITY_RAD_S,
@@ -31,10 +33,14 @@ from .constants import (
     LEG_ACTION_CUTOFF_HZ,
     LEG_ACTION_SCALE_RAD,
     LEG_JOINT_NAMES,
+    LEG_JOINT_NAMES_12DOF,
     LEG_POSITION_KD,
     LEG_POSITION_KP,
     POLICY_CONTROL_HZ,
     POLICY_OBSERVATION_DIM,
+    PROFILE_12DOF,
+    PROFILE_16DOF_REFERENCE,
+    SCENE_12DOF_XML,
     SCENE_XML,
     WHEEL_ACTION_CUTOFF_HZ,
     WHEEL_ACTION_SCALE_RAD_S,
@@ -44,6 +50,15 @@ from .constants import (
 
 
 def _required_id(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:
+    """按名称查找 MuJoCo 对象 id，缺失时抛出可定位的 ValueError。
+
+    参数：
+        model: 已编译的 MjModel。
+        kind: 对象类型，例如 mjOBJ_JOINT / mjOBJ_ACTUATOR / mjOBJ_GEOM。
+        name: 对象名称。
+    返回：
+        对应的非负整数 id。
+    """
     object_id = mujoco.mj_name2id(model, kind, name)
     if object_id < 0:
         raise ValueError(f"wheelleg model is missing {kind.name} '{name}'")
@@ -70,36 +85,84 @@ class WheelLegObservation:
     roll_rad: float
     pitch_rad: float
     yaw_rad: float
+    joint_torques_nm: np.ndarray | None = None       # 旧 16 布局的实际关节力矩，长度 16；12-DOF 固定关节位补 0。
+    wheel_contact_mask: int = 0                      # bit0..3 = FL、FR、RL、RR 轮是否接触地面。
+    motor_saturated_mask: int = 0                    # 旧 16 执行器布局的力矩饱和位图。
+    age_s: float = 0.0                               # 该观测距离当前控制时刻的年龄，单位 s；真值读取为 0。
 
     @property
     def tilt_rad(self) -> float:
+        """由横滚/俯仰合成倾角 hypot(roll, pitch)，单位 rad。"""
         return float(np.hypot(self.roll_rad, self.pitch_rad))
 
 
 class WheelLegModel:
-    """Load, reset and step the upstream 16-DOF wheelleg MuJoCo model."""
+    """加载、重置并推进默认 12-DOF 轮腿模型；保留 16-DOF 参考模型。"""
 
-    def __init__(self, scene_xml: Path | str = SCENE_XML) -> None:
-        self.scene_xml = Path(scene_xml).resolve()
+    def __init__(
+        self,
+        scene_xml: Path | str | None = None,
+        *,
+        profile: str = PROFILE_12DOF,
+    ) -> None:
+        """按自由度配置加载 MJCF，并建立活动关节到稳定观测布局的映射。
+
+        参数：
+            scene_xml: 可选自定义 MJCF 场景路径；None 时使用 profile 对应的仓库模型。
+            profile: "12dof"（默认，固定髋外展）或 "16dof_reference"（上游完整参考）。
+        异常：
+            ValueError: profile 未知，或编译后的模型维数与配置不匹配。
+        """
+        if profile in (PROFILE_12DOF, "12", "12dof"):
+            self.profile = PROFILE_12DOF
+            self.dof = 12
+            self.leg_joint_names = LEG_JOINT_NAMES_12DOF
+            self.actuator_names = ACTUATOR_NAMES_12DOF
+            self.active_leg_reference_indices = tuple(
+                index for index in range(len(LEG_JOINT_NAMES))
+                if LEG_JOINT_NAMES[index] in LEG_JOINT_NAMES_12DOF
+            )
+            self.reference_actuator_indices = ACTIVE_16DOF_REFERENCE_INDICES
+            default_scene = SCENE_12DOF_XML
+        elif profile in (PROFILE_16DOF_REFERENCE, "16", "16dof"):
+            self.profile = PROFILE_16DOF_REFERENCE
+            self.dof = 16
+            self.leg_joint_names = LEG_JOINT_NAMES
+            self.actuator_names = ACTUATOR_NAMES
+            self.active_leg_reference_indices = tuple(range(len(LEG_JOINT_NAMES)))
+            self.reference_actuator_indices = tuple(range(len(ACTUATOR_NAMES)))
+            default_scene = SCENE_XML
+        else:
+            raise ValueError(f"unknown wheelleg profile: {profile}")
+
+        self.scene_xml = Path(scene_xml or default_scene).resolve()
         self.model = mujoco.MjModel.from_xml_path(str(self.scene_xml))
         self.data = mujoco.MjData(self.model)
 
-        if self.model.nq != 23 or self.model.nv != 22 or self.model.nu != 16:
+        expected_nq = 7 + self.dof
+        expected_nv = 6 + self.dof
+        expected_nu = self.dof
+        if (
+            self.model.nq != expected_nq
+            or self.model.nv != expected_nv
+            or self.model.nu != expected_nu
+        ):
             raise ValueError(
                 "unexpected wheelleg dimensions: "
                 f"nq={self.model.nq}, nv={self.model.nv}, nu={self.model.nu}; "
-                "expected nq=23, nv=22, nu=16"
+                f"expected nq={expected_nq}, nv={expected_nv}, nu={expected_nu} "
+                f"for profile {self.profile}"
             )
         self._base_body_id = _required_id(
             self.model, mujoco.mjtObj.mjOBJ_BODY, "base_link"
         )
         self._joint_ids = {
             name: _required_id(self.model, mujoco.mjtObj.mjOBJ_JOINT, name)
-            for name in ACTUATOR_NAMES
+            for name in self.actuator_names
         }
         self._actuator_ids = {
             name: _required_id(self.model, mujoco.mjtObj.mjOBJ_ACTUATOR, name)
-            for name in ACTUATOR_NAMES
+            for name in self.actuator_names
         }
 
         # The free joint belongs to base_link and must be the first base joint.
@@ -114,14 +177,17 @@ class WheelLegModel:
         if self._base_qpos_adr != 0 or self._base_dof_adr != 0:
             raise ValueError("the free base joint must be the first joint")
 
-        self._leg_qpos_adr = np.array(
-            [self.model.jnt_qposadr[self._joint_ids[name]] for name in LEG_JOINT_NAMES],
-            dtype=np.int64,
-        )
-        self._leg_dof_adr = np.array(
-            [self.model.jnt_dofadr[self._joint_ids[name]] for name in LEG_JOINT_NAMES],
-            dtype=np.int64,
-        )
+        # 对外始终保留稳定的 12 腿布局（FL/FR/RL/RR 各 3 个位置）；12-DOF 的
+        # 四个固定髋外展位置用 0 填充，-1 表示该位置没有真实关节/执行器。
+        self._leg_qpos_adr = np.full(len(LEG_JOINT_NAMES), -1, dtype=np.int64)
+        self._leg_dof_adr = np.full(len(LEG_JOINT_NAMES), -1, dtype=np.int64)
+        self._leg_actuator_id_by_ref = np.full(len(LEG_JOINT_NAMES), -1, dtype=np.int64)
+        for reference_index in self.active_leg_reference_indices:
+            name = LEG_JOINT_NAMES[reference_index]
+            joint_id = self._joint_ids[name]
+            self._leg_qpos_adr[reference_index] = self.model.jnt_qposadr[joint_id]
+            self._leg_dof_adr[reference_index] = self.model.jnt_dofadr[joint_id]
+            self._leg_actuator_id_by_ref[reference_index] = self._actuator_ids[name]
         self._wheel_qpos_adr = np.array(
             [self.model.jnt_qposadr[self._joint_ids[name]] for name in WHEEL_JOINT_NAMES],
             dtype=np.int64,
@@ -130,6 +196,23 @@ class WheelLegModel:
             [self.model.jnt_dofadr[self._joint_ids[name]] for name in WHEEL_JOINT_NAMES],
             dtype=np.int64,
         )
+        self._wheel_actuator_ids = np.array(
+            [self._actuator_ids[name] for name in WHEEL_JOINT_NAMES],
+            dtype=np.int64,
+        )
+        self._actuator_ref_index_by_id = np.full(self.model.nu, -1, dtype=np.int64)
+        for active_order, reference_index in enumerate(self.reference_actuator_indices):
+            actuator_id = self._actuator_ids[self.actuator_names[active_order]]
+            self._actuator_ref_index_by_id[actuator_id] = reference_index
+        self._floor_geom_id = _required_id(
+            self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"
+        )
+        self._wheel_contact_bit_by_body = {}
+        for leg_index, leg in enumerate(("fl", "fr", "rl", "rr")):
+            body_id = _required_id(
+                self.model, mujoco.mjtObj.mjOBJ_BODY, f"{leg}_wheel_Link"
+            )
+            self._wheel_contact_bit_by_body[body_id] = 1 << leg_index
 
         self._verify_actuator_targets()
         self._apply_training_actuators()
@@ -137,14 +220,17 @@ class WheelLegModel:
 
     @property
     def physics_dt(self) -> float:
+        """返回模型物理步长，单位 s。"""
         return float(self.model.opt.timestep)
 
     @property
     def total_mass_kg(self) -> float:
+        """返回所有 MuJoCo body 的质量之和，单位 kg。"""
         return float(self.model.body_mass.sum())
 
     @property
     def actuator_ids(self) -> dict[str, int]:
+        """返回当前 profile 的活动执行器名到 MuJoCo id 的副本。"""
         return dict(self._actuator_ids)
 
     def _verify_actuator_targets(self) -> None:
@@ -164,7 +250,7 @@ class WheelLegModel:
         byte-identical, which lets the assets keep their provenance checks.
         """
 
-        for name in LEG_JOINT_NAMES:
+        for name in self.leg_joint_names:
             actuator_id = self._actuator_ids[name]
             self.model.actuator_dyntype[actuator_id] = mujoco.mjtDyn.mjDYN_NONE
             self.model.actuator_gaintype[actuator_id] = mujoco.mjtGain.mjGAIN_FIXED
@@ -198,7 +284,7 @@ class WheelLegModel:
             ]
 
     def reset(self) -> None:
-        """Reset to the current Rough training pose at 0.42 m base height."""
+        """重置到 0.42 m 高的默认训练站姿；12-DOF 固定髋外展保持固定连接。"""
 
         mujoco.mj_resetData(self.model, self.data)
         self.data.qpos[self._base_qpos_adr:self._base_qpos_adr + 3] = (
@@ -207,13 +293,17 @@ class WheelLegModel:
         self.data.qpos[self._base_qpos_adr + 3:self._base_qpos_adr + 7] = (
             1.0, 0.0, 0.0, 0.0
         )
-        self.data.qpos[self._leg_qpos_adr] = DEFAULT_LEG_POSITION_RAD
+        active_leg_qpos = self._leg_qpos_adr >= 0
+        self.data.qpos[self._leg_qpos_adr[active_leg_qpos]] = np.asarray(
+            DEFAULT_LEG_POSITION_RAD
+        )[active_leg_qpos]
         self.data.qpos[self._wheel_qpos_adr] = 0.0
         self.data.qvel[:] = 0.0
         self.set_action(DEFAULT_LEG_POSITION_RAD, DEFAULT_WHEEL_VELOCITY_RAD_S)
         mujoco.mj_forward(self.model, self.data)
 
     def step(self) -> None:
+        """按模型物理步长推进一次 MuJoCo 状态。"""
         mujoco.mj_step(self.model, self.data)
 
     def set_action(
@@ -221,7 +311,12 @@ class WheelLegModel:
         leg_positions_rad: Iterable[float],
         wheel_velocities_rad_s: Iterable[float],
     ) -> None:
-        """Write position/velocity targets in the training action order."""
+        """按稳定训练动作布局写位置/速度目标。
+
+        参数：
+            leg_positions_rad: 兼容旧接口的 12 个腿位置目标；12-DOF 会忽略四个固定髋外展位。
+            wheel_velocities_rad_s: FL、FR、RL、RR 四个轮的速度目标，单位 rad/s。
+        """
 
         leg_positions = np.asarray(leg_positions_rad, dtype=np.float64)
         wheel_velocities = np.asarray(wheel_velocities_rad_s, dtype=np.float64)
@@ -239,13 +334,15 @@ class WheelLegModel:
         if not np.isfinite(wheel_velocities).all():
             raise ValueError("wheel velocities must all be finite")
 
-        for name, value in zip(LEG_JOINT_NAMES, leg_positions):
-            self.data.ctrl[self._actuator_ids[name]] = value
-        for name, value in zip(WHEEL_JOINT_NAMES, wheel_velocities):
-            self.data.ctrl[self._actuator_ids[name]] = value
+        for reference_index, value in enumerate(leg_positions):
+            actuator_id = int(self._leg_actuator_id_by_ref[reference_index])
+            if actuator_id >= 0:
+                self.data.ctrl[actuator_id] = value
+        for actuator_id, value in zip(self._wheel_actuator_ids, wheel_velocities):
+            self.data.ctrl[int(actuator_id)] = value
 
     def observe(self) -> WheelLegObservation:
-        """Read the current state without advancing physics."""
+        """读取当前状态但不推进物理；返回稳定的旧 16 布局以兼容现有控制器。"""
 
         base_quaternion = self.data.qpos[
             self._base_qpos_adr + 3:self._base_qpos_adr + 7
@@ -268,6 +365,39 @@ class WheelLegModel:
             np.arcsin(float(np.clip(-rotation[2, 0], -1.0, 1.0)))
         )
         yaw = float(np.arctan2(rotation[1, 0], rotation[0, 0]))
+        leg_positions = np.zeros(len(LEG_JOINT_NAMES), dtype=np.float64)
+        leg_velocities = np.zeros(len(LEG_JOINT_NAMES), dtype=np.float64)
+        active_leg_qpos = self._leg_qpos_adr >= 0
+        active_leg_dof = self._leg_dof_adr >= 0
+        leg_positions[active_leg_qpos] = self.data.qpos[
+            self._leg_qpos_adr[active_leg_qpos]
+        ]
+        leg_velocities[active_leg_dof] = self.data.qvel[
+            self._leg_dof_adr[active_leg_dof]
+        ]
+
+        joint_torques = np.zeros(len(ACTUATOR_NAMES), dtype=np.float64)
+        saturated_mask = 0
+        for active_order, reference_index in enumerate(self.reference_actuator_indices):
+            actuator_id = self._actuator_ids[self.actuator_names[active_order]]
+            torque = float(self.data.actuator_force[actuator_id])
+            joint_torques[reference_index] = torque
+            if abs(torque) >= EFFORT_LIMIT_NM - 1e-6:
+                saturated_mask |= 1 << reference_index
+
+        wheel_contact_mask = 0
+        for contact_index in range(int(self.data.ncon)):
+            contact = self.data.contact[contact_index]
+            geom1 = int(contact.geom1)
+            geom2 = int(contact.geom2)
+            if geom1 == self._floor_geom_id:
+                other_geom = geom2
+            elif geom2 == self._floor_geom_id:
+                other_geom = geom1
+            else:
+                continue
+            body_id = int(self.model.geom_bodyid[other_geom])
+            wheel_contact_mask |= self._wheel_contact_bit_by_body.get(body_id, 0)
 
         return WheelLegObservation(
             time_s=float(self.data.time),
@@ -281,13 +411,17 @@ class WheelLegModel:
             base_angular_velocity_rad_s=self.data.qvel[
                 self._base_dof_adr + 3:self._base_dof_adr + 6
             ].copy(),
-            leg_joint_positions_rad=self.data.qpos[self._leg_qpos_adr].copy(),
-            leg_joint_velocities_rad_s=self.data.qvel[self._leg_dof_adr].copy(),
+            leg_joint_positions_rad=leg_positions,
+            leg_joint_velocities_rad_s=leg_velocities,
             wheel_positions_rad=self.data.qpos[self._wheel_qpos_adr].copy(),
             wheel_velocities_rad_s=self.data.qvel[self._wheel_dof_adr].copy(),
             roll_rad=roll,
             pitch_rad=pitch,
             yaw_rad=yaw,
+            joint_torques_nm=joint_torques,
+            wheel_contact_mask=int(wheel_contact_mask),
+            motor_saturated_mask=int(saturated_mask),
+            age_s=0.0,
         )
 
     def policy_observation(
@@ -301,6 +435,12 @@ class WheelLegModel:
         relative leg positions, leg velocities (scaled), wheel velocities
         (scaled), previous raw action.  Ordering follows the current training
         configuration, not MuJoCo's raw actuator array.
+
+        参数：
+            command: 3 维上层速度命令 (vx, vy, yaw_rate)，只用于旧策略观测拼接。
+            last_action: 上一次 16 维原始策略动作；None 时使用全零。
+        返回：
+            53 维 float32 旧训练策略观测；不代表 12-DOF 新统一接口的输入。
         """
 
         state = self.observe()
@@ -354,13 +494,17 @@ class WheelLegModel:
 
         return {
             "scene_xml": str(self.scene_xml),
+            "profile": self.profile,
+            "dof": self.dof,
+            "hip_abduction_actuated": self.profile == PROFILE_16DOF_REFERENCE,
             "total_mass_kg": self.total_mass_kg,
             "nq": int(self.model.nq),
             "nv": int(self.model.nv),
             "nu": int(self.model.nu),
             "timestep_s": self.physics_dt,
             "control_hz": POLICY_CONTROL_HZ,
-            "leg_joint_names": list(LEG_JOINT_NAMES),
+            "leg_joint_names": list(self.leg_joint_names),
+            "leg_observation_layout": list(LEG_JOINT_NAMES),
             "wheel_joint_names": list(WHEEL_JOINT_NAMES),
             "effort_limit_nm": EFFORT_LIMIT_NM,
             "leg_position_kp": LEG_POSITION_KP,

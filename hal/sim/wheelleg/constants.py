@@ -1,4 +1,4 @@
-"""Names and control constants for the RC_WheelLeg 16-DOF robot.
+"""Names and legacy control constants for RC_WheelLeg; 12-DOF mapping lives here too.
 
 The model files under ``mjcf/`` are kept byte-identical to the upstream
 ``RC_WheelLeg-main/05_software/train/rc_mjlab/mjcf`` tree.  The values below
@@ -14,6 +14,12 @@ SCENE_XML = MJCF_DIR / "scene.xml"
 ROBOT_XML = MJCF_DIR / "wheelleg.xml"
 MESH_DIR = MJCF_DIR / "meshes"
 MANIFEST_JSON = MJCF_DIR / "MANIFEST.json"
+# 12-DOF 是从同一上游 MJCF 生成的减配派生模型；原始 mjcf/ 文件保持逐字节不变。
+MJCF_12DOF_DIR = PACKAGE_DIR / "mjcf_12dof"
+WHEELLEG_12DOF_XML = MJCF_12DOF_DIR / "wheelleg_12dof.xml"
+SCENE_12DOF_XML = MJCF_12DOF_DIR / "scene.xml"
+PROFILE_12DOF = "12dof"
+PROFILE_16DOF_REFERENCE = "16dof_reference"
 
 LEG_NAMES = ("fl", "fr", "rl", "rr")
 LEG_JOINT_NAMES = (
@@ -27,8 +33,17 @@ WHEEL_JOINT_NAMES = (
 )
 ACTUATOR_NAMES = LEG_JOINT_NAMES + WHEEL_JOINT_NAMES
 
-# Current Rough training pose from src/robot/robot_cfg.py INIT_STATE.
+# 12-DOF 方案固定四条腿髋外展：每条腿保留髋俯仰、膝关节，再加一个驱动轮。
+LEG_JOINT_NAMES_12DOF = tuple(
+    LEG_JOINT_NAMES[index] for index in (1, 2, 4, 5, 7, 8, 10, 11)
+)
+ACTUATOR_NAMES_12DOF = LEG_JOINT_NAMES_12DOF + WHEEL_JOINT_NAMES
+# 12-DOF 主动关节在旧 16-DOF 观测布局中的索引；最后四个是轮。
+ACTIVE_16DOF_REFERENCE_INDICES = (1, 2, 4, 5, 7, 8, 10, 11, 12, 13, 14, 15)
+
+# Legacy 16-DOF reference pose from upstream robot_cfg.py INIT_STATE.
 # Order: [FL abduction, FL hip pitch, FL knee, FR..., RL..., RR...].
+# The default 12-DOF model fixes abduction at 0 and reuses the same reference layout.
 DEFAULT_LEG_POSITION_RAD = (0.0, 0.550, -1.125) * 4
 DEFAULT_WHEEL_VELOCITY_RAD_S = (0.0, 0.0, 0.0, 0.0)
 DEFAULT_BASE_POSITION_M = (0.0, 0.0, 0.42)

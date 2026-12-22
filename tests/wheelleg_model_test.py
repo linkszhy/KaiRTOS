@@ -171,10 +171,58 @@ def test_robot_xml():
     print("PASS robot MJCF / 16 hinges, 16 actuators, inertias and limits")
 
 
+def test_12dof_derivation():
+    """核对 12-DOF 模型只移除四个髋外展主动关节/执行器且保留全部几何质量。"""
+    source = ET.parse(MJCF / "wheelleg.xml").getroot()
+    derived_dir = ROOT / "hal" / "sim" / "wheelleg" / "mjcf_12dof"
+    derived = ET.parse(derived_dir / "wheelleg_12dof.xml").getroot()
+    scene = ET.parse(derived_dir / "scene.xml").getroot()
+    check(scene.find("include").attrib["file"] == "wheelleg_12dof.xml", "12-DOF scene include")
+
+    def joint_names(root):
+        return [joint.attrib["name"] for joint in root.findall(".//joint") if "name" in joint.attrib]
+
+    abduction = {name for name in joint_names(source) if name.endswith("_hip_abduction_joint")}
+    check(len(abduction) == 4, "原模型应有四个髋外展关节")
+    check(set(joint_names(derived)) == set(joint_names(source)) - abduction, "12-DOF 铰链集合")
+    check(len(joint_names(derived)) == 12, "12-DOF 主动铰链数量")
+    actuators = [
+        item.attrib["joint"] for item in derived.findall("./actuator/general")
+    ]
+    check(len(actuators) == 12 and not (set(actuators) & abduction), "12-DOF 执行器数量/集合")
+    check(
+        derived.find("compiler").attrib["meshdir"] == "../mjcf/meshes/",
+        "12-DOF 复用原始网格目录",
+    )
+    old_bodies = {body.attrib["name"] for body in source.findall(".//body")}
+    new_bodies = {body.attrib["name"] for body in derived.findall(".//body")}
+    check(old_bodies == new_bodies, "12-DOF 保留所有机身和腿部 link")
+    old_mass = sum(float(item.attrib["mass"]) for item in source.findall(".//inertial"))
+    new_mass = sum(float(item.attrib["mass"]) for item in derived.findall(".//inertial"))
+    check(abs(old_mass - new_mass) < 1e-12 and abs(new_mass - 18.0377) < 1e-9, "12-DOF 质量守恒")
+    check(
+        len(derived.findall("./asset/mesh")) == len(source.findall("./asset/mesh")) == 17,
+        "12-DOF 复用 17 个原始网格",
+    )
+    for body in derived.findall(".//body"):
+        name = body.attrib["name"]
+        if name in {"base_link", "imu_link"}:
+            continue
+        for suffix in ("_hip_pitch_Link", "_knee_Link", "_wheel_Link"):
+            if name.endswith(suffix):
+                check(body.find("joint") is not None, f"{name} 仍为活动 link")
+                break
+        else:
+            check(name.endswith("_hip_abduction_Link") and body.find("joint") is None,
+                  f"{name} 应通过固定连接保留")
+    print("PASS 12-DOF derivation / 12 actuators, fixed hip abduction, 17 links and mass preserved")
+
+
 def main():
     test_manifest()
     test_scene()
     test_robot_xml()
+    test_12dof_derivation()
     print("PASS wheelleg model provenance and structure")
 
 

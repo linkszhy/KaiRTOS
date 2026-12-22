@@ -1,80 +1,89 @@
-# 轮腿速度控制器 · Phase 1 基线
+# 轮腿控制器：12-DOF 统一架构与速度基线
 
-[控制器入口](../README.md) · [仿真适配说明](../../hal/sim/wheelleg/README.md) · [实验记录](../../docs/experiments/wheelleg_phase1.md)
+[控制器入口](../README.md) · [统一接口架构](../../docs/architecture/wheelleg_control_interface.md) · [仿真入口](../../hal/sim/wheelleg/README.md) · [实验记录](../../docs/experiments/wheelleg_phase1.md)
 
-这里是 `KaiRTOS WheelLeg Controller v0.1` 的 C++17 速度控制基线，实现 P8 的默认站姿保持、车身速度闭环、轮速前馈、输出限幅、非法输入检测、仿真适配、自动化测试和逐周期数据记录。算法不依赖 Python 或 MuJoCo，仿真和未来真机必须共用这一份控制律。
+本目录现在是 **12-DOF 主动方案 + 统一 C++17 控制接口**。数据流为：
 
-## 文件与边界
+```text
+RobotObservation -> WheelLegStateEstimator -> RobotState
+RobotState + MotionCommand + RobotConfig -> Controller::update -> RobotAction
+RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
+```
+
+12-DOF 方案按减配示意图固定四条腿的髋外展，每条腿保留髋俯仰、膝和驱动轮，即 8 个腿关节电机 + 4 个轮电机。原 16-DOF 模型、训练资产和 v0.1 数值核心全部保留作参考；新代码默认不再硬编码 16 个腿目标。
+
+## 文件
 
 | 文件 | 作用 |
 |---|---|
-| [velocity.hpp](velocity.hpp) | `Config`、`Observation`、`Action`、`Diagnostics` 与无异常 C++ 入口 |
-| [velocity.cpp](velocity.cpp) | 默认参数、校验、前馈 + 比例反馈、限幅和诊断计算 |
-| [velocity_c_api.cpp](velocity_c_api.cpp) | C ABI 转换层，只拷贝普通结构体，不分配内存、不阻塞、不抛异常 |
-| [wheelleg_velocity.h](../../include/kairtos/wheelleg_velocity.h) | Python `ctypes` 与未来固件使用的稳定 C ABI |
-| [velocity.mk](velocity.mk) | 动态库和原生测试的构建规则，由根目录 Makefile 包含 |
+| [robot_config.hpp](robot_config.hpp) | 物理尺寸、17 个 link 的质量/质心/惯量、关节范围、方向/零位、执行器力矩/速度/模式、控制周期/超时、默认站姿 |
+| [robot_observation.hpp](robot_observation.hpp) | 原始观测：四元数、世界系速度、活动关节位置/速度/力矩、轮接触位图、饱和位图、采样时刻 |
+| [robot_state.hpp](robot_state.hpp) | 估计状态：机体系速度、姿态角、观测年龄、关节反馈、接触/饱和位图、valid |
+| [motion_command.hpp](motion_command.hpp) | 上层运动指令（idle / body_velocity / 急停），当前速度控制器只支持 x 向前 |
+| [robot_action.hpp](robot_action.hpp) | 执行器级位置/速度/力矩目标，按 `RobotConfig::joints[i].control_mode` 解释 |
+| [controller.hpp](controller.hpp) | `Controller` 虚接口、`ControlStatus` 状态码 |
+| [state_estimator.hpp](state_estimator.hpp) | 无状态最小估计器：校验原始观测、四元数转姿态、世界系速度投影到机体系 |
+| [velocity_controller.hpp](velocity_controller.hpp) / [velocity_controller.cpp](velocity_controller.cpp) | 迁移后的速度控制器，实现 `Controller::update` |
+| [controller_c_api.cpp](controller_c_api.cpp) + [wheelleg_controller.h](../../include/kairtos/wheelleg_controller.h) | 统一接口的 C ABI，默认 12-DOF，可创建 12/16-DOF 句柄 |
+| [velocity.hpp](velocity.hpp) / [velocity.cpp](velocity.cpp) / [velocity_c_api.cpp](velocity_c_api.cpp) | **v0.1 原始实现未改写**，保留作为数值对照；旧 `wheelleg_velocity.h` 仍可调用 |
+| [velocity.mk](velocity.mk) | 把旧/新对象编译进同一个动态库、原生架构测试和 Python 回归入口 |
 
-仿真侧由 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 加载 `build/libwheelleg_velocity.so`（Windows 本地为同名 `.dll`）。真机 C++ 程序以后可以直接包含 [velocity.hpp](velocity.hpp) 并编译 `velocity.cpp`，省去动态库和 Python；本阶段尚未实现 STM32/CAN 真机 HAL。
+## 12-DOF 与 16-DOF
 
-## 控制律
-
-每个控制周期的计算顺序固定如下，全部采用 SI 单位：
-
-```text
-feedforward_rad_s  = target_vx_mps / radius_m
-error_mps          = target_vx_mps - observed_vx_mps
-feedback_rad_s     = clamp(kp * error_mps, -correction_limit_rad_s, +correction_limit_rad_s)
-wheel_command      = clamp(feedforward_rad_s + feedback_rad_s, -wheel_limit_rad_s, +wheel_limit_rad_s)
-leg_target[0..11]  = stance_rad[0..11]
-wheel_target[0..3] = wheel_command
-```
-
-先限制反馈单独能提供的修正量，再限制最终轮速目标；负 Kp、负校正上限、非正轮半径或轮速上限都不是合法配置。`kp = 0` 且 `correction_limit_rad_s = 0` 是允许的纯前馈消融配置。
-
-默认参数与现有训练模型一致：
-
-| 参数 | 默认值 | 含义 |
-|---|---:|---|
-| `radius_m` | `0.10 m` | 轮半径，前馈把车身速度换成轮角速度 |
-| `kp` | `2.0 (rad/s)/(m/s)` | 外环车身速度比例增益，不是执行器 Kd |
-| `correction_limit_rad_s` | `2.0 rad/s` | 反馈对前馈的最大修正幅度 |
-| `wheel_limit_rad_s` | `13.0 rad/s` | 最终轮速目标的上下限 |
-| `stance_rad[12]` | `(0, 0.550, -1.125) × 4` | FL、FR、RL、RR 的默认站姿，顺序与训练契约一致 |
-
-`compute()` 是最简入口；`evaluate()` 可额外返回前馈、限幅后的反馈、限幅前轮速和最终轮是否饱和。任何校验或中间运算失败时返回 `false`，不修改调用者传入的动作或诊断量。C ABI 使用非零状态码报告配置、观测、目标、空指针或数值溢出错误；Python 适配层把它转成可定位的异常。
-
-## 输入、输出与仿真适配
-
-内部 `Observation` 目前只有车身前进速度 `vx_mps`。仿真适配层读取的是历史队列选中的延迟观测，并按偏航角把世界系线速度投影到车身 x 轴：
+`make_wheelleg_12dof_config()` 的主动关节顺序固定为：
 
 ```text
-vx_forward = cos(yaw_rad) * world_vx + sin(yaw_rad) * world_vy
+0 FL_hip_pitch, 1 FL_knee
+2 FR_hip_pitch, 3 FR_knee
+4 RL_hip_pitch, 5 RL_knee
+6 RR_hip_pitch, 7 RR_knee
+8 FL_wheel, 9 FR_wheel, 10 RL_wheel, 11 RR_wheel
 ```
 
-`Action.leg_rad[12]` 始终使用配置站姿，`Action.wheel_rad_s[4]` 暂为四个轮相同的直行目标。转向、trot、关节反馈和状态估计不在 Phase 1 中，后续扩展观测时应保持运动学/估计与这一速度控制层分离。
+`make_wheelleg_16dof_config()` 仍表达旧的“每条腿外展/髋俯仰/膝 + 4 轮”16 个主动关节，默认站姿、关节范围和 17 个 link 惯量来自同一份 `RobotConfig`。四个髋外展 link 在 12-DOF 仿真里通过固定连接保留，质量和惯量没有删除；派生 MJCF 与生成规则见 [12-DOF 模型说明](../../hal/sim/wheelleg/mjcf_12dof/README.md)。
 
-## 构建、运行与验证
+Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 
-在 Linux/WSL 项目根目录：
+## 速度控制律与错误处理
+
+`VelocityController` 采用与 v0.1 相同的物理公式，但所有参数从 `RobotConfig` 读取：
+
+```text
+feedforward = target_vx_mps / wheel_radius_m
+feedback    = clamp(velocity_kp * (target_vx_mps - state.vx_body), -correction_limit_rad_s, +correction_limit_rad_s)
+wheel_cmd   = clamp(feedforward + feedback, -wheel_speed_limit_rad_s, +wheel_speed_limit_rad_s)
+```
+
+12-DOF 下 8 个位置模式腿关节取 `default_joint_positions_rad`，4 个速度模式轮取 `wheel_cmd`。默认 `Kp=2.0 (rad/s)/(m/s)`、校正上限 `2.0 rad/s`、轮速上限 `13.0 rad/s`、轮半径 `0.10 m`、控制周期 `0.02 s`、观测超时 `0.10 s`。
+
+`update` 返回统一状态码，**失败时不写 `RobotAction`**：`invalid_config`、`valid=false`/NaN/长度不符的 `invalid_state`、`age_s > observation_timeout_s` 的 `stale_observation`、非有限 `invalid_command`、横向/偏航/未知模式的 `unsupported_command`、中间溢出的 `numeric_error`。C ABI 句柄只在 `wheelleg_controller_create` 分配一次；10,000 次 `VelocityController::update` 和 1,000 次 C ABI 更新的 `operator new` 计数均为 0。
+
+## 构建与验证
+
+Linux/WSL 项目根目录：
 
 ```bash
-make wheelleg-controller-lib       # build/libwheelleg_velocity.so
-make wheelleg-controller-test      # 原生 C++/C ABI 测试 + Python/ctypes 集成测试
-python3 -m hal.sim.wheelleg --controller cpp --seconds 3 --vx 0.2 --csv results/wheelleg_cpp.csv
+make wheelleg-controller-lib       # build/libwheelleg_velocity.so，含旧/新 C ABI
+make wheelleg-controller-test      # 旧基线原生测试 + 新架构原生测试 + Python 回归
+make wheelleg-experiment           # 12-DOF + 统一控制器固定 10 组实验
+python3 -m hal.sim.wheelleg        # 默认 12-DOF / unified 后端
 ```
 
-Windows 本地可用 [build_wheelleg_controller.ps1](../../build_wheelleg_controller.ps1) 生成 DLL；[start_wheelleg.ps1](../../start_wheelleg.ps1) 默认仍使用旧的 `reference` 后端，只有显式传入 `-Controller cpp` 才会构建并加载 C++ 控制器，因此不破坏原来的启动方式。
+Windows：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build_wheelleg_controller.ps1
-powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1 -Controller cpp
+powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1 -Headless
+powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1
 ```
 
-逐周期 CSV 的旧 18 列保持顺序不变，末尾追加真值车身速度、目标速度、实际使用的延迟观测速度、前馈、反馈、限幅前轮速与饱和标志。Phase-1 的固定 10 组实验、验收门槛和结果见[实验记录](../../docs/experiments/wheelleg_phase1.md)。
+Windows DLL 链接必须使用 `-Wl,--exclude-all-symbols`；MinGW 默认导出 CRT/libstdc++ 符号会干扰同进程 MuJoCo 的模型加载。统一 C ABI 也不使用全局 `operator new`，句柄用 `malloc + placement new` 显式管理，实时 `update` 无分配。默认启动脚本使用 12-DOF `unified`；`-Controller reference` / `cpp` 保留旧基线对照。
+
+原生架构验收在 [wheelleg_controller_architecture_test.cpp](../../tests/wheelleg_controller_architecture_test.cpp)，Python 适配/真实闭环在 [wheelleg_unified_controller_test.py](../../tests/wheelleg_unified_controller_test.py)，状态估计、过期观测、旧新输出与零分配均有对应断言。v0.1 的原始 16-DOF 记录保存在 Git 标签 `wheelleg-v0.1`。
 
 ## 容易踩的坑
 
-- 不要把 `kp` 当成轮执行器内部的 `Kd`；这里是外环车身速度反馈。
-- 不要绕过 C++ 核心在 Python 里重写一份公式，否则仿真与真机可能悄悄分叉。
-- 不要把旧版纯 Python `StanceDriveController` 删掉；它保留为回归对照，CLI 默认后端也仍是它。
-- 80 ms 延迟在给定名义仿真中仍能 UPRIGHT，不等于真机或所有路面上都稳定。
+- 不要把 `RobotConfig::joint_count`、旧的 12 腿观测布局和 MuJoCo 原始 XML 顺序混为一谈：三者用途不同；新活动顺序以 `RobotConfig` 为准。
+- 不要把旧 `velocity.hpp` 改写成新接口的薄壳；它必须保持 v0.1 数值，才能做旧新对照。
+- 12-DOF 只是取消主动髋外展；不能删除对应 link 的质量/惯量或把整机变轻。
+- 当前没有实现转向、运动学/动力学模型、LQR/MPC/RL 或真机 STM32/CAN；接口与数据字段已预留，但真实执行仍只有直线速度控制。

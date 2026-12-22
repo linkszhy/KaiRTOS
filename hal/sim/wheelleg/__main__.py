@@ -11,7 +11,6 @@ from .constants import (
     CONTROL_PERIOD_S,
     MANIFEST_JSON,
     MAX_OBSERVATION_AGE_S,
-    SCENE_XML,
 )
 
 
@@ -43,12 +42,18 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--controller",
-        choices=("reference", "cpp"),
-        default="reference",
+        choices=("unified", "reference", "cpp"),
+        default="unified",
         help=(
-            "controller backend: legacy Python reference (default) or the "
-            "C++ Phase-1 controller loaded through its C ABI"
+            "controller backend: unified C++ 12-DOF interface (default), legacy "
+            "Python reference, or the original v0.1 C ABI implementation"
         ),
+    )
+    parser.add_argument(
+        "--profile",
+        choices=("12dof", "16dof_reference"),
+        default="12dof",
+        help="MuJoCo model profile: 12-DOF active robot (default) or full 16-DOF reference",
     )
     parser.add_argument(
         "--library",
@@ -85,16 +90,22 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_info() -> int:
-    """加载模型并打印尺寸、质量、执行器契约和来源文件哈希。"""
+def _print_info(profile: str = "12dof") -> int:
+    """加载指定 profile 的模型并打印尺寸、自由度、执行器契约和来源文件哈希。
+
+    参数：
+        profile: "12dof" 或 "16dof_reference"。
+    """
     from .model import WheelLegModel
 
-    model = WheelLegModel()
+    model = WheelLegModel(profile=profile)
     facts = model.describe()
     manifest = json.loads(MANIFEST_JSON.read_text(encoding="utf-8"))
-    print(f"scene_xml={SCENE_XML}")
+    print(f"scene_xml={facts['scene_xml']}")
     print(f"manifest={MANIFEST_JSON}")
     print(f"total_mass_kg={facts['total_mass_kg']:.4f}")
+    print(f"profile={facts['profile']} dof={facts['dof']}")
+    print(f"hip_abduction_actuated={facts['hip_abduction_actuated']}")
     print(f"nq={facts['nq']} nv={facts['nv']} nu={facts['nu']}")
     print(f"physics_timestep_s={facts['timestep_s']:.6f}")
     print(f"control_hz={facts['control_hz']}")
@@ -128,14 +139,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         from .control import StanceDriveController
         from .cpp_controller import CppControllerLibraryError, CppVelocityController
+        from .model import WheelLegModel
         from .simulation import SimulationConfig, WheelLegSimulation
+        from .unified_controller import UnifiedCppController
     except ImportError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     if args.info:
         try:
-            return _print_info()
+            return _print_info(args.profile)
         except ImportError as exc:
             print(str(exc), file=sys.stderr)
             return 2
@@ -150,8 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--seconds must be positive")
     if args.viewer and args.csv is not None:
         parser.error("--csv is only available in headless mode")
-    if args.library is not None and args.controller != "cpp":
-        parser.error("--library is only valid with --controller cpp")
+    if args.library is not None and args.controller == "reference":
+        parser.error("--library is only valid with a C++ controller backend")
     if args.viewer and args.seconds is not None and args.seconds <= 0:
         parser.error("--seconds must be positive")
 
@@ -162,7 +175,14 @@ def main(argv: list[str] | None = None) -> int:
         observation_delay_s=args.delay_ms / 1000.0,
         max_observation_age_s=args.max_age_ms / 1000.0,
     )
-    if args.controller == "cpp":
+    if args.controller == "unified":
+        try:
+            controller = UnifiedCppController(library_path=args.library)
+            controller.linear_velocity_mps = args.vx
+        except (CppControllerLibraryError, ValueError) as exc:
+            print(f"wheelleg controller error: {exc}", file=sys.stderr)
+            return 2
+    elif args.controller == "cpp":
         try:
             controller = CppVelocityController(library_path=args.library)
             controller.linear_velocity_mps = args.vx
@@ -174,7 +194,11 @@ def main(argv: list[str] | None = None) -> int:
         controller.linear_velocity_mps = args.vx
 
     try:
-        simulation = WheelLegSimulation(controller=controller, config=config)
+        simulation = WheelLegSimulation(
+            model=WheelLegModel(profile=args.profile),
+            controller=controller,
+            config=config,
+        )
     except (ImportError, ValueError) as exc:
         print(f"wheelleg simulation configuration error: {exc}", file=sys.stderr)
         return 2

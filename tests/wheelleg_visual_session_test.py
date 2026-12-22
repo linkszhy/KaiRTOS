@@ -12,7 +12,6 @@ sys.path.insert(0, str(ROOT))
 try:
     import mujoco
     from hal.sim.wheelleg.constants import CONTROL_PERIOD_S
-    from hal.sim.wheelleg.cpp_controller import CppVelocityController
     from hal.sim.wheelleg.experiments import (
         PHASE1_EXPERIMENTS,
         _build_experiment_metrics,
@@ -20,6 +19,7 @@ try:
     )
     from hal.sim.wheelleg.model import WheelLegModel
     from hal.sim.wheelleg.simulation import SimulationConfig, WheelLegSimulation
+    from hal.sim.wheelleg.unified_controller import UnifiedCppController
     from hal.sim.wheelleg.visual_tests import (
         VisualTestSession,
         format_console_result,
@@ -71,7 +71,7 @@ def test_visual_session_matches_headless_experiment():
     model = WheelLegModel()
     expected_age_ms = expected_observation_age_ms(spec, model.physics_dt)
     check(close(expected_age_ms, 40.0), "40 ms 延迟应量化为 40.0 ms")
-    controller = CppVelocityController()
+    controller = UnifiedCppController()
     controller.linear_velocity_mps = spec.target_vx_mps
     simulation = WheelLegSimulation(
         model=model,

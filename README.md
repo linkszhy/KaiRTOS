@@ -8,7 +8,7 @@
 
 KaiRTOS 将周期调度、带时间戳的观测缓冲、控制算法和设备接口集成在同一个控制循环中。每次输出都能追溯到对应的采样时刻、控制器请求值和实际施加值。研究者可以固定模型与控制器，单独改变观测延迟，量化时序变化对闭环性能的影响。
 
-当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**，并附带可选的 **16 自由度轮腿机器人 MuJoCo 仿真及 Phase-1 C++17 速度控制器**。C 示例可在普通 Linux 主机上运行，无需机器人硬件。
+当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**，并附带可选的 **轮腿机器人 MuJoCo 仿真**：默认 12-DOF 主动方案，保留 16-DOF 参考模型，统一 C++17 `RobotConfig / RobotObservation / RobotState / MotionCommand / RobotAction / Controller` 接口及迁移后的速度控制器。C 示例可在普通 Linux 主机上运行，无需机器人硬件。
 
 ## 系统架构
 
@@ -57,17 +57,17 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 
 ![RC_WheelLeg 16 自由度轮腿机器人在 MuJoCo 中直线行驶](docs/wheelleg_sim.gif)
 
-*图为 MuJoCo 实际渲染：机器人从默认站姿加速到 `0.20 m/s` 并直行。*
+*上图为原始 16-DOF 展示渲染：从默认站姿加速到 `0.20 m/s` 并直行。当前默认仿真已改为由同一模型派生的 12-DOF 主动方案。*
 
-[轮腿仿真模块](hal/sim/wheelleg/README.md) 将 RC_WheelLeg 的 16 自由度机器人接入了 KaiRTOS。机器人没有重新建模：17 个 STL 网格、原始场景与 MJCF 从上游训练目录逐字节复制，总质量 `18.0377 kg`。默认站姿、腿/轮执行器、关节顺序，以及 53 维观测 / 16 维动作契约，都按当前训练与 Sim2Sim 配置加载；每个模型文件的来源和 SHA-256 记录在[校验清单](hal/sim/wheelleg/mjcf/MANIFEST.json)。
+[轮腿仿真模块](hal/sim/wheelleg/README.md) 引入上游 RC_WheelLeg 模型，原始 16-DOF 的 19 项文件仍逐字节保留在 [mjcf](hal/sim/wheelleg/mjcf/MANIFEST.json)。按减配示意图，当前默认 [12-DOF 派生模型](hal/sim/wheelleg/mjcf_12dof/README.md) 固定四条腿的髋外展（保留固定 link 的质量/惯量），每条腿保留髋俯仰、膝和驱动轮，即 8 个腿关节电机 + 4 个轮电机；`nq=19, nv=18, nu=12`，总质量仍 `18.0377 kg`。16-DOF 模型可用 `--profile 16dof_reference` 或 `WheelLegModel(profile="16dof_reference")` 加载。
 
-仿真是独立于小车 C 闭环的 Python HAL 层：物理步长沿用模型的 `2 ms`，控制器以 `50 Hz` 运行。默认仍使用纯 Python 的站姿/直行参考控制器；新增的 [轮腿速度控制器](controllers/wheelleg/README.md) 用 C++17 实现默认站姿保持、轮速前馈、车身速度比例反馈、校正量与轮速双重限幅、非法输入检测和诊断输出，并通过 C ABI 动态库供仿真调用。`--delay-ms` 按“取不晚于目标时刻的最新帧”的语义延迟观测；`--csv` 逐控制周期记录真实状态、选中观测、轮速目标以及 C++ 控制器的前馈/反馈/饱和诊断。
+仿真是独立于小车 C 闭环的 Python HAL 层：物理步长沿用模型 `2 ms`，控制器 `50 Hz`。默认控制路径为 [统一 C++ 接口](docs/architecture/wheelleg_control_interface.md)：`RobotObservation -> WheelLegStateEstimator -> RobotState`，再与 `MotionCommand` 和集中了质量/惯量/关节/执行器/控制参数的 `RobotConfig` 一起送入 `Controller::update -> RobotAction`。当前迁移的速度控制器继续做默认站姿、轮速前馈、车身速度反馈、两级限幅和诊断；v0.1 原始实现与旧 C ABI 保留作同输入比较，旧 Python 参考控制器也可用 `--controller reference` 选择。`--delay-ms` 保持“最新不晚于目标时刻”的延迟语义，`--csv` 逐周期记录真值状态、选中观测、目标和诊断。
 
 **Windows 一键启动**：首次运行会自动创建项目内的 `.venv` 并安装依赖，之后直接打开查看器。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1
-# 可选：使用 Phase-1 C++ 控制器（需要 PATH 中有 g++）
+# 旧基线对照可按需选择
 powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1 -Controller cpp
 ```
 
@@ -79,14 +79,14 @@ python3 -m hal.sim.wheelleg --info
 mkdir -p results
 python3 -m hal.sim.wheelleg --seconds 5 --vx 0.2 --csv results/wheelleg.csv
 python3 -m hal.sim.wheelleg --viewer
-# 构建 C ABI 动态库并改用 C++ 控制器
+# 构建 C ABI 动态库；默认已是 12-DOF + unified C++ 控制器
 make wheelleg-controller-lib
-python3 -m hal.sim.wheelleg --controller cpp --seconds 5 --vx 0.2 --csv results/wheelleg_cpp.csv
-# 重跑固定的 10 组 Phase-1 实验
+python3 -m hal.sim.wheelleg --controller unified --seconds 5 --vx 0.2 --csv results/wheelleg.csv
+# 重跑 12-DOF 统一控制器的 10 组基线实验
 python3 -m hal.sim.wheelleg.experiments --output results/wheelleg_phase1
 ```
 
-默认的纯 Python 参考控制器只做站立和直线行驶；Phase-1 C++ 控制器同样只做站姿保持与直线速度控制，不包含转向、trot 或策略权重回放，也尚未接入 C 的 `kr_loop` 或真机执行器。模型选择理由、一致性边界和完整测试见[轮腿仿真说明](hal/sim/wheelleg/README.md)，10 组结果与验收边界见[Phase-1 基线实验](docs/experiments/wheelleg_phase1.md)。
+当前统一控制器只做站姿保持与直线速度控制，不包含转向、trot、越障、动力学、LQR/MPC/RL 或策略权重回放，也尚未接入 C 的 `kr_loop` 或真机执行器。模型一致性边界见[轮腿仿真说明](hal/sim/wheelleg/README.md)，数据流和旧新对照见[统一接口架构](docs/architecture/wheelleg_control_interface.md)，10 组结果与验收边界见[Phase-1 基线实验](docs/experiments/wheelleg_phase1.md)。
 
 Windows 下可直接运行真实 MuJoCo 测试脚本：先构建 DLL、检查依赖、运行故障注入回归和全部 10 组实验，再**默认打开 MuJoCo 窗口逐组播放轮腿机器人**。窗口左上角实时显示工况、目标速度、延迟、仿真计时、实测速度/倾角/最低高度和 PASS/FAIL；每组结束停留显示结果，然后自动进入下一组。`N` 在结果结束后切到下一组，`R` 从头重播，关闭窗口退出。服务器或 CI 可加 `-Headless` 只跑数据测试：
 
@@ -121,13 +121,13 @@ mkdir -p results
 
 ## 项目状态与路线
 
-KaiRTOS 目前处于软件原型阶段。运行时采用单线程非抢占式调度，依赖 Linux 管理线程、内存和硬件资源，尚无硬实时保证。现有 C 设备接口仍使用小车水平力；轮腿机器人目前通过独立的 MuJoCo 仿真、16 维动作契约和 Phase-1 C++ 速度控制器验证，尚未接入 C 运行时和真机执行器。
+KaiRTOS 目前处于软件原型阶段。运行时采用单线程非抢占式调度，依赖 Linux 管理线程、内存和硬件资源，尚无硬实时保证。现有 C 设备接口仍使用小车水平力；轮腿机器人目前通过独立的 MuJoCo 12-DOF 仿真、统一 C++ 控制器/状态/动作接口和迁移后的速度控制器验证，尚未接入 C 运行时和真机执行器。
 
 后续工作围绕三个可验证的目标展开。
 
 - **调度与控制协同**　引入任务计算开销和截止时间，在相同负载下比较不同调度策略的控制误差与逾期率。
 - **时序回放**　将树莓派上的实测时序映射到仿真的观测到达与动作生效时刻，分别评估感知和执行延迟。
-- **轮腿平台接入**　已完成原模型引入、MuJoCo 仿真与 Phase-1 速度控制基线；下一步补齐运动学、状态估计和轮腿统一接口，再定义实物 HAL、完成 STM32/CAN 离线报文与板端测试。
+- **轮腿平台接入**　已完成原模型引入、MuJoCo 仿真、12-DOF 减配派生、统一 RobotState/MotionCommand/RobotConfig/RobotAction 接口、最小状态估计器和速度控制器迁移；下一步实现运动学、动力学、姿态控制等算法，再定义实物 HAL、完成 STM32/CAN 离线报文与板端测试。
 
 ## 参与贡献
 

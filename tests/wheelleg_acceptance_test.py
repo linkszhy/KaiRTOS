@@ -22,7 +22,6 @@ sys.path.insert(0, str(ROOT))
 try:
     import mujoco
     from hal.sim.wheelleg.control import StanceDriveController  # noqa: E402
-    from hal.sim.wheelleg.cpp_controller import CppVelocityController  # noqa: E402
     from hal.sim.wheelleg.experiments import (  # noqa: E402
         ExperimentSpec,
         OBSERVATION_AGE_TOLERANCE_MS,
@@ -34,6 +33,7 @@ try:
         SimulationConfig,
         WheelLegSimulation,
     )
+    from hal.sim.wheelleg.unified_controller import UnifiedCppController  # noqa: E402
 except ImportError as exc:  # pragma: no cover - optional dependency path
     if os.environ.get("KAIRTOS_REQUIRE_SIM_DEPS") == "1":
         print(
@@ -137,7 +137,7 @@ def test_delay_acceptance_rejects_latest_observation_fault():
     )
     expected_age_ms = 80.0
 
-    controller = CppVelocityController()
+    controller = UnifiedCppController()
     controller.linear_velocity_mps = spec.target_vx_mps
     correct_simulation = WheelLegSimulation(
         model=WheelLegModel(),
@@ -161,7 +161,7 @@ def test_delay_acceptance_rejects_latest_observation_fault():
         "正确工况稳态窗口不应出现观测年龄偏差",
     )
 
-    fault_controller = CppVelocityController()
+    fault_controller = UnifiedCppController()
     fault_controller.linear_velocity_mps = spec.target_vx_mps
     fault_simulation = LatestObservationFaultSimulation(
         model=WheelLegModel(),

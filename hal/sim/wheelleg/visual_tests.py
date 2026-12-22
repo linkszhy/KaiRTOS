@@ -19,6 +19,7 @@ import math
 import sys
 import time
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -26,7 +27,6 @@ import numpy as np
 from .constants import CONTROL_PERIOD_S, MAX_OBSERVATION_AGE_S
 from .cpp_controller import (
     CppControllerLibraryError,
-    CppVelocityController,
 )
 from .experiments import (
     PHASE1_EXPERIMENTS,
@@ -43,6 +43,7 @@ from .simulation import (
     WheelLegSimulation,
     _body_forward_vx,
 )
+from .unified_controller import UnifiedCppController
 
 DEFAULT_DWELL_S = 1.5  # 每组结束后在窗口里停留显示结果的时间，单位 s。
 
@@ -83,7 +84,7 @@ class VisualTestSession:
     def _prepare_case(self) -> None:
         """为当前工况重置模型、速度指令、历史队列、记录和峰值统计。"""
         self.spec = self.specs[self.case_index]
-        self.controller = CppVelocityController(
+        self.controller = UnifiedCppController(
             library_path=self.library_path,
             kp=self.spec.kp,
             correction_limit_rad_s=self.spec.correction_limit_rad_s,
@@ -157,7 +158,8 @@ class VisualTestSession:
                 delayed = self.history[0]
                 age_ms = (truth.time_s - delayed.time_s) * 1000.0
                 self.simulation._check_observation_age(age_ms)
-                leg_targets, wheel_targets = self.controller.act(delayed)
+                observed = replace(delayed, age_s=age_ms / 1000.0)
+                leg_targets, wheel_targets = self.controller.act(observed)
                 self.model.set_action(leg_targets, wheel_targets)
                 self.records.append(
                     self.simulation._record(

@@ -8,7 +8,7 @@
 | 想知道 Linux、KaiRTOS 和 RTOS 之间的关系 | [架构与取舍](architecture/README.md) |
 | 给四个人派活，安排读书与验收 | [分工和首轮任务](team/README.md) |
 | 复现 40 ms 的观测延迟 | [实验手册](experiments/README.md) |
-| 运行 16 自由度轮腿机器人的 MuJoCo 仿真 | [轮腿仿真](../hal/sim/wheelleg/README.md) |
+| 运行默认 12-DOF（保留 16-DOF 参考）的轮腿 MuJoCo 仿真 | [轮腿仿真](../hal/sim/wheelleg/README.md) |
 | 查看轮腿 Phase-1 速度控制器的 10 组基线与验收 | [轮腿控制器基线实验](experiments/wheelleg_phase1.md) |
 | 准备树莓派和 STM32 | [硬件接入路线](hardware/README.md) |
 | 准备发起 PR 或第一次推送 | [协作说明](../CONTRIBUTING.md) |

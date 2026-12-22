@@ -31,8 +31,12 @@ except ImportError as exc:  # pragma: no cover - optional dependency path
 
 from hal.sim.wheelleg.constants import (  # noqa: E402
     ACTUATOR_NAMES,
+    ACTUATOR_NAMES_12DOF,
     DEFAULT_LEG_POSITION_RAD,
     LEG_JOINT_NAMES,
+    LEG_JOINT_NAMES_12DOF,
+    PROFILE_12DOF,
+    PROFILE_16DOF_REFERENCE,
     WHEEL_JOINT_NAMES,
 )
 from hal.sim.wheelleg.control import (  # noqa: E402
@@ -71,8 +75,8 @@ def close(actual, expected, tol=1e-9):
 
 
 def test_model_contract():
-    """核对真实模型的质量、步长、执行器参数、默认姿态与 53 维策略观测。"""
-    model = WheelLegModel()
+    """核对 16-DOF 参考模型与默认 12-DOF 模型的质量、结构、执行器和观测布局。"""
+    model = WheelLegModel(profile=PROFILE_16DOF_REFERENCE)
     check(close(model.total_mass_kg, 18.0377, 1e-4), "compiled mass")
     check(close(model.physics_dt, 0.002), "compiled timestep")
     check(model.model.nq == 23 and model.model.nv == 22 and model.model.nu == 16, "sizes")
@@ -127,7 +131,24 @@ def test_model_contract():
         pass
     else:
         raise AssertionError("NaN leg target was accepted")
-    print("PASS model / mass, timestep, actuators, reset pose and 53-D observation")
+
+    model12 = WheelLegModel()
+    check(model12.profile == PROFILE_12DOF and model12.dof == 12, "默认模型应为 12-DOF")
+    check(model12.model.nq == 19 and model12.model.nv == 18 and model12.model.nu == 12, "12-DOF sizes")
+    check(close(model12.total_mass_kg, 18.0377, 1e-4), "12-DOF 质量必须沿用上游模型")
+    check(set(model12.actuator_ids) == set(ACTUATOR_NAMES_12DOF), "12-DOF 活动执行器")
+    check(tuple(model12.leg_joint_names) == LEG_JOINT_NAMES_12DOF, "12-DOF 腿关节顺序")
+    state12 = model12.observe()
+    for fixed_index in (0, 3, 6, 9):
+        check(state12.leg_joint_positions_rad[fixed_index] == 0.0, "固定外展位置补零")
+        check(state12.leg_joint_velocities_rad_s[fixed_index] == 0.0, "固定外展速度补零")
+    check(state12.wheel_contact_mask == 0b1111, "默认四轮均接地")
+    check(state12.joint_torques_nm is not None and state12.joint_torques_nm.shape == (16,), "力矩稳定布局")
+    model12.set_action([0.0, 0.6, -1.0] * 4, [0.0] * 4)
+    check(close(model12.data.ctrl[model12.actuator_ids["fl_hip_pitch_joint"]], 0.6),
+          "12-DOF 位置目标按名字映射")
+    check("fl_hip_abduction_joint" not in model12.actuator_ids, "外展关节必须固定")
+    print("PASS models / 16-DOF reference and default 12-DOF mass, joints, contacts and layout")
 
 
 def test_action_mapping():
@@ -155,7 +176,7 @@ def test_action_mapping():
 def test_reference_control_and_delay():
     """用真实 MuJoCo 核对参考控制器站立、前进、倒车及 40 ms 观测历史。"""
     controller = StanceDriveController()
-    model = WheelLegModel()
+    model = WheelLegModel(profile=PROFILE_16DOF_REFERENCE)
     sim = WheelLegSimulation(
         model=model,
         controller=controller,
@@ -173,7 +194,7 @@ def test_reference_control_and_delay():
     controller = StanceDriveController()
     controller.linear_velocity_mps = 0.2
     sim = WheelLegSimulation(
-        model=WheelLegModel(),
+        model=WheelLegModel(profile=PROFILE_16DOF_REFERENCE),
         controller=controller,
         config=SimulationConfig(duration_s=3.0),
     )
@@ -186,7 +207,7 @@ def test_reference_control_and_delay():
     controller = StanceDriveController()
     controller.linear_velocity_mps = -0.2
     sim = WheelLegSimulation(
-        model=WheelLegModel(),
+        model=WheelLegModel(profile=PROFILE_16DOF_REFERENCE),
         controller=controller,
         config=SimulationConfig(duration_s=1.5),
     )
@@ -196,7 +217,7 @@ def test_reference_control_and_delay():
 
     controller = StanceDriveController()
     sim = WheelLegSimulation(
-        model=WheelLegModel(),
+        model=WheelLegModel(profile=PROFILE_16DOF_REFERENCE),
         controller=controller,
         config=SimulationConfig(
             duration_s=0.2,
