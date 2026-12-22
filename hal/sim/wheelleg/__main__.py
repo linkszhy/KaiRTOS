@@ -16,6 +16,7 @@ from .constants import (
 
 
 def _parser() -> argparse.ArgumentParser:
+    """构造轮腿仿真命令行解析器，声明后端、观测延迟和 CSV 等选项。"""
     parser = argparse.ArgumentParser(
         prog="python3 -m hal.sim.wheelleg",
         description=(
@@ -39,6 +40,24 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="reference forward speed command in m/s, from -1.0 to 1.0 (default 0.0)",
+    )
+    parser.add_argument(
+        "--controller",
+        choices=("reference", "cpp"),
+        default="reference",
+        help=(
+            "controller backend: legacy Python reference (default) or the "
+            "C++ Phase-1 controller loaded through its C ABI"
+        ),
+    )
+    parser.add_argument(
+        "--library",
+        type=Path,
+        default=None,
+        help=(
+            "path to libwheelleg_velocity.so/.dll for --controller cpp "
+            "(default: build/libwheelleg_velocity.*)"
+        ),
     )
     parser.add_argument(
         "--delay-ms",
@@ -67,6 +86,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def _print_info() -> int:
+    """加载模型并打印尺寸、质量、执行器契约和来源文件哈希。"""
     from .model import WheelLegModel
 
     model = WheelLegModel()
@@ -94,11 +114,20 @@ def _print_info() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """解析参数并运行查看器或无窗口仿真。
+
+    返回 0 表示运行完成；1 表示仿真/查看器失败；2 表示依赖、
+    控制器配置或命令行参数错误。
+
+    参数：
+        argv: 可选命令行参数列表；None 时由 argparse 读取 sys.argv。
+    """
     parser = _parser()
     args = parser.parse_args(argv)
 
     try:
         from .control import StanceDriveController
+        from .cpp_controller import CppControllerLibraryError, CppVelocityController
         from .simulation import SimulationConfig, WheelLegSimulation
     except ImportError as exc:
         print(str(exc), file=sys.stderr)
@@ -121,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--seconds must be positive")
     if args.viewer and args.csv is not None:
         parser.error("--csv is only available in headless mode")
+    if args.library is not None and args.controller != "cpp":
+        parser.error("--library is only valid with --controller cpp")
     if args.viewer and args.seconds is not None and args.seconds <= 0:
         parser.error("--seconds must be positive")
 
@@ -131,8 +162,16 @@ def main(argv: list[str] | None = None) -> int:
         observation_delay_s=args.delay_ms / 1000.0,
         max_observation_age_s=args.max_age_ms / 1000.0,
     )
-    controller = StanceDriveController()
-    controller.linear_velocity_mps = args.vx
+    if args.controller == "cpp":
+        try:
+            controller = CppVelocityController(library_path=args.library)
+            controller.linear_velocity_mps = args.vx
+        except (CppControllerLibraryError, ValueError) as exc:
+            print(f"wheelleg controller error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        controller = StanceDriveController()
+        controller.linear_velocity_mps = args.vx
 
     try:
         simulation = WheelLegSimulation(controller=controller, config=config)

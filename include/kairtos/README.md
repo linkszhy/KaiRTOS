@@ -11,10 +11,11 @@
 | [runtime.h](runtime.h) | kr_scheduler、kr_every、kr_tick、kr_sample、kr_history、kr_at |
 | [control.h](control.h) | kr_cart_io、kr_controller、kr_config、kr_frame、kr_loop |
 | [clock.h](clock.h) | kr_clock_ns、kr_wait_until_ns，单位为纳秒 |
+| [wheelleg_velocity.h](wheelleg_velocity.h) | WheelLegVelocityConfig、Observation、Action、Diagnostics、wheelleg_velocity_compute |
 
 **坐标**　小车位移 x_m 和速度 v_mps 向右为正。摆杆竖直时 pitch_rad 为零，向右倾斜为正，rate_rad_s 是角速度。sampled_ms 为同一运行起点下的毫秒。输出仅表示水平力 N。
 
-**生命周期**　把对象置零，保持设备和控制器上下文有效。kr_init 成功后传入从零开始连续的时刻。运行期间避免复制或移动 kr_loop，因为回调保存了原地址。结束时调用 kr_stop，再释放上下文。初始化失败应由调用者释放自己已持有的资源。
+**生命周期**　把对象置零，保持设备和控制器上下文有效。kr_init 成功后传入从零开始连续的时刻。运行期间避免复制或移动 kr_loop，因为回调保存了原地址。结束时调用 kr_stop，再释放上下文。初始化失败应由调用者释放自己已持有的资源。轮腿 C ABI 不分配资源：先调用 `wheelleg_velocity_default_config`，每次把只读配置、观测与调用者自己的输出结构体传给 `wheelleg_velocity_compute`；非零返回码表示失败，输出不被修改。
 
 ## 动手验证
 

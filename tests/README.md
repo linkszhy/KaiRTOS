@@ -14,6 +14,9 @@
 | `make check` | 合并运行上面所有检查 |
 | `python3 tests/wheelleg_model_test.py` | [轮腿模型来源与结构测试](wheelleg_model_test.py)，核对哈希、XML、质量、关节与执行器，不需要 MuJoCo |
 | `make wheelleg-check` | 额外运行[轮腿仿真测试](wheelleg_sim_test.py)；缺少可选依赖时打印 SKIP |
+| `make wheelleg-controller-test` | [C++ 控制律测试](wheelleg_velocity_test.cpp)、[Python/ctypes + MuJoCo 集成测试](wheelleg_controller_test.py)、[验收/末步故障注入测试](wheelleg_acceptance_test.py)和[可视化状态机回归](wheelleg_visual_session_test.py)，检查前馈/反馈、限幅、非法输入、ABI、延迟与 CSV 诊断 |
+| `python3 -m hal.sim.wheelleg.experiments` | 固定 10 组 Phase-1 仿真及验收，默认输出到 `results/wheelleg_phase1/` |
+| `powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1` | Windows 一键运行全部真实 MuJoCo 测试和 10 组实验，随后在 MuJoCo 窗口里逐组实时驱动轮腿并显示 HUD；`-Headless` 可只跑数据测试 |
 
 文档检查跳过生成目录 build、results、缓存和隐藏目录。不要在临时可见目录放个人数据。
 
@@ -24,5 +27,9 @@
 ## 容易踩的坑
 
 测试需要 Python 默认模式，请勿加 -O 禁用断言。Linux 测试只检查数据一致性，避免让机器负载影响通过与否。真实设备、线程抢占和硬实时保证不在验证范围。
+
+缺少 NumPy/MuJoCo 时，本地直接运行轮腿仿真测试会打印 `SKIP` 并以 0 退出；设置环境变量 `KAIRTOS_REQUIRE_SIM_DEPS=1` 后，任何这类跳过都会打印 `FAIL` 并以 2 退出。CI 显式安装依赖并设置该变量，然后运行完整检查与 10 组实验，因此不会出现“没有执行仿真测试却显示绿色”的情况。观测延迟验收要求实际稳态年龄等于按物理步长量化后的设定值，并统计从达到该延迟起所有控制周期的年龄偏差；`wheelleg_acceptance_test.py` 会注入“始终使用最新帧”故障确认验收器能拒绝。
+
+Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.venv/pyvenv.cfg`。若 `uv` 把 `home` 指向 `WindowsApps` 下的商店 Python 别名，启动器可能在连续子进程间偶发返回 101（`Unable to create process using ...`）；脚本会把 `home` 改成 `py` 启动器找到的同主次版本稳定安装目录，并用虚拟环境 `python.exe` 探测一次。修复失败会恢复原 `pyvenv.cfg`，运行命令只重试一次 101，不改变测试断言或验收标准。
 
 所有命令从项目根目录执行。

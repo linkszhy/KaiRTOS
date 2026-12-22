@@ -5,16 +5,21 @@
     powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1
     powershell -ExecutionPolicy Bypass -File .\start_wheelleg.ps1 -Seconds 5
 
-脚本只做三件事：
+脚本做这些事：
 1. 找到系统 Python，创建项目自己的 .venv 虚拟环境；
 2. 首次运行时安装 requirements.txt 里的 MuJoCo 依赖；
-3. 启动 python -m hal.sim.wheelleg --viewer。
+3. 如选择 -Controller cpp，构建或复用 C++ 控制器 DLL；
+4. 启动 python -m hal.sim.wheelleg --viewer。
 不会修改全局 Python 环境。
 #>
 
 param(
     # 可选：只显示指定秒数后自动关闭；默认 0 表示一直显示，直到手动关闭窗口。
-    [double]$Seconds = 0
+    [double]$Seconds = 0,
+
+    # 默认保持旧版纯 Python 参考控制器；cpp 使用 Phase-1 C++ 控制器 + C ABI。
+    [ValidateSet('reference', 'cpp')]
+    [string]$Controller = 'reference'
 )
 
 # 下面每一步都显式检查返回码，失败时由 Stop-WithError 提示并退出。
@@ -22,6 +27,7 @@ param(
 
 # 统一的错误退出函数，方便看到失败原因。
 function Stop-WithError {
+    # 要展示给用户的启动/依赖/构建错误说明。
     param([string]$Message)
     Write-Host ""
     Write-Host "[错误] $Message" -ForegroundColor Red
@@ -32,6 +38,7 @@ function Stop-WithError {
 
 # 切换到脚本所在目录，保证后续相对路径都指向项目根目录。
 Set-Location -LiteralPath $PSScriptRoot
+. (Join-Path $PSScriptRoot 'wheelleg_venv.ps1')
 
 # 虚拟环境和依赖文件的固定位置。
 $VenvDir        = Join-Path $PSScriptRoot '.venv'
@@ -81,6 +88,9 @@ if (-not (Test-Path -LiteralPath $VenvPython)) {
     }
 }
 
+# 修复 uv 虚拟环境可能指向 WindowsApps 临时别名的问题，避免查看器偶发启动失败。
+[void](Repair-WheellegVenvHome -VenvDir $VenvDir)
+
 # 检查虚拟环境里能否导入 MuJoCo 和 NumPy。第一次运行通常会在这里触发安装。
 Write-Host '检查仿真依赖 ...'
 & $VenvPython -c 'import mujoco, numpy' 2>$null | Out-Null
@@ -92,15 +102,26 @@ if ($LASTEXITCODE -ne 0) {
     }
 }
 
+# 选择 C++ 控制器时先增量构建 DLL；构建失败不会回退成另一套算法，避免误把
+# reference 的结果当作 C++ 控制器的实验数据。
+if ($Controller -eq 'cpp') {
+    $Builder = Join-Path $PSScriptRoot 'build_wheelleg_controller.ps1'
+    Write-Host '检查 C++ 控制器动态库 ...'
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $Builder
+    if ($LASTEXITCODE -ne 0) {
+        Stop-WithError 'C++ 控制器构建失败，请先修复上面的 g++ 错误。'
+    }
+}
+
 # 启动查看器。关闭 MuJoCo 窗口后脚本结束。
 if ($Seconds -lt 0) {
     Stop-WithError '-Seconds 不能小于 0。'
 }
-$ViewerArgs = @('-m', 'hal.sim.wheelleg', '--viewer')
+$ViewerArgs = @('-m', 'hal.sim.wheelleg', '--controller', $Controller, '--viewer')
 if ($Seconds -gt 0) {
     $ViewerArgs += @('--seconds', $Seconds)
 }
-Write-Host '启动 MuJoCo 查看器：W/S 前进后退，R 重置站姿。' -ForegroundColor Green
+Write-Host "启动 MuJoCo 查看器（控制器：$Controller）：W/S 前进后退，R 重置站姿。" -ForegroundColor Green
 & $VenvPython @ViewerArgs
 if ($LASTEXITCODE -ne 0) {
     Stop-WithError 'MuJoCo 仿真退出异常。'

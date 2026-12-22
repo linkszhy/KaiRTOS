@@ -12,6 +12,8 @@ DEMO := $(B)/apps/demo.o $(B)/hal/sim/cart.o $(B)/controllers/balance/balance.o
 TEST := $(B)/tests/test_runtime.o
 EXTRA := $(CLOCK) $(TEST) $(B)/apps/timing.o
 
+include controllers/wheelleg/velocity.mk
+
 .PHONY: all demo compare timing paced c-test check clean wheelleg-sim wheelleg-check
 all: $(B)/kairtos $(B)/timing
 $(B)/%.o: %.c
@@ -38,7 +40,7 @@ paced: $(B)/kairtos
 	./$(B)/kairtos --paced
 timing: $(B)/timing
 	./$(B)/timing
-check: c-test all
+check: c-test all wheelleg-controller-test
 	python3 tests/system_test.py
 	python3 tests/docs_test.py
 	$(PYTHON) tests/wheelleg_model_test.py
@@ -49,7 +51,7 @@ clean:
 wheelleg-sim:
 	$(PYTHON) -m hal.sim.wheelleg --viewer
 
-wheelleg-check:
+wheelleg-check: wheelleg-controller-test
 	$(PYTHON) tests/wheelleg_model_test.py
 	$(PYTHON) tests/wheelleg_sim_test.py
 -include $(CORE:.o=.d) $(DEMO:.o=.d) $(EXTRA:.o=.d)

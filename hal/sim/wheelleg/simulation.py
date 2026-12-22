@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Protocol
 
 import numpy as np
 
@@ -48,6 +48,14 @@ CSV_COLUMNS = (
     "rr_wheel_target_rad_s",
     "contacts",
     "tilt_deg",
+    # 以下列只追加在末尾，旧 CSV 的前 18 列含义和顺序保持不变。
+    "forward_vx_mps",
+    "target_vx_mps",
+    "observed_vx_mps",
+    "feedforward_rad_s",
+    "feedback_rad_s",
+    "unsaturated_wheel_rad_s",
+    "wheel_saturated",
 )
 
 
@@ -55,35 +63,45 @@ CSV_COLUMNS = (
 class SimulationConfig:
     """Fixed conditions for a headless run; viewer uses all but duration."""
 
-    duration_s: float = 5.0
-    control_period_s: float = CONTROL_PERIOD_S
-    observation_delay_s: float = 0.0
-    max_observation_age_s: float = MAX_OBSERVATION_AGE_S
-    fall_tilt_deg: float = FALL_TILT_DEG
-    fall_height_m: float = FALL_HEIGHT_M
+    duration_s: float = 5.0                          # 无窗口仿真运行时长，单位 s。
+    control_period_s: float = CONTROL_PERIOD_S       # 控制器更新周期，单位 s；必须是物理步长的整数倍。
+    observation_delay_s: float = 0.0                 # 从历史队列选择观测的延迟，单位 s；不得为负。
+    max_observation_age_s: float = MAX_OBSERVATION_AGE_S  # 允许的观测最大年龄，单位 s。
+    fall_tilt_deg: float = FALL_TILT_DEG             # 触发停止的峰值倾角阈值，单位度。
+    fall_height_m: float = FALL_HEIGHT_M             # 触发停止的最低机身高度，单位 m。
 
 
 @dataclass(frozen=True)
 class ControlRecord:
     """One control update, evaluated against the current model truth."""
 
-    t_ms: float
-    sample_ms: float
-    age_ms: float
-    x_m: float
-    y_m: float
-    z_m: float
-    roll_deg: float
-    pitch_deg: float
-    yaw_deg: float
-    vx_mps: float
-    vy_mps: float
-    yaw_rate_rad_s: float
-    wheel_targets_rad_s: tuple[float, float, float, float]
-    contacts: int
-    tilt_deg: float
+    t_ms: float                                      # 当前真值时刻，单位毫秒。
+    sample_ms: float                                 # 控制器选中观测的采样时刻，单位毫秒。
+    age_ms: float                                    # 观测年龄 = 当前时刻 - 采样时刻，单位毫秒。
+    x_m: float                                       # 真值机身世界系 x 坐标，单位 m。
+    y_m: float                                       # 真值机身世界系 y 坐标，单位 m。
+    z_m: float                                       # 真值机身世界系 z 坐标，单位 m。
+    roll_deg: float                                  # 真值横滚角，单位度。
+    pitch_deg: float                                 # 真值俯仰角，单位度。
+    yaw_deg: float                                   # 真值偏航角，单位度。
+    vx_mps: float                                    # 真值世界系 x 方向线速度，单位 m/s。
+    vy_mps: float                                    # 真值世界系 y 方向线速度，单位 m/s。
+    yaw_rate_rad_s: float                            # 真值绕 z 轴角速度，单位 rad/s。
+    wheel_targets_rad_s: tuple[float, float, float, float]  # FL、FR、RL、RR 轮目标，单位 rad/s。
+    contacts: int                                    # 当前 MuJoCo 接触约束数量。
+    tilt_deg: float                                  # 真值合成倾角 hypot(roll, pitch)，单位度。
+    # 真值车身前进速度，以及控制器实际看到的延迟车身速度和目标值。
+    forward_vx_mps: float | None = None              # 真值车身前进速度（按偏航投影），单位 m/s。
+    target_vx_mps: float | None = None               # 当前控制器的目标车身前进速度，单位 m/s。
+    observed_vx_mps: float | None = None             # 控制器选中的延迟观测投影后的车身前进速度，单位 m/s。
+    # C++ 控制器诊断；纯 Python 参考控制器没有这些量时在 CSV 中留空。
+    feedforward_rad_s: float | None = None           # 前馈轮速 v_target / radius_m，单位 rad/s。
+    feedback_rad_s: float | None = None              # 限幅后的比例反馈，单位 rad/s。
+    unsaturated_wheel_rad_s: float | None = None     # 前馈 + 反馈、最终限幅前的轮速，单位 rad/s。
+    wheel_saturated: int | None = None               # 最终轮速是否饱和：1 是、0 否；无诊断时为 None。
 
     def as_row(self) -> dict[str, object]:
+        """把一条控制记录格式化为 CSV 行；缺失的控制器诊断列留空。"""
         return {
             "t_ms": f"{self.t_ms:.3f}",
             "sample_ms": f"{self.sample_ms:.3f}",
@@ -103,7 +121,64 @@ class ControlRecord:
             "rr_wheel_target_rad_s": f"{self.wheel_targets_rad_s[3]:.6f}",
             "contacts": self.contacts,
             "tilt_deg": f"{self.tilt_deg:.6f}",
+            "forward_vx_mps": _format_optional(self.forward_vx_mps, ".6f"),
+            "target_vx_mps": _format_optional(self.target_vx_mps, ".6f"),
+            "observed_vx_mps": _format_optional(self.observed_vx_mps, ".6f"),
+            "feedforward_rad_s": _format_optional(self.feedforward_rad_s, ".6f"),
+            "feedback_rad_s": _format_optional(self.feedback_rad_s, ".6f"),
+            "unsaturated_wheel_rad_s": _format_optional(
+                self.unsaturated_wheel_rad_s, ".6f"
+            ),
+            "wheel_saturated": (
+                "" if self.wheel_saturated is None else str(self.wheel_saturated)
+            ),
         }
+
+
+def _format_optional(value: float | None, format_spec: str) -> str:
+    """格式化可缺失的浮点列；没有诊断量时返回空字符串而不是伪造零值。
+
+    参数：
+        value: 待格式化的数值；None 表示控制器没有提供该诊断量。
+        format_spec: Python 格式说明，例如 ".6f"。
+    返回：
+        格式化后的文本；value 为 None 时返回空字符串。
+    """
+    return "" if value is None else format(value, format_spec)
+
+
+def _body_forward_vx(observation: WheelLegObservation) -> float:
+    """把世界系水平线速度按偏航角投影到车身 x 轴，得到控制使用的 ``vx``。
+
+    参数：
+        observation: 包含世界系线速度和偏航角的 MuJoCo 观测。
+    返回：
+        沿车头方向的车身前进速度，单位 m/s。
+    """
+
+    velocity = observation.base_linear_velocity_mps
+    return float(
+        math.cos(float(observation.yaw_rad)) * float(velocity[0])
+        + math.sin(float(observation.yaw_rad)) * float(velocity[1])
+    )
+
+
+class WheelLegController(Protocol):
+    """纯 Python 参考控制器和 C++ 适配层都满足的最小接口。"""
+
+    linear_velocity_mps: float
+
+    def act(
+        self, observation: WheelLegObservation
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """由一份（可能延迟的）观测返回 12 个腿目标和 4 个轮目标。
+
+        参数：
+            observation: 控制器本周期可以使用的观测帧。
+        返回：
+            (leg_targets, wheel_targets)，两个数组分别有 12 和 4 个元素。
+        """
+        ...
 
 
 @dataclass(frozen=True)
@@ -123,6 +198,7 @@ class SimulationResult:
     records: list[ControlRecord] = field(default_factory=list)
 
     def summary(self) -> str:
+        """生成一行人类可读的仿真摘要，供 CLI 与实验日志输出。"""
         return (
             f"mode=headless result={self.result} stop_ms={self.stop_ms:.3f} "
             f"control_updates={self.control_updates} "
@@ -147,9 +223,20 @@ class WheelLegSimulation:
     def __init__(
         self,
         model: Optional[WheelLegModel] = None,
-        controller: Optional[StanceDriveController] = None,
+        controller: Optional[WheelLegController] = None,
         config: Optional[SimulationConfig] = None,
     ) -> None:
+        """绑定模型、控制器和配置，并校验周期与延迟是否能由物理步长实现。
+
+        未传入 controller 时保留旧版 StanceDriveController 作为默认后端。
+        配置不合法时抛出 ValueError，避免仿真到中途才发现周期或年龄约束不匹配。
+
+        参数：
+            model: 可选的 WheelLegModel；None 时加载默认 MJCF 场景。
+            controller: 可选的控制器对象，需实现 act() 和 linear_velocity_mps；
+                None 时使用旧版 StanceDriveController。
+            config: 可选的 SimulationConfig；None 时使用默认周期、时长和阈值。
+        """
         self.model = model or WheelLegModel()
         self.controller = controller or StanceDriveController()
         self.config = config or SimulationConfig()
@@ -194,15 +281,24 @@ class WheelLegSimulation:
 
     @property
     def control_hz(self) -> float:
+        """返回由控制周期换算出的控制频率（Hz）。"""
         return 1.0 / self.config.control_period_s
 
     def _is_fallen(self, observation: WheelLegObservation) -> bool:
+        """按配置的倾角或机身高度阈值判断本轮观测是否已触发停止条件。
+
+        参数：
+            observation: 当前模型真值观测。
+        返回：
+            倾角达到 fall_tilt_deg 或高度低于 fall_height_m 时返回 True。
+        """
         return (
             observation.tilt_rad >= math.radians(self.config.fall_tilt_deg)
             or float(observation.base_position_m[2]) < self.config.fall_height_m
         )
 
     def _new_history(self) -> deque[WheelLegObservation]:
+        """创建长度为 delay_steps+1 的观测队列，使 history[0] 始终是待用帧。"""
         # With maxlen=delay_steps+1, history[0] is either the first sample
         # (startup) or exactly the sample delayed by delay_steps.
         return deque(maxlen=self.delay_steps + 1)
@@ -214,6 +310,21 @@ class WheelLegSimulation:
         wheel_targets: np.ndarray,
         age_ms: float,
     ) -> ControlRecord:
+        """把真值、选中观测、动作和控制器的可选诊断合并为一行记录。
+
+        真值只用于评估和 CSV；C++ 控制器实际看到的是 ``delayed`` 中的
+        车身前进速度，记录中的 observed_vx_mps 也来自同一帧。
+
+        参数：
+            truth: 当前时刻的模型真值，用于评估和 CSV 状态列。
+            delayed: 控制器本周期实际选中的历史观测。
+            wheel_targets: 控制器输出的 4 个轮速目标，单位 rad/s。
+            age_ms: delayed 相对于 truth 的年龄，单位毫秒。
+        返回：
+            合并真值、动作及可选控制器诊断的 ControlRecord。
+        """
+        diagnostics = getattr(self.controller, "last_diagnostics", None)
+        target = getattr(self.controller, "linear_velocity_mps", None)
         return ControlRecord(
             t_ms=truth.time_s * 1000.0,
             sample_ms=delayed.time_s * 1000.0,
@@ -230,9 +341,39 @@ class WheelLegSimulation:
             wheel_targets_rad_s=tuple(float(v) for v in wheel_targets),
             contacts=int(self.model.data.ncon),
             tilt_deg=math.degrees(truth.tilt_rad),
+            forward_vx_mps=_body_forward_vx(truth),
+            target_vx_mps=None if target is None else float(target),
+            observed_vx_mps=_body_forward_vx(delayed),
+            feedforward_rad_s=(
+                None
+                if diagnostics is None
+                else float(diagnostics.feedforward_rad_s)
+            ),
+            feedback_rad_s=(
+                None
+                if diagnostics is None
+                else float(diagnostics.feedback_rad_s)
+            ),
+            unsaturated_wheel_rad_s=(
+                None
+                if diagnostics is None
+                else float(diagnostics.unsaturated_wheel_rad_s)
+            ),
+            wheel_saturated=(
+                None
+                if diagnostics is None
+                else int(diagnostics.wheel_saturated)
+            ),
         )
 
     def _check_observation_age(self, age_ms: float) -> None:
+        """检查选中观测的年龄；超过配置上限时抛出 RuntimeError。
+
+        参数：
+            age_ms: 当前时刻减去选中观测采样时刻，单位毫秒。
+        异常：
+            RuntimeError: age_ms 超过 max_observation_age_s。
+        """
         if age_ms > self.config.max_observation_age_s * 1000.0 + 1e-6:
             raise RuntimeError(
                 f"observation age {age_ms:.3f} ms exceeds "
@@ -284,6 +425,15 @@ class WheelLegSimulation:
         final = self.model.observe()
         if not records:
             raise RuntimeError("simulation ended without a control update")
+        if not np.isfinite(final.base_position_m).all():
+            raise RuntimeError("non-finite final base state in MuJoCo simulation")
+        # 最后一次 model.step() 后没有下一轮循环来检查新状态，必须在这里把
+        # 最终姿态和高度纳入同一套峰值统计与倾倒判定。否则最后一步发生跌落时，
+        # 会出现 actual_z=0.10 m 但结果仍报 UPRIGHT、最低高度仍为 0.42 m 的漏判。
+        peak_tilt_deg = max(peak_tilt_deg, math.degrees(final.tilt_rad))
+        min_z = min(min_z, float(final.base_position_m[2]))
+        if self._is_fallen(final):
+            fell = True
         max_age_ms = max(record.age_ms for record in records)
         return SimulationResult(
             result="FELL" if fell else "UPRIGHT",
@@ -302,6 +452,14 @@ class WheelLegSimulation:
         )
 
     def write_csv(self, path: Path | str, records: list[ControlRecord]) -> None:
+        """按固定列顺序写出逐控制周期 CSV；父目录不存在时抛出 FileNotFoundError。
+
+        参数：
+            path: 目标 CSV 文件路径。
+            records: 要写出的 ControlRecord 列表，每个控制周期一条。
+        异常：
+            FileNotFoundError: path 的父目录不存在。
+        """
         path = Path(path)
         if path.parent and not path.parent.exists():
             raise FileNotFoundError(f"CSV directory does not exist: {path.parent}")
@@ -320,6 +478,10 @@ class WheelLegSimulation:
         """Launch MuJoCo's interactive viewer and run in real time.
 
         Keys: W/S change forward speed by 0.1 m/s, R resets the robot.
+
+        参数：
+            max_duration_s: 可选的自动停止时长，单位 s；None 表示一直显示到关窗。
+            on_update: 可选回调；每次控制更新后接收一条 ControlRecord。
         """
 
         try:
@@ -341,6 +503,11 @@ class WheelLegSimulation:
         peak_tilt_deg = 0.0
 
         def key_callback(keycode: int) -> None:
+            """处理查看器按键：W/S 调整目标速度，R 请求下一轮重置模型。
+
+            参数：
+                keycode: MuJoCo 查看器传入的按键编码，函数会转成小写字符判断。
+            """
             nonlocal reset_requested
             try:
                 key = chr(keycode).lower()

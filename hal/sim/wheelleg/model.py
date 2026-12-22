@@ -55,14 +55,18 @@ class WheelLegObservation:
     """Complete robot state, in SI units and MuJoCo's world frame."""
 
     time_s: float
+    
     base_position_m: np.ndarray
     base_quaternion_wxyz: np.ndarray
     base_linear_velocity_mps: np.ndarray
     base_angular_velocity_rad_s: np.ndarray
+    
     leg_joint_positions_rad: np.ndarray
     leg_joint_velocities_rad_s: np.ndarray
+    
     wheel_positions_rad: np.ndarray
     wheel_velocities_rad_s: np.ndarray
+    
     roll_rad: float
     pitch_rad: float
     yaw_rad: float

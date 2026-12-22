@@ -8,6 +8,7 @@ library alone in wheelleg_model_test.py.
 from __future__ import annotations
 
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -18,6 +19,13 @@ try:
     import mujoco  # noqa: F401
     import numpy as np
 except ImportError as exc:  # pragma: no cover - optional dependency path
+    if os.environ.get("KAIRTOS_REQUIRE_SIM_DEPS") == "1":
+        print(
+            "FAIL wheelleg simulation tests: required MuJoCo/NumPy dependency "
+            f"is missing: {exc}",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     print(f"SKIP wheelleg simulation tests: {exc}")
     raise SystemExit(0)
 
@@ -39,15 +47,31 @@ from hal.sim.wheelleg.simulation import (  # noqa: E402
 
 
 def check(condition, message):
+    """断言测试条件，失败时抛出带说明的 AssertionError。
+
+    参数：
+        condition: 期望为真的条件。
+        message: 失败时输出的诊断说明。
+    """
     if not condition:
         raise AssertionError(message)
 
 
 def close(actual, expected, tol=1e-9):
+    """判断实际值和期望值的绝对误差是否不超过 tol。
+
+    参数：
+        actual: 实际测得值。
+        expected: 期望值。
+        tol: 允许的绝对误差，默认 1e-9。
+    返回：
+        误差在容差内时返回 True。
+    """
     return abs(float(actual) - float(expected)) <= tol
 
 
 def test_model_contract():
+    """核对真实模型的质量、步长、执行器参数、默认姿态与 53 维策略观测。"""
     model = WheelLegModel()
     check(close(model.total_mass_kg, 18.0377, 1e-4), "compiled mass")
     check(close(model.physics_dt, 0.002), "compiled timestep")
@@ -107,6 +131,7 @@ def test_model_contract():
 
 
 def test_action_mapping():
+    """核对 16 维动作的默认站姿偏移、缩放和训练低通滤波器。"""
     mapper = PolicyActionMapper()
     legs, wheels = mapper.map(np.zeros(16))
     check(
@@ -128,6 +153,7 @@ def test_action_mapping():
 
 
 def test_reference_control_and_delay():
+    """用真实 MuJoCo 核对参考控制器站立、前进、倒车及 40 ms 观测历史。"""
     controller = StanceDriveController()
     model = WheelLegModel()
     sim = WheelLegSimulation(
@@ -201,6 +227,7 @@ def test_reference_control_and_delay():
 
 
 def main():
+    """依次运行轮腿模型与参考控制器仿真测试，任一断言失败即退出。"""
     test_model_contract()
     test_action_mapping()
     test_reference_control_and_delay()

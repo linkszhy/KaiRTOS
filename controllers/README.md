@@ -2,7 +2,16 @@
 
 [首页](../README.md) · [分工与首个 PR](../docs/team/README.md) · 主责 负责人
 
-把状态到动作的算法保存在这个目录。当前 [balance](balance/README.md) 是 C++17 示例，运行时只依赖 C 头文件声明的函数类型。
+把状态到动作的算法保存在这个目录。当前 [balance](balance/README.md) 是 C++17 示例，运行时只依赖 C 头文件声明的函数类型；[wheelleg](wheelleg/README.md) 是轮腿机器人 Phase-1 速度控制基线。
+
+## 轮腿控制器
+
+[controllers/wheelleg](wheelleg/README.md) 与 `balance` 的接入方式不同：它是独立 C++17 核心，经 [C ABI 公共头](../include/kairtos/wheelleg_velocity.h) 构建为 `build/libwheelleg_velocity.so`，由 MuJoCo Python 仿真用 `ctypes` 调用。它实现默认站姿保持、轮速前馈、车身速度比例反馈、双重限幅、输入检查和逐周期诊断；固定 10 组实验与验收结果见[Phase-1 实验记录](../docs/experiments/wheelleg_phase1.md)。
+
+```bash
+make wheelleg-controller-test
+python3 -m hal.sim.wheelleg --controller cpp --seconds 3 --vx 0.2
+```
 
 ## 从哪里读
 

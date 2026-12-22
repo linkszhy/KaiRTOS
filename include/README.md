@@ -6,7 +6,7 @@
 
 ## 从哪里读
 
-先看 [kairtos](kairtos/README.md)。Makefile 传入 `-Iinclude`，因此编译器能解析 `#include "kairtos/runtime.h"`。只有运行时的公共接口放在这里。示例控制器与模拟设备头文件保留在对应模块旁。
+先看 [kairtos](kairtos/README.md)。Makefile 传入 `-Iinclude`，因此编译器能解析 `#include "kairtos/runtime.h"`。运行时和跨语言控制器的公共 C ABI 放在这里；仅内部使用的 C++ 接口与模拟设备头文件保留在对应模块旁。
 
 ## 动手验证
 
