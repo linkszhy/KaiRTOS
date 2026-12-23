@@ -1,0 +1,192 @@
+#include "kairtos/wheelleg_kinematics.h"
+
+#include "controllers/wheelleg/kinematics.hpp"
+
+#include <cstddef>
+
+namespace {
+
+using kairtos::wheelleg::KinematicsResult;
+using kairtos::wheelleg::LegGeometry;
+using kairtos::wheelleg::Quaternion;
+using kairtos::wheelleg::RobotConfig;
+using kairtos::wheelleg::RobotState;
+using kairtos::wheelleg::Vec3;
+using kairtos::wheelleg::WheelPosition;
+
+/// @brief 把 C ABI 单腿几何复制为 C++ LegGeometry。
+/// @param source 调用者传入的 C 几何结构体。
+/// @return 字段值相同的 C++ LegGeometry。
+LegGeometry to_cpp_geometry(const WheelLegKinematicsLegGeometry& source) noexcept {
+    LegGeometry geometry{};
+    geometry.base_to_abduction = {
+        source.base_to_abduction.x, source.base_to_abduction.y,
+        source.base_to_abduction.z
+    };
+    geometry.abduction_to_hip = {
+        source.abduction_to_hip.x, source.abduction_to_hip.y,
+        source.abduction_to_hip.z
+    };
+    geometry.hip_to_knee = {
+        source.hip_to_knee.x, source.hip_to_knee.y, source.hip_to_knee.z
+    };
+    geometry.knee_to_wheel = {
+        source.knee_to_wheel.x, source.knee_to_wheel.y,
+        source.knee_to_wheel.z
+    };
+    geometry.wheel_to_center = {
+        source.wheel_to_center.x, source.wheel_to_center.y,
+        source.wheel_to_center.z
+    };
+    geometry.hip_rotation = {
+        source.hip_rotation.w, source.hip_rotation.x,
+        source.hip_rotation.y, source.hip_rotation.z
+    };
+    geometry.knee_rotation = {
+        source.knee_rotation.w, source.knee_rotation.x,
+        source.knee_rotation.y, source.knee_rotation.z
+    };
+    return geometry;
+}
+
+/// @brief 把 C++ LegGeometry 复制为 C ABI 结构体。
+/// @param source C++ 单腿真实几何。
+/// @param target 调用者提供的 C 输出结构体。
+void from_cpp_geometry(
+    const LegGeometry& source,
+    WheelLegKinematicsLegGeometry& target
+) noexcept {
+    target.base_to_abduction = {
+        source.base_to_abduction.x, source.base_to_abduction.y,
+        source.base_to_abduction.z
+    };
+    target.abduction_to_hip = {
+        source.abduction_to_hip.x, source.abduction_to_hip.y,
+        source.abduction_to_hip.z
+    };
+    target.hip_to_knee = {
+        source.hip_to_knee.x, source.hip_to_knee.y, source.hip_to_knee.z
+    };
+    target.knee_to_wheel = {
+        source.knee_to_wheel.x, source.knee_to_wheel.y,
+        source.knee_to_wheel.z
+    };
+    target.wheel_to_center = {
+        source.wheel_to_center.x, source.wheel_to_center.y,
+        source.wheel_to_center.z
+    };
+    target.hip_rotation = {
+        source.hip_rotation.w, source.hip_rotation.x,
+        source.hip_rotation.y, source.hip_rotation.z
+    };
+    target.knee_rotation = {
+        source.knee_rotation.w, source.knee_rotation.x,
+        source.knee_rotation.y, source.knee_rotation.z
+    };
+}
+
+/// @brief 把 C++ 轮心位置复制到 C ABI 输出结构体。
+/// @param source C++ 轮心位置。
+/// @param target 调用者提供的输出结构体。
+void from_cpp_position(
+    const WheelPosition& source,
+    WheelLegKinematicsWheelPosition& target
+) noexcept {
+    target.x = source.x;
+    target.y = source.y;
+    target.z = source.z;
+}
+
+}  // namespace
+
+extern "C" {
+
+/// @brief 返回正运动学 C ABI 版本号。
+/// @return 当前版本 1。
+uint32_t wheelleg_kinematics_abi_version(void) {
+    return 1U;
+}
+
+/// @brief 把编译进 C++ 的默认 12-DOF 四腿真实几何复制到 C 配置结构体。
+/// @param config 调用者提供的输出指针，可为空以触发错误。
+/// @return 0 成功；空指针返回 1。
+int wheelleg_kinematics_default_config(WheelLegKinematicsConfig* config) {
+    if (config == nullptr) {
+        return 1;
+    }
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    WheelLegKinematicsConfig result{};
+    result.joint_count = static_cast<uint32_t>(robot.joint_count);
+    result.hip_abduction_actuated = robot.hip_abduction_actuated ? 1U : 0U;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        from_cpp_geometry(robot.leg_geometry[leg], result.legs[leg]);
+    }
+    *config = result;
+    return 0;
+}
+
+/// @brief C ABI 单腿正运动学入口，把 C 几何/角度转换后调用 C++ 核心。
+/// @param geometry 单腿真实几何指针。
+/// @param hip_angle_rad 髋俯仰角，单位 rad。
+/// @param knee_angle_rad 膝关节角，单位 rad。
+/// @param position 成功时写入轮心坐标，失败时保持不变。
+/// @return 0 成功；空指针、非法几何或数值错误返回 1。
+int wheelleg_kinematics_forward_leg(
+    const WheelLegKinematicsLegGeometry* geometry,
+    double hip_angle_rad,
+    double knee_angle_rad,
+    WheelLegKinematicsWheelPosition* position
+) {
+    if (geometry == nullptr || position == nullptr) {
+        return 1;
+    }
+    const LegGeometry cpp_geometry = to_cpp_geometry(*geometry);
+    WheelPosition cpp_position{};
+    if (!kairtos::wheelleg::forward_leg_kinematics(
+            cpp_geometry, hip_angle_rad, knee_angle_rad, cpp_position)) {
+        return 1;
+    }
+    from_cpp_position(cpp_position, *position);
+    return 0;
+}
+
+/// @brief C ABI 整机正运动学入口，仅接受 12-DOF 固定髋外展拓扑。
+/// @param config C ABI 拓扑与四腿几何。
+/// @param state C ABI 状态与关节角，要求 valid=1、joint_count=12。
+/// @param result 成功时写入四个轮心坐标，失败时保持不变。
+/// @return 0 成功；空指针、非法状态、16-DOF 或其他失败返回 1。
+int wheelleg_kinematics_forward(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    WheelLegKinematicsResult* result
+) {
+    if (config == nullptr || state == nullptr || result == nullptr) {
+        return 1;
+    }
+    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    cpp_config.joint_count = config->joint_count;
+    cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
+    }
+    RobotState cpp_state{};
+    cpp_state.joint_count = state->joint_count;
+    cpp_state.valid = state->valid != 0U;
+    for (std::size_t i = 0; i < kairtos::wheelleg::kMaxJointCount; ++i) {
+        cpp_state.joint_positions_rad[i] = state->joint_positions_rad[i];
+    }
+    KinematicsResult cpp_result{};
+    if (!kairtos::wheelleg::forward_kinematics(
+            cpp_state, cpp_config, cpp_result)) {
+        return 1;
+    }
+    WheelLegKinematicsResult converted{};
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        from_cpp_position(
+            cpp_result.wheel_positions[leg], converted.wheel_positions[leg]);
+    }
+    *result = converted;
+    return 0;
+}
+
+}  // extern "C"

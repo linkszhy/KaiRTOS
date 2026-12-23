@@ -112,6 +112,7 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 | [model.py](model.py) | 默认加载 12-DOF 模型；保留 16-DOF profile、执行器配置、观测、接触/力矩/饱和位图 |
 | [cpp_controller.py](cpp_controller.py) | v0.1 旧 C ABI 适配，保留对照 |
 | [unified_controller.py](unified_controller.py) | 新统一 C ABI 适配：原始观测、状态估计、动作、诊断与句柄生命周期 |
+| [kinematics.py](kinematics.py) | 新正运动学 C ABI 适配：输入 8 个髋/膝角，返回四个轮心 `(4,3)` 坐标 |
 | [simulation.py](simulation.py) | 500 Hz 物理循环、50 Hz 控制、延迟历史、CSV 与查看器；把延迟帧年龄送入控制器 |
 | [experiments.py](experiments.py) | 固定 10 组 12-DOF 基线、严格延迟验收、CSV/JSON 汇总 |
 | [visual_tests.py](visual_tests.py) | 在 MuJoCo 窗口里逐组播放 10 组真实实验并显示 HUD |
@@ -127,6 +128,8 @@ make wheelleg-check     # 构建库 + C++ 旧/新原生测试 + Python 真实仿
 ```
 
 `make wheelleg-controller-test` 覆盖：旧 Phase-1 数值公式、12-DOF `RobotConfig`/整机质量与 17 link 惯量、四元数速度投影、活动关节数量、旧新同输入输出一致、非法状态/过期观测拒绝、失败动作不变、统一 C ABI，以及 `operator new` 计数确认实时 `update` 零堆分配。Python 回归同时验证 12-DOF 模型四轮接地、旧 16-DOF 模型不变、统一适配、严格观测年龄和 CSV 诊断。
+
+正运动学由独立目标 `make wheelleg-kinematics-test` 验证：1000 组随机合法髋/膝角 × 4 轮 = 4000 个位置，对比自写 C++ 输出与 MuJoCo `mj_forward()` 的轮**碰撞圆柱几何中心**转换到 `base_link` 系后的坐标；本次最大误差 `7.98e-13 mm`。完整坐标规范、逐腿几何与默认站姿见[轮腿正运动学与坐标系规范](../../../docs/architecture/wheelleg_kinematics.md)。
 
 真实仿真固定条件为 `2 ms` 物理步长、`50 Hz` 控制、4 s/组。观测延迟验收不仅要求实际最大年龄达到按物理步长量化的设定值，还要求达到该延迟后的每个控制周期年龄都与期望一致；`tests/wheelleg_acceptance_test.py` 会注入“始终使用最新帧”故障确认能拒绝。`run_headless()` 会把最后一步后的最终状态纳入峰值倾角、最低高度和倾倒判定。结果和验收门槛见 [Phase-1 基线实验](../../../docs/experiments/wheelleg_phase1.md)。
 

@@ -16,6 +16,7 @@
 | `make wheelleg-check` | 额外运行[轮腿仿真测试](wheelleg_sim_test.py)；缺少可选依赖时打印 SKIP |
 | `make wheelleg-controller-test` | [旧 C++ 控制律测试](wheelleg_velocity_test.cpp)、[统一架构原生测试](wheelleg_controller_architecture_test.cpp)、[旧 ABI 集成](wheelleg_controller_test.py)、[12-DOF 统一接口集成](wheelleg_unified_controller_test.py)、[验收/末步故障注入](wheelleg_acceptance_test.py)和[可视化状态机回归](wheelleg_visual_session_test.py)；覆盖旧新同输入一致、非法状态/过期观测、零分配 update 与真实 12-DOF 闭环 |
 | `python3 -m hal.sim.wheelleg.experiments` | 当前默认 12-DOF + 统一控制器的固定 10 组基线及验收，输出到 `results/wheelleg_phase1/` |
+| `make wheelleg-kinematics-test` | [C++ 正运动学测试](wheelleg_kinematics_test.cpp)（真实几何、二连杆解析式、默认站姿、非法输入、C ABI、零分配）与 [1000 组 MuJoCo 交叉验证](wheelleg_kinematics_test.py)（4000 个轮心，最大误差 `<0.1 mm`） |
 | `powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1` | Windows 一键运行全部真实 MuJoCo 测试和 10 组实验，随后在 MuJoCo 窗口里逐组实时驱动轮腿并显示 HUD；`-Headless` 可只跑数据测试 |
 
 文档检查跳过生成目录 build、results、缓存和隐藏目录。不要在临时可见目录放个人数据。
@@ -33,6 +34,8 @@
 统一接口的原生测试会覆盖全局 `operator new` 并统计实时路径分配：直接 `VelocityController::update` 10,000 次和 C ABI `wheelleg_controller_update` 1,000 次都必须为零。Windows 下动态库必须带 `-Wl,--exclude-all-symbols`，防止 MinGW/libstdc++ 静态符号干扰随后加载的 MuJoCo 模型；回归会在加载 DLL 前后各建模一次来抓这个原生兼容问题。
 
 审计回归另外覆盖：C ABI mode=256/257 必须返回 `unsupported_command` 且不写动作；在独立 10 cm 高平台上四轮接触位图仍为 `1111`；将四个轮实际 `forcerange` 改为 ±2 N·m 后饱和位图置位；20° 俯仰下 CSV `observed_vx_mps` 与 C++ 控制器诊断同为 `0.15374 m/s`，世界系 `vx_mps` 仍为 `0.20000 m/s`；CLI `--profile 16dof_reference` 必须创建 dof=16 的统一控制器，`12dof` 创建 dof=12。
+
+正运动学测试输出 `results/wheelleg_kinematics_report.json`，记录随机种子、1000 组/4000 位置、最大/RMS 误差、默认站姿坐标和通过状态。0.1 mm 是仿真几何一致性门槛，不是实测加工精度。
 
 Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.venv/pyvenv.cfg`。若 `uv` 把 `home` 指向 `WindowsApps` 下的商店 Python 别名，启动器可能在连续子进程间偶发返回 101（`Unable to create process using ...`）；脚本会把 `home` 改成 `py` 启动器找到的同主次版本稳定安装目录，并用虚拟环境 `python.exe` 探测一次。修复失败会恢复原 `pyvenv.cfg`，运行命令只重试一次 101，不改变测试断言或验收标准。
 

@@ -13,6 +13,7 @@
 | [clock.h](clock.h) | kr_clock_ns、kr_wait_until_ns，单位为纳秒 |
 | [wheelleg_velocity.h](wheelleg_velocity.h) | WheelLegVelocityConfig、Observation、Action、Diagnostics、wheelleg_velocity_compute |
 | [wheelleg_controller.h](wheelleg_controller.h) | 统一 12/16-DOF 控制器：Observation、State、MotionCommand、Action、Info；create/reset/estimate/update |
+| [wheelleg_kinematics.h](wheelleg_kinematics.h) | 12-DOF 正运动学：LegGeometry、State、WheelPosition、Result；default_config/forward_leg/forward |
 
 **坐标**　小车位移 x_m 和速度 v_mps 向右为正。摆杆竖直时 pitch_rad 为零，向右倾斜为正，rate_rad_s 是角速度。sampled_ms 为同一运行起点下的毫秒。输出仅表示水平力 N。
 

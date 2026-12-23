@@ -4,6 +4,8 @@
 
 轮腿机器人从 v0.1 的单一速度函数扩展为 `RobotConfig + RobotObservation + RobotState + MotionCommand + Controller + RobotAction` 统一接口，并默认运行 12-DOF（每条腿固定髋外展，保留髋俯仰、膝、驱动轮）仿真。数据流、16/12 自由度映射、状态码、旧实现对照和实时零分配约束见[轮腿统一控制接口与 12-DOF 架构](wheelleg_control_interface.md)。
 
+12-DOF 正运动学把 8 个髋/膝角 `q ∈ R^8` 映射到四个轮心相对 `base_link` 的 `P ∈ R^(4×3)`。世界系/机身系/髋关节系/轮心系的定义、四条腿从 MJCF 提取的非对称几何、理想二连杆与真实齐次变换链、C ABI 及 1000 组 MuJoCo 交叉验证见[轮腿正运动学与坐标系规范](wheelleg_kinematics.md)。
+
 ## 推荐的项目介绍
 
 KaiRTOS 是一个运行在 Linux 用户空间的机器人实时控制运行时，集成周期任务调度、带时间戳的数据传递、可替换控制器与硬件抽象接口，用于研究计算时序对闭环控制的影响。

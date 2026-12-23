@@ -1,0 +1,108 @@
+#ifndef KAIRTOS_WHEEL_LEG_KINEMATICS_H
+#define KAIRTOS_WHEEL_LEG_KINEMATICS_H
+
+#include <stdint.h>
+
+/*
+ * 12-DOF 轮腿正运动学的稳定 C ABI，供 Python/MuJoCo 交叉验证与后续固件使用。
+ * 正运动学纯 C++17 核心不依赖 MuJoCo、Python 或动态内存。
+ * 返回值 0 表示成功，非零表示输入/拓扑/几何非法，失败时输出保持不变。
+ */
+
+#if defined(_WIN32) && defined(WHEEL_LEG_KINEMATICS_BUILD_DLL)
+#define WHEEL_LEG_KINEMATICS_API __declspec(dllexport)
+#else
+#define WHEEL_LEG_KINEMATICS_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WHEEL_LEG_KINEMATICS_MAX_JOINTS 16
+#define WHEEL_LEG_KINEMATICS_LEG_COUNT 4
+
+typedef struct WheelLegKinematicsVec3 {
+    double x; /**< x 分量，单位 m。 */
+    double y; /**< y 分量，单位 m。 */
+    double z; /**< z 分量，单位 m。 */
+} WheelLegKinematicsVec3;
+
+typedef struct WheelLegKinematicsQuaternion {
+    double w; /**< 四元数实部。 */
+    double x; /**< 四元数 x 分量。 */
+    double y; /**< 四元数 y 分量。 */
+    double z; /**< 四元数 z 分量。 */
+} WheelLegKinematicsQuaternion;
+
+typedef struct WheelLegKinematicsLegGeometry {
+    WheelLegKinematicsVec3 base_to_abduction;  /**< base_link 到固定髋外展 link 的偏移，单位 m。 */
+    WheelLegKinematicsVec3 abduction_to_hip;   /**< 外展 link 到髋俯仰原点的偏移，单位 m。 */
+    WheelLegKinematicsVec3 hip_to_knee;        /**< 髋俯仰原点到膝轴的固定偏移，单位 m。 */
+    WheelLegKinematicsVec3 knee_to_wheel;      /**< 膝轴到轮轴的固定偏移，单位 m。 */
+    WheelLegKinematicsVec3 wheel_to_center;    /**< 轮轴到轮碰撞圆柱几何中心的偏移，单位 m。 */
+    WheelLegKinematicsQuaternion hip_rotation;  /**< 髋俯仰 link 固定安装旋转（wxyz）。 */
+    WheelLegKinematicsQuaternion knee_rotation; /**< 膝关节 link 固定安装旋转（wxyz）。 */
+} WheelLegKinematicsLegGeometry;
+
+/* C ABI 只传递运动学需要的拓扑与四腿几何，不携带控制/惯量等无关字段。 */
+typedef struct WheelLegKinematicsConfig {
+    uint32_t joint_count;             /**< 主动关节数；当前只接受 12。 */
+    uint32_t hip_abduction_actuated;  /**< 是否有主动髋外展；12-DOF 必须为 0。 */
+    WheelLegKinematicsLegGeometry legs[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 几何。 */
+} WheelLegKinematicsConfig;
+
+typedef struct WheelLegKinematicsState {
+    uint32_t joint_count;             /**< 主动关节数；必须为 12。 */
+    uint32_t valid;                   /**< 状态有效标志；0 无效，非 0 有效。 */
+    double joint_positions_rad[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角，前 8 项为四腿髋/膝。 */
+} WheelLegKinematicsState;
+
+typedef struct WheelLegKinematicsWheelPosition {
+    double x; /**< 相对 base_link 的机体系 x 坐标，单位 m。 */
+    double y; /**< 相对 base_link 的机体系 y 坐标，单位 m。 */
+    double z; /**< 相对 base_link 的机体系 z 坐标，单位 m。 */
+} WheelLegKinematicsWheelPosition;
+
+typedef struct WheelLegKinematicsResult {
+    WheelLegKinematicsWheelPosition wheel_positions[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 轮心坐标。 */
+} WheelLegKinematicsResult;
+
+/* 返回正运动学 C ABI 版本；当前为 1。 */
+WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_abi_version(void);
+
+/*
+ * 填充分配给 12-DOF 机器人的四腿真实安装几何（来自 robot_config.hpp）。
+ * 返回 0 成功；config 为空返回非零。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_default_config(
+    WheelLegKinematicsConfig* config
+);
+
+/*
+ * 计算单腿轮心相对 base_link 的坐标。
+ * 输入几何或角度非有限、四元数无效时返回非零且不写 position。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_forward_leg(
+    const WheelLegKinematicsLegGeometry* geometry,
+    double hip_angle_rad,
+    double knee_angle_rad,
+    WheelLegKinematicsWheelPosition* position
+);
+
+/*
+ * 计算整机四轮心相对 base_link 的坐标。
+ * 只接受 joint_count=12、髋外展固定、valid 非零的 12-DOF 状态；
+ * 16-DOF 或任何非法输入返回非零且不写 result。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_forward(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    WheelLegKinematicsResult* result
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KAIRTOS_WHEEL_LEG_KINEMATICS_H */

@@ -28,3 +28,5 @@ jobs:
         run: make compare
       - name: Run the full 10-case Phase-1 simulation experiment set
         run: make wheelleg-experiment
+      - name: Cross-validate 12-DOF forward kinematics against MuJoCo
+        run: make wheelleg-kinematics-test

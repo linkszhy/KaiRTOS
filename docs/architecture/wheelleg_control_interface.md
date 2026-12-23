@@ -45,6 +45,8 @@ MuJoCo 状态/接触/力矩 ─► 下一次 RobotObservation（带采样时刻�
 - 执行器属性：最大力矩、最大速度、位置/速度/力矩控制模式。
 - 控制属性：`control_period_s=0.02`、`observation_timeout_s=0.10`、速度环 `Kp=2.0`、反馈上限 `2.0 rad/s`、轮速上限 `13 rad/s`。
 
+`RobotConfig::leg_geometry[4]` 还持有从 MJCF 提取的逐腿固定偏移、髋/膝安装四元数和轮心偏移，供[正运动学](wheelleg_kinematics.md)直接使用；四条腿几何不互为简单镜像。
+
 `make_wheelleg_12dof_config()` 和 `make_wheelleg_16dof_config()` 生成两份描述，二者共用质量/惯量和物理长度：
 
 | 项目 | 12-DOF 当前方案 | 16-DOF 参考方案 |

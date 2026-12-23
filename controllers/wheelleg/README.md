@@ -25,6 +25,9 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 | [state_estimator.hpp](state_estimator.hpp) | 无状态最小估计器：校验原始观测、四元数转姿态、世界系速度投影到机体系 |
 | [velocity_controller.hpp](velocity_controller.hpp) / [velocity_controller.cpp](velocity_controller.cpp) | 迁移后的速度控制器，实现 `Controller::update` |
 | [controller_c_api.cpp](controller_c_api.cpp) + [wheelleg_controller.h](../../include/kairtos/wheelleg_controller.h) | 统一接口的 C ABI，默认 12-DOF，可创建 12/16-DOF 句柄 |
+| [leg_geometry.hpp](leg_geometry.hpp) | 从 `mjcf_12dof` 逐腿提取的真实固定偏移、两处安装旋转与轮心偏移；由 `RobotConfig::leg_geometry` 持有 |
+| [kinematics.hpp](kinematics.hpp) / [kinematics.cpp](kinematics.cpp) | 12-DOF 单腿/整机正运动学：8 个髋/膝角 -> 四个轮心相对 `base_link` 的三维坐标 |
+| [kinematics_c_api.cpp](kinematics_c_api.cpp) + [wheelleg_kinematics.h](../../include/kairtos/wheelleg_kinematics.h) | 正运动学 C ABI（默认几何、单腿、整机），不分配动态内存 |
 | [velocity.hpp](velocity.hpp) / [velocity.cpp](velocity.cpp) / [velocity_c_api.cpp](velocity_c_api.cpp) | **v0.1 原始实现未改写**，保留作为数值对照；旧 `wheelleg_velocity.h` 仍可调用 |
 | [velocity.mk](velocity.mk) | 把旧/新对象编译进同一个动态库、原生架构测试和 Python 回归入口 |
 
@@ -41,6 +44,14 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 ```
 
 `make_wheelleg_16dof_config()` 仍表达旧的“每条腿外展/髋俯仰/膝 + 4 轮”16 个主动关节，默认站姿、关节范围和 17 个 link 惯量来自同一份 `RobotConfig`。四个髋外展 link 在 12-DOF 仿真里通过固定连接保留，质量和惯量没有删除；派生 MJCF 与生成规则见 [12-DOF 模型说明](../../hal/sim/wheelleg/mjcf_12dof/README.md)。
+
+## 正运动学（Day 3）
+
+`forward_kinematics(const RobotState&, const RobotConfig&, KinematicsResult&)` 只接受 12-DOF 拓扑与有效状态，计算顺序为 `FL/FR/RL/RR` 的髋俯仰、膝角 `q ∈ R^8`，输出四个**轮碰撞圆柱几何中心**相对 `base_link` 原点的 `P ∈ R^(4×3)`。坐标定义为 X 前、Y 左、Z 上；`base_link` 原点/几何中心/质心不重合，不能混用。四条腿使用 `leg_geometry.hpp` 中各自真实的三维偏移与固定安装四元数，不能用理想腿复制或只取偏航投影。
+
+单腿理想公式先作为数学 sanity check：`x=-L1 sinθ1-L2 sin(θ1+θ2)`，`z=-L1 cosθ1-L2 cos(θ1+θ2)`；真实三维链 `T_B_Ci = T(base→abd)·T(abd→hip)·R(hip_q)·Ry(θ1)·T(hip→knee)·R(knee_q)·Ry(θ2)·T(knee→wheel)·T(wheel→center)` 在 `kinematics.cpp` 用栈上 3×3 位姿复合实现。NaN/Inf、非法四元数、无效状态、主动髋外展或 16-DOF 拓扑都返回 false 且不写输出。
+
+详细坐标/几何表、C ABI、零分配约束与交叉验证见[轮腿正运动学与坐标系规范](../../docs/architecture/wheelleg_kinematics.md)。1000 组随机关节角（4000 个轮心）与 MuJoCo `mj_forward()` 的最大误差约 `7.98e-13 mm`，低于 `0.1 mm` 验收门槛；默认站姿四轮坐标与给定参考一致。
 
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 
@@ -65,6 +76,8 @@ Linux/WSL 项目根目录：
 ```bash
 make wheelleg-controller-lib       # build/libwheelleg_velocity.so，含旧/新 C ABI
 make wheelleg-controller-test      # 旧基线原生测试 + 新架构原生测试 + Python 回归
+make wheelleg-kinematics-lib       # build/libwheelleg_kinematics.so
+make wheelleg-kinematics-test      # 正运动学原生测试 + 1000 组 MuJoCo 交叉验证
 make wheelleg-experiment           # 12-DOF + 统一控制器固定 10 组实验
 python3 -m hal.sim.wheelleg        # 默认 12-DOF / unified 后端
 ```

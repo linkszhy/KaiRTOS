@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <limits>
 
+#include "controllers/wheelleg/leg_geometry.hpp"
+
 namespace kairtos::wheelleg {
 
 inline constexpr std::size_t kMaxJointCount = 16;  ///< 16-DOF 参考方案的最大主动关节数。
@@ -101,6 +103,7 @@ struct RobotConfig {
     std::array<JointConfig, kMaxJointCount> joints{};  ///< 按逻辑关节编号排列的配置。
     std::size_t link_count = 0;                     ///< 有质量 link 数量，当前为 17。
     std::array<LinkInertia, kLinkCount> links{};     ///< 与上游 MJCF 对齐的全部 link 惯量。
+    std::array<LegGeometry, kLegCount> leg_geometry{};  ///< FL、FR、RL、RR 的真实安装偏移与固定旋转。
     double total_mass_kg = 0.0;                     ///< 整机质量，单位 kg。
     double thigh_length_m = 0.0;                    ///< 大腿名义长度，单位 m。
     double shank_length_m = 0.0;                    ///< 小腿名义长度，单位 m。
@@ -196,6 +199,7 @@ inline RobotConfig make_wheelleg_12dof_config() noexcept {
     cfg.joint_count = kJointCount12;
     cfg.link_count = kLinkCount;
     cfg.links = kRobotLinks;
+    cfg.leg_geometry = kRobotLegGeometry;
     cfg.total_mass_kg = kRobotTotalMassKg;
     cfg.thigh_length_m = kRobotThighLengthM;
     cfg.shank_length_m = kRobotShankLengthM;

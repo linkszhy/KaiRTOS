@@ -120,6 +120,12 @@ Write-Host '检查 C++ 控制器动态库 ...'
 if ($LASTEXITCODE -ne 0) {
     Stop-SimulationTest 'C++ 控制器构建失败，无法进行真实仿真测试。'
 }
+$KinematicsBuilder = Join-Path $PSScriptRoot 'build_wheelleg_kinematics.ps1'
+Write-Host '检查 12-DOF 正运动学动态库 ...'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $KinematicsBuilder
+if ($LASTEXITCODE -ne 0) {
+    Stop-SimulationTest '正运动学 C++ 核心构建失败。'
+}
 
 # 明确禁止 SKIP：任何测试脚本发现缺少依赖都必须返回非零，而不是绿色退出。
 $env:KAIRTOS_REQUIRE_SIM_DEPS = '1'
@@ -134,6 +140,8 @@ Invoke-PythonSuite -Title '12-DOF 统一接口：RobotConfig/State/Action、旧�
     -Arguments @('tests\wheelleg_unified_controller_test.py')
 Invoke-PythonSuite -Title '可视化状态机回归：分帧物理推进与正式无窗口实验逐项一致' `
     -Arguments @('tests\wheelleg_visual_session_test.py')
+Invoke-PythonSuite -Title '12-DOF 正运动学：1000 组随机关节角 × 4 轮与 MuJoCo 交叉验证' `
+    -Arguments @('tests\wheelleg_kinematics_test.py')
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `
     -Arguments @(
         '-m', 'hal.sim.wheelleg.experiments',

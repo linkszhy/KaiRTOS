@@ -8,7 +8,7 @@
 
 KaiRTOS 将周期调度、带时间戳的观测缓冲、控制算法和设备接口集成在同一个控制循环中。每次输出都能追溯到对应的采样时刻、控制器请求值和实际施加值。研究者可以固定模型与控制器，单独改变观测延迟，量化时序变化对闭环性能的影响。
 
-当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**，并附带可选的 **轮腿机器人 MuJoCo 仿真**：默认 12-DOF 主动方案，保留 16-DOF 参考模型，统一 C++17 `RobotConfig / RobotObservation / RobotState / MotionCommand / RobotAction / Controller` 接口及迁移后的速度控制器。C 示例可在普通 Linux 主机上运行，无需机器人硬件。
+当前版本提供 **C11 运行时库、C++17 反馈控制器、倒立摆仿真和 Linux 计时工具**，并附带可选的 **轮腿机器人 MuJoCo 仿真**：默认 12-DOF 主动方案，保留 16-DOF 参考模型，统一 C++17 `RobotConfig / RobotObservation / RobotState / MotionCommand / RobotAction / Controller` 接口、迁移后的速度控制器及 12-DOF 正运动学。C 示例可在普通 Linux 主机上运行，无需机器人硬件。
 
 ## 系统架构
 
@@ -62,6 +62,8 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 [轮腿仿真模块](hal/sim/wheelleg/README.md) 引入上游 RC_WheelLeg 模型，原始 16-DOF 的 19 项文件仍逐字节保留在 [mjcf](hal/sim/wheelleg/mjcf/MANIFEST.json)。按减配示意图，当前默认 [12-DOF 派生模型](hal/sim/wheelleg/mjcf_12dof/README.md) 固定四条腿的髋外展（保留固定 link 的质量/惯量），每条腿保留髋俯仰、膝和驱动轮，即 8 个腿关节电机 + 4 个轮电机；`nq=19, nv=18, nu=12`，总质量仍 `18.0377 kg`。16-DOF 模型可用 `--profile 16dof_reference` 或 `WheelLegModel(profile="16dof_reference")` 加载。
 
 仿真是独立于小车 C 闭环的 Python HAL 层：物理步长沿用模型 `2 ms`，控制器 `50 Hz`。默认控制路径为 [统一 C++ 接口](docs/architecture/wheelleg_control_interface.md)：`RobotObservation -> WheelLegStateEstimator -> RobotState`，再与 `MotionCommand` 和集中了质量/惯量/关节/执行器/控制参数的 `RobotConfig` 一起送入 `Controller::update -> RobotAction`。当前迁移的速度控制器继续做默认站姿、轮速前馈、车身速度反馈、两级限幅和诊断；v0.1 原始实现与旧 C ABI 保留作同输入比较，旧 Python 参考控制器也可用 `--controller reference` 选择。`--delay-ms` 保持“最新不晚于目标时刻”的延迟语义，`--csv` 逐周期记录真值状态、选中观测、目标和诊断。
+
+正运动学由 [kinematics.cpp](controllers/wheelleg/kinematics.cpp) 独立计算 8 个髋/膝角到四个轮心相对 `base_link` 的坐标；真实逐腿几何见 [leg_geometry.hpp](controllers/wheelleg/leg_geometry.hpp)，坐标系/公式/验证结果见[轮腿正运动学与坐标系规范](docs/architecture/wheelleg_kinematics.md)。1000 组随机关节角、4000 个轮心与 MuJoCo `mj_forward()` 的最大误差约 `7.98e-13 mm`，且实时计算零堆分配。
 
 **Windows 一键启动**：首次运行会自动创建项目内的 `.venv` 并安装依赖，之后直接打开查看器。
 
