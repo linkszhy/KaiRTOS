@@ -37,6 +37,7 @@ $Inputs = @(
     'controllers\wheelleg\kinematics.hpp',
     'controllers\wheelleg\leg_geometry.hpp',
     'controllers\wheelleg\robot_config.hpp',
+    'controllers\wheelleg\robot_topology.hpp',
     'controllers\wheelleg\robot_state.hpp',
     'include\kairtos\wheelleg_kinematics.h',
     'build_wheelleg_kinematics.ps1'

@@ -93,4 +93,6 @@ class Controller {
 
 C ABI 的 `uint32_t mode` 与 `MotionMode` 都使用 32 位底层类型，桥接层还会先验证数值，因此 256/257 不会被截成 0/1 而误判为 idle/body_velocity。Python 适配层的接地检测按“轮 link 与机器人本体之外的其他 geom 接触”判断，适用于地面、台阶和高台；力矩饱和按每个执行器编译后实际的 `actuator_forcerange` 比较，不用全局 17 N·m 常量。日志的 `observed_vx_mps` 直接取控制器诊断，真值另存机体系 `body_vx/vy/vz` 并保留原世界系 `vx/vy`。
 
+关节拓扑由 [robot_topology.hpp](../../controllers/wheelleg/robot_topology.hpp) 的 `valid_robot_topology()` 统一校验；速度控制器和[正运动学](wheelleg_kinematics.md)共用它，逐项检查逻辑 `id`、所属腿、角色、名称与数组顺序，防止 FL/FR 配置交换后因角色仍匹配而漏检。
+
 旧版 16-DOF 与新版 12-DOF 的名义 MuJoCo 固定 10 组都通过验收门槛；当前 [12-DOF 基线实验](../experiments/wheelleg_phase1.md) 记录了实际数值。v0.1 原始实验和提交保存在 Git 标签 `wheelleg-v0.1`。

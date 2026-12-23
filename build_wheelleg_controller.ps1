@@ -46,6 +46,7 @@ $Inputs = @(
     'controllers\wheelleg\motion_command.hpp',
     'controllers\wheelleg\robot_action.hpp',
     'controllers\wheelleg\robot_config.hpp',
+    'controllers\wheelleg\robot_topology.hpp',
     'controllers\wheelleg\robot_observation.hpp',
     'controllers\wheelleg\robot_state.hpp',
     'controllers\wheelleg\state_estimator.hpp',

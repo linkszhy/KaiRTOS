@@ -45,16 +45,18 @@ typedef struct WheelLegKinematicsLegGeometry {
     WheelLegKinematicsQuaternion knee_rotation; /**< 膝关节 link 固定安装旋转（wxyz）。 */
 } WheelLegKinematicsLegGeometry;
 
-/* C ABI 只传递运动学需要的拓扑与四腿几何，不携带控制/惯量等无关字段。 */
+/* C ABI 只传递运动学需要的拓扑、四腿几何与时效阈值，不携带控制/惯量等无关字段。 */
 typedef struct WheelLegKinematicsConfig {
     uint32_t joint_count;             /**< 主动关节数；当前只接受 12。 */
     uint32_t hip_abduction_actuated;  /**< 是否有主动髋外展；12-DOF 必须为 0。 */
+    double observation_timeout_s;     /**< 允许的最大状态年龄，单位 s；必须有限且大于 0。 */
     WheelLegKinematicsLegGeometry legs[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 几何。 */
 } WheelLegKinematicsConfig;
 
 typedef struct WheelLegKinematicsState {
     uint32_t joint_count;             /**< 主动关节数；必须为 12。 */
     uint32_t valid;                   /**< 状态有效标志；0 无效，非 0 有效。 */
+    double age_s;                     /**< 当前控制时刻减采样时刻的年龄，单位 s；须在 [0, observation_timeout_s]。 */
     double joint_positions_rad[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角，前 8 项为四腿髋/膝。 */
 } WheelLegKinematicsState;
 
@@ -68,11 +70,11 @@ typedef struct WheelLegKinematicsResult {
     WheelLegKinematicsWheelPosition wheel_positions[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 轮心坐标。 */
 } WheelLegKinematicsResult;
 
-/* 返回正运动学 C ABI 版本；当前为 1。 */
+/* 返回正运动学 C ABI 版本；当前为 2（v2 起整机入口校验状态年龄与配置超时）。 */
 WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_abi_version(void);
 
 /*
- * 填充分配给 12-DOF 机器人的四腿真实安装几何（来自 robot_config.hpp）。
+ * 填充分配给 12-DOF 机器人的四腿真实安装几何与 observation_timeout_s（来自 robot_config.hpp）。
  * 返回 0 成功；config 为空返回非零。
  */
 WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_default_config(
@@ -92,8 +94,8 @@ WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_forward_leg(
 
 /*
  * 计算整机四轮心相对 base_link 的坐标。
- * 只接受 joint_count=12、髋外展固定、valid 非零的 12-DOF 状态；
- * 16-DOF 或任何非法输入返回非零且不写 result。
+ * 只接受 joint_count=12、髋外展固定、valid 非零、age_s/超时合法且未超时的状态；
+ * 16-DOF、过期状态或任何非法输入返回非零且不写 result。单腿 forward_leg 不做时效检查。
  */
 WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_forward(
     const WheelLegKinematicsConfig* config,

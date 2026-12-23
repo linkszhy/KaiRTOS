@@ -82,6 +82,34 @@ def _wheel_visual_centers(model: WheelLegModel) -> np.ndarray:
     return (world - base_world) @ rotation
 
 
+def _position_errors_mm(
+    cpp_positions: np.ndarray,
+    mujoco_positions: np.ndarray,
+    case_index: int,
+) -> np.ndarray:
+    """检查两组轮心坐标有限且形状正确，再返回逐轮欧氏误差。
+
+    参数：
+        cpp_positions: C++ 正运动学输出的 shape=(4,3) 坐标，单位 m。
+        mujoco_positions: MuJoCo 真值转换到 base_link 的 shape=(4,3) 坐标，单位 m。
+        case_index: 当前随机配置编号，仅用于失败诊断。
+    返回：
+        shape=(4,) 的欧氏误差，单位 mm；任何输入或误差含 NaN/Inf 都抛出 AssertionError。
+    """
+    cpp = np.asarray(cpp_positions, dtype=np.float64)
+    mujoco = np.asarray(mujoco_positions, dtype=np.float64)
+    check(cpp.shape == (4, 3) and mujoco.shape == (4, 3),
+          f"FK position shape error at case {case_index}: {cpp.shape}/{mujoco.shape}")
+    check(np.isfinite(cpp).all(),
+          f"non-finite C++ FK position at case {case_index}")
+    check(np.isfinite(mujoco).all(),
+          f"non-finite MuJoCo reference at case {case_index}")
+    errors_mm = np.linalg.norm(cpp - mujoco, axis=1) * 1000.0
+    check(np.isfinite(errors_mm).all(),
+          f"non-finite FK error at case {case_index}")
+    return errors_mm
+
+
 def _set_pose_and_angles(
     model: WheelLegModel,
     angles_rad: np.ndarray,
@@ -152,7 +180,7 @@ def test_random_mujoco_cross_validation():
         )
         mujoco_positions = _wheel_visual_centers(model)
         cpp_positions = adapter.forward(angles)
-        errors_mm = np.linalg.norm(cpp_positions - mujoco_positions, axis=1) * 1000.0
+        errors_mm = _position_errors_mm(cpp_positions, mujoco_positions, case_index)
         local_worst = int(np.argmax(errors_mm))
         if float(errors_mm[local_worst]) > max_error_mm:
             max_error_mm = float(errors_mm[local_worst])
@@ -162,6 +190,9 @@ def test_random_mujoco_cross_validation():
     rms_error_mm = math.sqrt(
         squared_error_sum_mm2 / (RANDOM_CONFIGURATIONS * 4)
     )
+    check(math.isfinite(max_error_mm), "final maximum error must be finite")
+    check(math.isfinite(rms_error_mm) and rms_error_mm >= 0.0,
+          "final RMS error must be finite and non-negative")
     check(max_error_mm < MAX_ERROR_MM,
           f"最大误差 {max_error_mm:.9f} mm 超过 {MAX_ERROR_MM} mm")
     print(
@@ -173,7 +204,7 @@ def test_random_mujoco_cross_validation():
 
 
 def test_invalid_kinematics_inputs():
-    """直接从 Python 输入 NaN 或错误长度，确认 C++ 核心拒绝而不返回伪坐标。"""
+    """确认错误长度、NaN/Inf 和过期状态被拒绝，且非有限误差不会假通过。"""
     adapter = KinematicsAdapter()
     for bad in (
         np.zeros(7, dtype=np.float64),
@@ -192,7 +223,32 @@ def test_invalid_kinematics_inputs():
         pass
     else:
         raise AssertionError("非法腿编号应被拒绝")
-    print("PASS kinematics invalid inputs / wrong length, NaN and Inf rejected")
+    check(np.array_equal(
+        adapter.forward(DEFAULT_ANGLES_RAD, state_age_s=0.10),
+        adapter.forward(DEFAULT_ANGLES_RAD),
+    ), "age equal to 100 ms timeout must be accepted")
+    for stale_age in (0.100001, 1.0, math.nan, math.inf, -0.001):
+        try:
+            adapter.forward(DEFAULT_ANGLES_RAD, state_age_s=stale_age)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"过期/非法状态年龄应被拒绝：{stale_age!r} s")
+
+    zeros = np.zeros((4, 3), dtype=np.float64)
+    for bad_reference in (math.nan, math.inf):
+        injected = zeros.copy()
+        injected[2, 1] = bad_reference
+        try:
+            _position_errors_mm(zeros, injected, 0)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("非有限参考坐标必须使交叉验证失败，不能假通过")
+    print(
+        "PASS kinematics invalid inputs / wrong length, NaN, Inf, expired age; "
+        "non-finite error guard rejects injected NaN/Inf"
+    )
 
 
 def main():
@@ -209,6 +265,8 @@ def main():
         "default_stance_max_error_mm": default_error,
         "max_position_error_mm": max_error_mm,
         "rms_position_error_mm": rms_error_mm,
+        "state_age_guard": "0.10 s accepted; 0.100001/1.0/NaN/Inf/-0.001 rejected",
+        "nonfinite_error_guard": "injected NaN/Inf reference rejected",
         "default_stance_wheel_positions_m": default_result.tolist(),
         "mujoco_version": mujoco.__version__,
         "numpy_version": np.__version__,

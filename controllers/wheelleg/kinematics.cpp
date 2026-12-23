@@ -1,5 +1,7 @@
 #include "controllers/wheelleg/kinematics.hpp"
 
+#include "controllers/wheelleg/robot_topology.hpp"
+
 #include <cmath>
 
 namespace kairtos::wheelleg {
@@ -114,29 +116,34 @@ Pose compose(const Pose& a, const Pose& b) noexcept {
     return result;
 }
 
-/// 检查机器人配置是否属于 12-DOF 变体且关节角色顺序符合约定。
+/// 检查机器人配置是否属于 12-DOF 变体且共享拓扑校验通过。
 /// @param config 待检查机器人配置。
-/// @return 关节数 12、髋外展固定、FL/FR/RL/RR 髋/膝/轮角色正确时返回 true。
+/// @return 关节数 12、髋外展固定、id/所属腿/角色/名称/顺序全部正确且超时合法时返回 true。
 bool valid_kinematics_config(const RobotConfig& config) noexcept {
-    if (config.joint_count != kJointCount12 || config.hip_abduction_actuated) {
+    if (config.joint_count != kJointCount12 ||
+        config.hip_abduction_actuated ||
+        !valid_robot_topology(config) ||
+        !finite(config.observation_timeout_s) ||
+        config.observation_timeout_s <= 0.0) {
         return false;
-    }
-    for (std::size_t i = 0; i < kJointCount12; ++i) {
-        const JointRole expected = i < 8
-            ? ((i % 2 == 0) ? JointRole::hip_pitch : JointRole::knee)
-            : JointRole::wheel;
-        if (config.joints[i].role != expected) {
-            return false;
-        }
     }
     return true;
 }
 
-/// 检查 12-DOF 状态是否携带完整、有限的关节位置。
+/// 检查 12-DOF 状态是否有效、未超时并携带完整有限的关节位置。
 /// @param state 待检查状态。
-/// @return valid=true、joint_count=12 且 12 个关节位置均有限时返回 true。
-bool valid_kinematics_state(const RobotState& state) noexcept {
+/// @param config 提供 observation_timeout_s 的配置。
+/// @return valid=true、joint_count=12、年龄合法且所有关节位置有限时返回 true。
+bool valid_kinematics_state(
+    const RobotState& state,
+    const RobotConfig& config
+) noexcept {
     if (!state.valid || state.joint_count != kJointCount12) {
+        return false;
+    }
+    if (!finite(state.sample_time_s) || !finite(state.age_s) ||
+        state.age_s < 0.0 ||
+        state.age_s > config.observation_timeout_s + 1e-12) {
         return false;
     }
     for (std::size_t i = 0; i < kJointCount12; ++i) {
@@ -212,7 +219,7 @@ bool forward_kinematics(
     const RobotConfig& config,
     KinematicsResult& result
 ) noexcept {
-    if (!valid_kinematics_config(config) || !valid_kinematics_state(state)) {
+    if (!valid_kinematics_config(config) || !valid_kinematics_state(state, config)) {
         return false;
     }
     KinematicsResult computed{};

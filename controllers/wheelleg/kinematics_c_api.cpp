@@ -104,7 +104,7 @@ extern "C" {
 /// @brief 返回正运动学 C ABI 版本号。
 /// @return 当前版本 1。
 uint32_t wheelleg_kinematics_abi_version(void) {
-    return 1U;
+    return 2U;
 }
 
 /// @brief 把编译进 C++ 的默认 12-DOF 四腿真实几何复制到 C 配置结构体。
@@ -118,6 +118,7 @@ int wheelleg_kinematics_default_config(WheelLegKinematicsConfig* config) {
     WheelLegKinematicsConfig result{};
     result.joint_count = static_cast<uint32_t>(robot.joint_count);
     result.hip_abduction_actuated = robot.hip_abduction_actuated ? 1U : 0U;
+    result.observation_timeout_s = robot.observation_timeout_s;
     for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
         from_cpp_geometry(robot.leg_geometry[leg], result.legs[leg]);
     }
@@ -166,12 +167,14 @@ int wheelleg_kinematics_forward(
     RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
     cpp_config.joint_count = config->joint_count;
     cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
+    cpp_config.observation_timeout_s = config->observation_timeout_s;
     for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
         cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
     }
     RobotState cpp_state{};
     cpp_state.joint_count = state->joint_count;
     cpp_state.valid = state->valid != 0U;
+    cpp_state.age_s = state->age_s;
     for (std::size_t i = 0; i < kairtos::wheelleg::kMaxJointCount; ++i) {
         cpp_state.joint_positions_rad[i] = state->joint_positions_rad[i];
     }

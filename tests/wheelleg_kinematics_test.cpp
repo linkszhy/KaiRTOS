@@ -2,6 +2,7 @@
 
 #include "controllers/wheelleg/kinematics.hpp"
 #include "controllers/wheelleg/robot_config.hpp"
+#include "controllers/wheelleg/robot_topology.hpp"
 
 #include <cmath>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace {
 
@@ -69,6 +71,24 @@ KinematicsResult sentinel_result() {
 /// @param right 预期哨兵结果。
 /// @return xyz 均精确相等返回 true。
 bool same_result(const KinematicsResult& left, const KinematicsResult& right) {
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        if (left.wheel_positions[leg].x != right.wheel_positions[leg].x ||
+            left.wheel_positions[leg].y != right.wheel_positions[leg].y ||
+            left.wheel_positions[leg].z != right.wheel_positions[leg].z) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief 比较 C ABI 整机结果的四个轮心坐标是否与哨兵完全一致。
+/// @param left C ABI 实际输出结果。
+/// @param right C ABI 预期未修改结果。
+/// @return 四个轮心的 xyz 都精确相等返回 true。
+bool same_c_result(
+    const WheelLegKinematicsResult& left,
+    const WheelLegKinematicsResult& right
+) {
     for (std::size_t leg = 0; leg < 4; ++leg) {
         if (left.wheel_positions[leg].x != right.wheel_positions[leg].x ||
             left.wheel_positions[leg].y != right.wheel_positions[leg].y ||
@@ -142,7 +162,7 @@ void test_default_stance_reference() {
     }
 }
 
-/// @brief 验证 NaN、非法几何、无效状态和 16-DOF 拓扑全部被拒绝且不写输出。
+/// @brief 验证 NaN、过期状态、错位关节拓扑、非法几何和 16-DOF 全部被拒绝且不写输出。
 void test_invalid_inputs() {
     RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
     RobotState state = make_default_state(config);
@@ -171,21 +191,86 @@ void test_invalid_inputs() {
           "Inf in state positions rejected");
     check(same_result(guarded, sentinel), "failed state keeps result unchanged");
 
+    // 每个异常用例都从干净默认状态开始，避免前一例残留的 Inf 掩盖后续拓扑检查失效。
     RobotConfig bad_config = config;
+    state = make_default_state(config);
     bad_config.hip_abduction_actuated = true;
     check(!kairtos::wheelleg::forward_kinematics(state, bad_config, guarded),
           "hip abduction active topology rejected");
-    bad_config = config;
-    bad_config.joint_count = kairtos::wheelleg::kJointCount16;
-    const RobotState state16 = [] {
-        RobotState value{};
-        value.valid = true;
-        value.joint_count = 16;
-        return value;
-    }();
-    check(!kairtos::wheelleg::forward_kinematics(state16, bad_config, guarded),
-          "16-DOF topology must be rejected");
+
+    RobotConfig state16_config = kairtos::wheelleg::make_wheelleg_16dof_config();
+    RobotState state16{};
+    state16.valid = true;
+    state16.joint_count = 16;
+    for (std::size_t i = 0; i < 16; ++i) {
+        state16.joint_positions_rad[i] = state16_config.default_joint_positions_rad[i];
+    }
+    check(kairtos::wheelleg::valid_robot_topology(state16_config),
+          "real 16-DOF reference topology itself is internally valid");
+    check(!kairtos::wheelleg::forward_kinematics(state16, state16_config, guarded),
+          "16-DOF topology must be rejected by kinematics");
     check(same_result(guarded, sentinel), "rejected topology keeps result unchanged");
+
+    // 交换整组 FL/FR 关节后角色仍为“髋/膝”，必须靠 id、leg、name 和顺序共同拒绝。
+    RobotConfig swapped = config;
+    std::swap(swapped.joints[0], swapped.joints[2]);
+    std::swap(swapped.joints[1], swapped.joints[3]);
+    check(!kairtos::wheelleg::valid_robot_topology(swapped),
+          "swapping FL and FR joint configs must fail topology validation");
+    check(!kairtos::wheelleg::forward_kinematics(
+              make_default_state(config), swapped, guarded),
+          "swapped FL/FR topology must be rejected by forward kinematics");
+    check(same_result(guarded, sentinel), "swapped topology keeps result unchanged");
+
+    RobotConfig bad_id = config;
+    bad_id.joints[0].id = 2;
+    check(!kairtos::wheelleg::valid_robot_topology(bad_id), "joint id mismatch rejected");
+    RobotConfig bad_leg = config;
+    bad_leg.joints[0].leg = kairtos::wheelleg::LegId::front_right;
+    check(!kairtos::wheelleg::valid_robot_topology(bad_leg), "joint leg mismatch rejected");
+    RobotConfig bad_role = config;
+    bad_role.joints[0].role = kairtos::wheelleg::JointRole::knee;
+    check(!kairtos::wheelleg::valid_robot_topology(bad_role), "joint role mismatch rejected");
+    RobotConfig bad_name = config;
+    bad_name.joints[3].name = "fl_knee_joint";
+    check(!kairtos::wheelleg::valid_robot_topology(bad_name), "joint name mismatch rejected");
+
+    // 整机入口按配置 observation_timeout_s 检查 age_s；单腿离线函数不受时效限制。
+    state = make_default_state(config);
+    state.age_s = 0.1;
+    KinematicsResult at_limit{};
+    check(kairtos::wheelleg::forward_kinematics(state, config, at_limit),
+          "age equal to 100 ms timeout must still be accepted");
+    state.age_s = 0.100001;
+    check(!kairtos::wheelleg::forward_kinematics(state, config, guarded),
+          "age beyond 100 ms timeout must be rejected");
+    state.age_s = 1.0;
+    check(!kairtos::wheelleg::forward_kinematics(state, config, guarded),
+          "one-second-old state must be rejected");
+    check(same_result(guarded, sentinel), "stale state keeps result unchanged");
+    state = make_default_state(config);
+    state.age_s = std::numeric_limits<double>::quiet_NaN();
+    check(!kairtos::wheelleg::forward_kinematics(state, config, guarded),
+          "NaN age rejected");
+    state = make_default_state(config);
+    state.age_s = -0.001;
+    check(!kairtos::wheelleg::forward_kinematics(state, config, guarded),
+          "negative age rejected");
+    state = make_default_state(config);
+    state.sample_time_s = std::numeric_limits<double>::infinity();
+    check(!kairtos::wheelleg::forward_kinematics(state, config, guarded),
+          "non-finite sample time rejected");
+    RobotConfig bad_timeout = config;
+    bad_timeout.observation_timeout_s = 0.0;
+    check(!kairtos::wheelleg::forward_kinematics(
+              make_default_state(bad_timeout), bad_timeout, guarded),
+          "non-positive observation timeout rejected");
+
+    // 单腿入口不接收 RobotState，仍可用于离线历史角度计算。
+    WheelPosition offline_position{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              config.leg_geometry[0], 0.55, -1.125, offline_position),
+          "single-leg function remains usable offline without RobotState age");
 
     LegGeometry bad_geometry = config.leg_geometry[0];
     bad_geometry.hip_rotation = {0.0, 0.0, 0.0, 0.0};
@@ -205,12 +290,14 @@ void test_invalid_inputs() {
 
 /// @brief 验证 C ABI 的默认几何、单腿/整机调用、空指针与错误保护。
 void test_c_abi() {
-    check(wheelleg_kinematics_abi_version() == 1U, "kinematics C ABI version");
+    check(wheelleg_kinematics_abi_version() == 2U, "kinematics C ABI version");
     WheelLegKinematicsConfig c_config{};
     check(wheelleg_kinematics_default_config(&c_config) == 0, "C ABI default config");
     check(wheelleg_kinematics_default_config(nullptr) != 0, "C ABI null config");
     check(c_config.joint_count == 12 && c_config.hip_abduction_actuated == 0,
           "C ABI default topology");
+    check(close(c_config.observation_timeout_s, 0.10),
+          "C ABI default observation timeout");
     check(close(c_config.legs[0].wheel_to_center.y, 0.04074), "C ABI FL geometry");
 
     WheelLegKinematicsState c_state{};
@@ -254,6 +341,22 @@ void test_c_abi() {
           "C ABI invalid state rejected");
     check(guarded.wheel_positions[0].x == sentinel.wheel_positions[0].x,
           "C ABI failure keeps result unchanged");
+    WheelLegKinematicsState age_state = c_state;
+    age_state.age_s = 0.10;
+    WheelLegKinematicsResult age_result{};
+    check(wheelleg_kinematics_forward(&c_config, &age_state, &age_result) == 0,
+          "C ABI accepts age equal to timeout");
+    const WheelLegKinematicsResult age_sentinel = guarded;
+    age_state.age_s = 0.100001;
+    check(wheelleg_kinematics_forward(&c_config, &age_state, &guarded) != 0,
+          "C ABI rejects age beyond timeout");
+    age_state.age_s = 1.0;
+    check(wheelleg_kinematics_forward(&c_config, &age_state, &guarded) != 0,
+          "C ABI rejects one-second-old state");
+    age_state.age_s = std::numeric_limits<double>::quiet_NaN();
+    check(wheelleg_kinematics_forward(&c_config, &age_state, &guarded) != 0,
+          "C ABI rejects NaN age");
+    check(same_c_result(guarded, age_sentinel), "C ABI stale failure keeps result unchanged");
 }
 
 /// @brief 统计实时正运动学调用期间的全局 new 次数，确认栈上计算无堆分配。

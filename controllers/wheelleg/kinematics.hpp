@@ -41,10 +41,10 @@ struct KinematicsResult {
 ) noexcept;
 
 /// 计算 12-DOF 机器人四个轮心在 base_link 坐标系下的三维位置。
-/// @param state 估计/传感器状态；要求 valid=true、joint_count=12 且 12 个关节角有限。
-/// @param config 机器人配置；要求 12-DOF、髋外展固定且四条腿几何合法。
+/// @param state 估计/传感器状态；要求 valid=true、joint_count=12、时间/年龄有限、年龄不超过配置超时且 12 个关节角有限。
+/// @param config 机器人配置；要求 12-DOF、共享拓扑校验通过、髋外展固定、超时为正且四条腿几何合法。
 /// @param result 成功时写入 4 个轮心；失败时保持不变。
-/// @return 输入、拓扑与几何全部合法且结果有限时返回 true；16-DOF 等其他拓扑返回 false。
+/// @return 输入、年龄时效、拓扑与几何全部合法且结果有限时返回 true；过期或 16-DOF 返回 false。
 [[nodiscard]] bool forward_kinematics(
     const RobotState& state,
     const RobotConfig& config,

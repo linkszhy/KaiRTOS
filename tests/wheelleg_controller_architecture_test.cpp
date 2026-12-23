@@ -3,6 +3,7 @@
 #include "controllers/wheelleg/velocity.hpp"
 #include "controllers/wheelleg/velocity_controller.hpp"
 #include "controllers/wheelleg/robot_config.hpp"
+#include "controllers/wheelleg/robot_topology.hpp"
 #include "controllers/wheelleg/state_estimator.hpp"
 
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace {
 
@@ -164,6 +166,28 @@ void test_robot_config() {
           "legacy first joint is abduction");
     check(close(config16.joints[0].lower_rad, -0.436) &&
           close(config16.joints[0].upper_rad, 0.611), "legacy abduction range");
+    check(kairtos::wheelleg::valid_robot_topology(config12) &&
+          kairtos::wheelleg::valid_robot_topology(config16),
+          "both default topologies pass the shared validator");
+
+    RobotConfig swapped = config12;
+    std::swap(swapped.joints[0], swapped.joints[2]);
+    std::swap(swapped.joints[1], swapped.joints[3]);
+    check(!kairtos::wheelleg::valid_robot_topology(swapped),
+          "swapping FL/FR joint configs must fail shared topology validation");
+    check(!kairtos::wheelleg::valid_velocity_config(swapped),
+          "velocity controller must use the shared topology validator");
+
+    RobotConfig bad_id = config12;
+    bad_id.joints[0].id = 2;
+    RobotConfig bad_leg = config12;
+    bad_leg.joints[0].leg = kairtos::wheelleg::LegId::front_right;
+    RobotConfig bad_name = config12;
+    bad_name.joints[3].name = "fl_knee_joint";
+    check(!kairtos::wheelleg::valid_velocity_config(bad_id) &&
+          !kairtos::wheelleg::valid_velocity_config(bad_leg) &&
+          !kairtos::wheelleg::valid_velocity_config(bad_name),
+          "velocity controller rejects id, leg and name mismatches");
     RobotConfig unsupported{};
     check(!kairtos::wheelleg::make_robot_config(13, unsupported), "unsupported DOF rejected");
 }

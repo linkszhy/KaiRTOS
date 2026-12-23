@@ -24,6 +24,7 @@ $(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.o: \
 		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.cpp \
 		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.hpp \
 		$(WHEEL_LEG_KINEMATICS_DIR)/robot_config.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/robot_topology.hpp \
 		$(WHEEL_LEG_KINEMATICS_DIR)/robot_state.hpp \
 		$(WHEEL_LEG_KINEMATICS_DIR)/leg_geometry.hpp
 	@mkdir -p $(@D)

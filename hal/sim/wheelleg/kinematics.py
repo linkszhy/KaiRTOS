@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import ctypes
+import math
 import sys
 from pathlib import Path
 
@@ -44,6 +45,7 @@ class _Config(ctypes.Structure):
     _fields_ = [
         ("joint_count", ctypes.c_uint32),
         ("hip_abduction_actuated", ctypes.c_uint32),
+        ("observation_timeout_s", ctypes.c_double),
         ("legs", _LegGeometry * _LEG_COUNT),
     ]
 
@@ -52,6 +54,7 @@ class _State(ctypes.Structure):
     _fields_ = [
         ("joint_count", ctypes.c_uint32),
         ("valid", ctypes.c_uint32),
+        ("age_s", ctypes.c_double),
         ("joint_positions_rad", ctypes.c_double * _MAX_JOINTS),
     ]
 
@@ -119,19 +122,20 @@ class KinematicsAdapter:
             ctypes.POINTER(_Result),
         ]
         self._lib.wheelleg_kinematics_forward.restype = ctypes.c_int
-        if int(self._lib.wheelleg_kinematics_abi_version()) != 1:
-            raise KinematicsLibraryError("正运动学 ABI 版本不匹配，期望 1")
+        if int(self._lib.wheelleg_kinematics_abi_version()) != 2:
+            raise KinematicsLibraryError("正运动学 ABI 版本不匹配，期望 2")
         self._config = _Config()
         if self._lib.wheelleg_kinematics_default_config(ctypes.byref(self._config)) != 0:
             raise KinematicsLibraryError("无法读取默认正运动学配置")
         self._state = _State()
         self._result = _Result()
 
-    def forward(self, leg_angles_rad) -> np.ndarray:
+    def forward(self, leg_angles_rad, state_age_s: float = 0.0) -> np.ndarray:
         """由 8 个髋/膝角度计算四个轮心相对 base_link 的坐标。
 
         参数：
             leg_angles_rad: 长度 8 的序列，顺序为 FL 髋/膝、FR、RL、RR；单位 rad。
+            state_age_s: 状态年龄，单位 s；默认 0（实时），必须位于配置超时阈值内。
         返回：
             shape=(4,3) 的 float64 数组，单位 m，行顺序 FL、FR、RL、RR。
         异常：
@@ -142,8 +146,12 @@ class KinematicsAdapter:
             raise ValueError(f"leg_angles_rad must have shape (8,), got {angles.shape}")
         if not np.isfinite(angles).all():
             raise ValueError("leg_angles_rad must all be finite")
+        age_s = float(state_age_s)
+        if not math.isfinite(age_s) or age_s < 0.0:
+            raise ValueError("state_age_s must be finite and non-negative")
         self._state.joint_count = 12
         self._state.valid = 1
+        self._state.age_s = age_s
         for i in range(16):
             self._state.joint_positions_rad[i] = 0.0
         for i in range(8):

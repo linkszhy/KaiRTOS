@@ -46,6 +46,7 @@ $(B)/$(WHEEL_LEG_CONTROLLER_DIR)/velocity_controller.o: \
 		$(WHEEL_LEG_CONTROLLER_DIR)/motion_command.hpp \
 		$(WHEEL_LEG_CONTROLLER_DIR)/robot_action.hpp \
 		$(WHEEL_LEG_CONTROLLER_DIR)/robot_config.hpp \
+		$(WHEEL_LEG_CONTROLLER_DIR)/robot_topology.hpp \
 		$(WHEEL_LEG_CONTROLLER_DIR)/robot_state.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(WHEEL_LEG_CONTROLLER_CXXFLAGS) -MMD -MP -c $< -o $@

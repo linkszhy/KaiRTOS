@@ -1,5 +1,7 @@
 #include "controllers/wheelleg/velocity_controller.hpp"
 
+#include "controllers/wheelleg/robot_topology.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -108,16 +110,13 @@ ControlStatus command_target_vx(
 /// @param config 待检查 RobotConfig。
 /// @return 12 或 16 个主动关节、模式匹配且全部参数合法时返回 true。
 bool valid_velocity_config(const RobotConfig& config) noexcept {
-    if (!valid_scalar_config(config) ||
-        (config.joint_count != kJointCount12 &&
-         config.joint_count != kJointCount16)) {
+    if (!valid_scalar_config(config) || !valid_robot_topology(config)) {
         return false;
     }
     for (std::size_t i = 0; i < config.joint_count; ++i) {
         const JointConfig& joint = config.joints[i];
         const bool wheel = i >= config.joint_count - kRobotWheelCount;
-        if (joint.id != i || joint.name == nullptr ||
-            !finite(joint.zero_offset_rad) ||
+        if (!finite(joint.zero_offset_rad) ||
             !finite(joint.max_torque_nm) || joint.max_torque_nm <= 0.0 ||
             !finite(joint.max_velocity_rad_s) ||
             joint.max_velocity_rad_s <= 0.0 ||
@@ -133,8 +132,7 @@ bool valid_velocity_config(const RobotConfig& config) noexcept {
             return false;
         }
         if (wheel) {
-            if (joint.role != JointRole::wheel ||
-                joint.control_mode != ActuatorMode::velocity) {
+            if (joint.control_mode != ActuatorMode::velocity) {
                 return false;
             }
         } else if (joint.control_mode != ActuatorMode::position) {

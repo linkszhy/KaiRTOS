@@ -61,14 +61,22 @@ T_B_Ci(θ) =
 
 输入顺序固定：`[FL_hip, FL_knee, FR_hip, FR_knee, RL_hip, RL_knee, RR_hip, RR_knee]`；输出固定：`[FL, FR, RL, RR]`。本阶段只接受 12-DOF 主动拓扑，16-DOF 参考配置、主动髋外展或任何非有限/无效状态一律拒绝，失败时不写半更新结果。
 
+拓扑合法性不再只检查角色：共享的 [robot_topology.hpp](../../controllers/wheelleg/robot_topology.hpp) `valid_robot_topology()` 对每个逻辑槽位同时核对 `joint.id`、`joint.leg`、`joint.role`、`joint.name` 与数组顺序。速度控制器和正运动学都调用同一个函数，因此交换 FL/FR 整组配置（即使角色仍为髋/膝）会被两者拒绝。
+
 ## 4. C++ 与 C ABI 入口
 
 - [kinematics.hpp](../../controllers/wheelleg/kinematics.hpp)：`WheelPosition`、`KinematicsResult`、`forward_leg_kinematics()`、`forward_kinematics()`。
 - [kinematics.cpp](../../controllers/wheelleg/kinematics.cpp)：单腿/整机 C++17 实现、几何/状态校验、统一 `+Y` 关节约定。
 - [wheelleg_kinematics.h](../../include/kairtos/wheelleg_kinematics.h) 与 [kinematics_c_api.cpp](../../controllers/wheelleg/kinematics_c_api.cpp)：稳定 C ABI，供 Python 交叉验证和后续固件调用。
-- [kinematics.py](../../hal/sim/wheelleg/kinematics.py)：ctypes 适配，输入 8 个角度、输出 `(4,3)` 数组，不复制公式。
+- [kinematics.py](../../hal/sim/wheelleg/kinematics.py)：ctypes 适配，输入 8 个角度与可选 `state_age_s`、输出 `(4,3)` 数组，不复制公式。
 
 接口约束：C++17；控制计算路径零动态分配；不依赖 MuJoCo/Python；SI 单位；NaN/Inf、无效几何、无效/过期状态与不支持拓扑返回失败且不写输出。
+
+时效语义：
+
+- `forward_leg_kinematics()` 是纯数学单腿函数，不接收 `RobotState`，可用于离线计算历史关节角；
+- `forward_kinematics()` 要求 `state.valid=true`、`joint_count=12`、`sample_time_s/age_s` 有限、`age_s` 在 `[0, config.observation_timeout_s]`；默认阈值 0.10 s，`100 ms` 接受，`100.001 ms` 与 `1 s` 拒绝，失败不写结果；
+- C ABI 已升为 **v2**：`WheelLegKinematicsConfig` 增加 `observation_timeout_s`，`WheelLegKinematicsState` 增加 `age_s`，默认配置由 `wheelleg_kinematics_default_config()` 一并填入 0.10 s。`wheelleg_kinematics_forward()` 在 C ABI 内同样执行时效检查；`wheelleg_kinematics_forward_leg()` 保持离线无时效语义。
 
 ## 5. MuJoCo 独立交叉验证
 
@@ -88,7 +96,8 @@ T_B_Ci(θ) =
 | 最大位置误差 | `7.98e-13 mm` | `< 0.1 mm` |
 | RMS 位置误差 | `1.91e-13 mm` | 记录 |
 | 默认站姿误差（四舍五入参考表） | `5.96e-4 mm` | `< 0.1 mm` |
-| 非法输入拒绝 | 100% | 100% |
+| 非法输入/过期状态拒绝 | 100%（100 ms 接受、100.001 ms/1 s 拒绝） | 100% |
+| NaN/Inf 注入误差守卫 | 注入参考坐标 NaN/Inf 均失败 | 必须失败 |
 | 实时计算动态内存分配 | 0（10000 次 C++/1000 次 C ABI） | 0 |
 | 原有速度实验 | 10/10 | 10/10 |
 

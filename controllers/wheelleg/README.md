@@ -51,6 +51,8 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 
 单腿理想公式先作为数学 sanity check：`x=-L1 sinθ1-L2 sin(θ1+θ2)`，`z=-L1 cosθ1-L2 cos(θ1+θ2)`；真实三维链 `T_B_Ci = T(base→abd)·T(abd→hip)·R(hip_q)·Ry(θ1)·T(hip→knee)·R(knee_q)·Ry(θ2)·T(knee→wheel)·T(wheel→center)` 在 `kinematics.cpp` 用栈上 3×3 位姿复合实现。NaN/Inf、非法四元数、无效状态、主动髋外展或 16-DOF 拓扑都返回 false 且不写输出。
 
+`forward_kinematics()` 会在整机入口检查 `state.age_s` 是否在 `RobotConfig::observation_timeout_s` 内（默认 0.10 s，等于边界接受、超过拒绝）；`forward_leg_kinematics()` 保持无状态数学函数，可离线计算历史角度。C ABI 为 v2，状态含 `age_s`、配置含 `observation_timeout_s`。关节拓扑由 [robot_topology.hpp](robot_topology.hpp) 的 `valid_robot_topology()` 统一校验 `id/leg/role/name` 与顺序，速度控制器和运动学共用；交换 FL/FR 整组关节配置会被同时拒绝。
+
 详细坐标/几何表、C ABI、零分配约束与交叉验证见[轮腿正运动学与坐标系规范](../../docs/architecture/wheelleg_kinematics.md)。1000 组随机关节角（4000 个轮心）与 MuJoCo `mj_forward()` 的最大误差约 `7.98e-13 mm`，低于 `0.1 mm` 验收门槛；默认站姿四轮坐标与给定参考一致。
 
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
