@@ -69,7 +69,7 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 
 逆运动学在同一真实三维链上用理想二连杆余弦定理解析双分支初值 + 阻尼最小二乘（DLS）修正，多解优先选择靠近当前/上一次姿态的分支；支持关节限位、自由轴掩码、迭代上限和明确失败状态。最终输出另有独立连续性门限 `max_solution_delta_rad`（默认0.05 rad）与 `branch_switch_allowed=false`，跨越伸直奇异时返回 `discontinuous_solution` 而不是无提示跳分支；自由轴解析初值由参考姿态FK填充，占位值不影响结果；Python在ctypes前严格检查整数类型/范围。1000组随机FK目标共4000次单腿回代全部成功，最大误差 `9.97e-4 mm`、0越限；FL轮心连续抬高100×1 mm离线实验中最大误差 `3.944e-8 mm`，无膝分支切换。推导、C ABI/Python接口与实验曲线见[轮腿逆运动学与连续抬轮](docs/architecture/wheelleg_ik.md)。
 
-Day 6 末端轨迹规划在同一 C++ 核心新增 `sample_trajectory()` 与 `execute_trajectory_step()`：五次多项式由外部时间驱动，输出目标轮心位置/速度/加速度；每周期在 IK 后独立检查关节位置、相邻成功采样角速度 Δq/Δt 和独立 FK 回代误差，全部通过才更新参考角，失败帧保留上一有效结果且不推进参考。默认峰值线速度/加速度 `0.25 m/s` / `1 m/s²`，100 mm/1 s 抬升参考表与解析导数在原生/Python 测试逐项核对。`FL Wheel Lift and Return` 按 50 Hz 覆盖 3.5 s、176 个采样点，IK `176/176` 成功、最终约束误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、髋/膝最大角速度 `0.5443/1.2625 rad/s`、无关节越限/超速、重复输出完全一致。数学模型、轨迹 C ABI v1、异常测试与四组 SVG 结果见[轮腿末端轨迹规划](docs/architecture/wheelleg_trajectory.md)。
+Day 6 末端轨迹规划在同一 C++ 核心新增 `sample_trajectory()` 与 `execute_trajectory_step()`：五次多项式由外部时间驱动，输出目标轮心位置/速度/加速度；每周期在 IK 后独立检查关节位置、相邻实际指令时刻的角速度 Δq/Δt（失败/暂停不累积额度） 和独立 FK 回代误差，全部通过才更新参考角，失败帧保留上一有效结果/参考角和成功时刻、但推进实际指令时刻。默认峰值线速度/加速度 `0.25 m/s` / `1 m/s²`，100 mm/1 s 抬升参考表与解析导数在原生/Python 测试逐项核对。`FL Wheel Lift and Return` 按 50 Hz 覆盖 3.5 s、176 个采样点，IK `176/176` 成功、最终约束误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、髋/膝最大角速度 `0.5443/1.2625 rad/s`、无关节越限/超速、重复输出完全一致。数学模型、轨迹 C ABI v2、失败重试/首帧偏移/原始C ABI整数注入回归、异常测试与四组 SVG 结果见[轮腿末端轨迹规划](docs/architecture/wheelleg_trajectory.md)。
 
 **Windows 一键启动**：首次运行会自动创建项目内的 `.venv` 并安装依赖，之后直接打开查看器。
 

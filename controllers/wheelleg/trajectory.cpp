@@ -61,6 +61,18 @@ bool valid_segment(const TrajectorySegment& segment) noexcept {
         finite(segment.duration_s) && segment.duration_s > 0.0;
 }
 
+/// 记录一个已通过输入校验的实际控制时刻：失败时这条指令是保持上一有效关节角。
+/// @param state 显式执行状态。
+/// @param control_time_s 当前全局控制时刻，单位 s。
+/// 只推进实际指令时刻，不改变有效参考角、成功时刻或 has_success。
+void remember_command_time(
+    TrajectoryExecutionState& state,
+    double control_time_s
+) noexcept {
+    state.previous_command_time_s = control_time_s;
+    state.has_command = true;
+}
+
 }  // namespace
 
 /// @brief 把轨迹状态码映射为静态诊断字符串。
@@ -79,6 +91,7 @@ const char* trajectory_status_name(TrajectoryStatus status) noexcept {
         case TrajectoryStatus::joint_velocity_limit: return "joint_velocity_limit";
         case TrajectoryStatus::roundtrip_error: return "roundtrip_error";
         case TrajectoryStatus::numeric_error: return "numeric_error";
+        case TrajectoryStatus::initial_pose_mismatch: return "initial_pose_mismatch";
     }
     return "unknown";
 }
@@ -220,10 +233,11 @@ TrajectoryStatus execute_trajectory_step(
     }
     if (!finite(state.previous_hip_angle_rad) ||
         !finite(state.previous_knee_angle_rad) ||
-        !finite(state.previous_time_s) || !finite(control_time_s)) {
+        !finite(state.previous_success_time_s) ||
+        !finite(state.previous_command_time_s) || !finite(control_time_s)) {
         return TrajectoryStatus::invalid_parameter;
     }
-    if (state.has_previous && control_time_s <= state.previous_time_s) {
+    if (state.has_command && control_time_s <= state.previous_command_time_s) {
         return TrajectoryStatus::invalid_time;
     }
 
@@ -232,6 +246,9 @@ TrajectoryStatus execute_trajectory_step(
         sample_trajectory(segment, config, relative_time_s, desired);
     if (sample_status != TrajectoryStatus::ok &&
         sample_status != TrajectoryStatus::finished) {
+        if (sample_status == TrajectoryStatus::limit_exceeded) {
+            remember_command_time(state, control_time_s);
+        }
         return sample_status;
     }
 
@@ -250,6 +267,35 @@ TrajectoryStatus execute_trajectory_step(
     }
     const JointLimits hip_limits{hip_joint.lower_rad, hip_joint.upper_rad};
     const JointLimits knee_limits{knee_joint.lower_rad, knee_joint.upper_rad};
+    // 初始化阶段不允许“首帧直接偏离初始姿态却被接受并报告零速度”。
+    // 受约束轴目标必须与初始参考角的正解一致；自由轴仍不参与比较。
+    if (!state.has_success) {
+        WheelPosition initial_position{};
+        if (!forward_leg_kinematics(
+                geometry, state.previous_hip_angle_rad,
+                state.previous_knee_angle_rad, initial_position)) {
+            remember_command_time(state, control_time_s);
+            return TrajectoryStatus::numeric_error;
+        }
+        const double initial_error_x = (config.free_axes_mask & kIKFreeX) != 0U
+            ? 0.0 : initial_position.x - desired.position_m.x;
+        const double initial_error_y = (config.free_axes_mask & kIKFreeY) != 0U
+            ? 0.0 : initial_position.y - desired.position_m.y;
+        const double initial_error_z = (config.free_axes_mask & kIKFreeZ) != 0U
+            ? 0.0 : initial_position.z - desired.position_m.z;
+        const double initial_error = std::sqrt(
+            initial_error_x * initial_error_x +
+            initial_error_y * initial_error_y +
+            initial_error_z * initial_error_z);
+        if (!finite(initial_error)) {
+            remember_command_time(state, control_time_s);
+            return TrajectoryStatus::numeric_error;
+        }
+        if (initial_error > config.ik.position_tolerance_m + 1e-15) {
+            remember_command_time(state, control_time_s);
+            return TrajectoryStatus::initial_pose_mismatch;
+        }
+    }
     const LegIKTarget target{desired.position_m, config.free_axes_mask};
     LegIKResult ik{};
     const IKStatus ik_status = inverse_leg_kinematics(
@@ -262,23 +308,30 @@ TrajectoryStatus execute_trajectory_step(
             return TrajectoryStatus::invalid_config;
         }
         if (ik_status == IKStatus::numeric_error) {
+            remember_command_time(state, control_time_s);
             return TrajectoryStatus::numeric_error;
         }
+        remember_command_time(state, control_time_s);
         return TrajectoryStatus::ik_failed;
     }
     if (ik.hip_angle_rad < hip_limits.lower_rad ||
         ik.hip_angle_rad > hip_limits.upper_rad ||
         ik.knee_angle_rad < knee_limits.lower_rad ||
         ik.knee_angle_rad > knee_limits.upper_rad) {
+        remember_command_time(state, control_time_s);
         return TrajectoryStatus::joint_position_limit;
     }
     double hip_velocity_rad_s = 0.0;
     double knee_velocity_rad_s = 0.0;
-    if (state.has_previous) {
-        const double delta_time_s = control_time_s - state.previous_time_s;
-        if (!finite(delta_time_s) || delta_time_s <= 0.0) {
+    if (state.has_command) {
+        const double command_delta_time_s =
+            control_time_s - state.previous_command_time_s;
+        if (!finite(command_delta_time_s) || command_delta_time_s <= 0.0) {
             return TrajectoryStatus::invalid_time;
         }
+        // 暂停/失败期间不能累积速度额度：最多按一个标称周期给位移额度。
+        const double delta_time_s =
+            std::min(command_delta_time_s, config.control_period_s);
         hip_velocity_rad_s =
             (ik.hip_angle_rad - state.previous_hip_angle_rad) / delta_time_s;
         knee_velocity_rad_s =
@@ -292,12 +345,14 @@ TrajectoryStatus execute_trajectory_step(
             config.max_joint_speed_rad_s, knee_joint.max_velocity_rad_s);
         if (std::abs(hip_velocity_rad_s) > hip_limit + 1e-12 ||
             std::abs(knee_velocity_rad_s) > knee_limit + 1e-12) {
+            remember_command_time(state, control_time_s);
             return TrajectoryStatus::joint_velocity_limit;
         }
     }
     WheelPosition achieved{};
     if (!forward_leg_kinematics(
             geometry, ik.hip_angle_rad, ik.knee_angle_rad, achieved)) {
+        remember_command_time(state, control_time_s);
         return TrajectoryStatus::numeric_error;
     }
     const double error_x = (config.free_axes_mask & kIKFreeX) != 0U
@@ -309,9 +364,11 @@ TrajectoryStatus execute_trajectory_step(
     const double roundtrip_error_m = std::sqrt(
         error_x * error_x + error_y * error_y + error_z * error_z);
     if (!finite(roundtrip_error_m)) {
+        remember_command_time(state, control_time_s);
         return TrajectoryStatus::numeric_error;
     }
     if (roundtrip_error_m > config.max_roundtrip_error_m) {
+        remember_command_time(state, control_time_s);
         return TrajectoryStatus::roundtrip_error;
     }
 
@@ -326,8 +383,9 @@ TrajectoryStatus execute_trajectory_step(
     result = computed;
     state.previous_hip_angle_rad = ik.hip_angle_rad;
     state.previous_knee_angle_rad = ik.knee_angle_rad;
-    state.previous_time_s = control_time_s;
-    state.has_previous = true;
+    state.previous_success_time_s = control_time_s;
+    remember_command_time(state, control_time_s);
+    state.has_success = true;
     return sample_status;
 }
 

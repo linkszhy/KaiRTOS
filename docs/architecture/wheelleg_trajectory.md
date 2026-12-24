@@ -74,7 +74,7 @@ d²s/du²(0)=d²s/du²(1)=0
 | `TrajectorySegment` | `start_m`、`end_m`、`duration_s` |
 | `TrajectorySample` | 当前目标 `position_m`、`velocity_mps`、`acceleration_mps2`、`status` |
 | `TrajectoryStatus` | `ok`、`finished`、参数/时间/配置非法、峰值限幅、IK/限位/速度/回代/数值失败等 |
-| `TrajectoryExecutionState` | 上一成功髋/膝角和时刻、`has_previous`、诊断用 `last_ik_status` |
+| `TrajectoryExecutionState` | 上一有效髋/膝角、上一次成功时刻、上一次实际指令时刻、`has_success`/`has_command`、诊断用 `last_ik_status` |
 | `TrajectoryStepResult` | 本周期期望采样、IK 结果、FK 回代位置、相邻采样角速度、回代误差、状态 |
 
 默认 `TrajectoryConfig`：
@@ -83,7 +83,7 @@ d²s/du²(0)=d²s/du²(1)=0
 |---|---:|---|
 | `max_linear_speed_mps` | `0.25` | 五次多项式峰值线速度上限；100 mm/1 s 峰值 `0.1875 m/s` |
 | `max_linear_acceleration_mps2` | `1.0` | 峰值线加速度上限；100 mm/1 s 峰值约 `0.57735 m/s²` |
-| `control_period_s` | `0.02` | 标称 50 Hz 周期；输入校验 >0，角速度计算用实际相邻时间 Δt |
+| `control_period_s` | `0.02` | 标称 50 Hz 周期；实际指令间隔更短用实际Δt，更长/暂停时最多只给一个标称周期的角速度额度 |
 | `max_joint_speed_rad_s` | `12.0` | 任务允许的髋/膝最大角速度；还与 `RobotConfig` 关节本体限速取较小值 |
 | `max_roundtrip_error_m` | `1e-4` | 受约束轴 FK 回代误差上限，0.1 mm |
 | `free_axes_mask` | `0` | 传给 IK/回代的轴自由掩码（0..6）；FL 抬轮实验设 `2`（Y 自由） |
@@ -101,9 +101,10 @@ d²s/du²(0)=d²s/du²(1)=0
 | 5 | `limit_exceeded` | 段的理论峰值线速度或线加速度超过配置 |
 | 6 | `ik_failed` | IK 返回非零；具体为 `state.last_ik_status` |
 | 7 | `joint_position_limit` | IK 关节角越出髋/膝机械限位 |
-| 8 | `joint_velocity_limit` | 相邻成功采样的 Δq/Δt 超过配置/本体限速 |
+| 8 | `joint_velocity_limit` | 相对上一有效参考角、以实际指令间隔（封顶 `control_period_s`）算出的 Δq/Δt 超过配置/本体限速 |
 | 9 | `roundtrip_error` | 独立 FK 回代在受约束轴误差超过 `max_roundtrip_error_m` |
 | 10 | `numeric_error` | 计算产生非有限量或内部数值失败 |
+| 11 | `initial_pose_mismatch` | 首次成功前，受约束轴目标与初始参考角 FK 不一致（超过 IK 位置容差） |
 
 ## 4. 纯采样接口（外部时间驱动）
 
@@ -135,37 +136,56 @@ TrajectoryStatus execute_trajectory_step(
     TrajectoryExecutionState& state, TrajectoryStepResult& result) noexcept;
 ```
 
-`relative_time_s` 用于当前段的五次多项式采样；`control_time_s` 是全局单调控制时刻，用于相邻成功样本的 Δt。这样跨段时只需保持同一个单调控制时间，局部相对时间可归零。
+`relative_time_s` 用于当前段的五次多项式采样；`control_time_s` 是全局单调的**实际控制指令时刻**。跨段时保持同一个单调控制时间，局部相对时间可归零。
+
+执行状态明确区分两种时间：
+
+- `previous_success_time_s`：最近一次成功求解并提交新参考关节角的时刻；
+- `previous_command_time_s`：最近一次实际控制指令的时刻。成功时它发出新角度；失败时控制器仍发出“保持上一有效角度”的指令，因此它也必须推进到本次 `control_time_s`；
+- `has_success`：首次成功前首帧一致性检查一直生效；
+- `has_command`：是否已有实际控制基准；失败保持旧指令后也为真，用于下一次速度检查。
 
 每个控制周期顺序：
 
-1. 校验配置、12-DOF 拓扑/真实几何、关节限位/限速和状态有限性；
+1. 校验配置、12-DOF 拓扑/真实几何、关节限位/限速、状态有限性和 `control_time_s` 严格递增；
 2. 用 `relative_time_s` 采样目标轮心位置、速度、加速度；
-3. 使用上一次成功（或初始）髋/膝角作为 IK 参考；
-4. 调用 `inverse_leg_kinematics()`，含机械位置限位、`max_step_rad` 单步阻尼与 `max_solution_delta_rad` 最终输出连续性门限；
-5. 显式复核 IK 髋/膝角在机械限位内；
-6. 有上一成功样本时独立计算 `q̇ ≈ (q_k − q_{k−1}) / Δt`，与 `min(TrajectoryConfig.max_joint_speed_rad_s, RobotConfig关节.max_velocity_rad_s)` 比较；禁止 Δt≤0；
-7. 独立调用 `forward_leg_kinematics()`，只对受约束轴计算范数误差并与回代误差上限比较；
-8. **全部通过**才写 `result`、更新 `state.previous_*` 为新关节角和 `control_time_s`、置 `has_previous=true`。
+3. 若 `has_success=false`，先用初始参考角做 FK；目标受约束轴位置与该 FK 位置之差必须不超过 `config.ik.position_tolerance_m`，否则返回 `initial_pose_mismatch`（3 mm 首帧偏移被拒绝）。只有自由轴 Y 偏 3 mm 时受约束 XZ 仍一致，可接受；
+4. 使用上一有效（或初始）髋/膝角作为 IK 参考；
+5. 调用 `inverse_leg_kinematics()`，含机械位置限位、`max_step_rad` 单步阻尼与 `max_solution_delta_rad` 最终输出连续性门限；
+6. 显式复核 IK 髋/膝角在机械限位内；
+7. 有实际控制基准时独立计算关节速度：
+
+```text
+actual_command_dt = control_time_s − previous_command_time_s
+effective_dt      = min(actual_command_dt, config.control_period_s)
+q̇                 = (q_candidate − previous_valid_q) / effective_dt
+```
+
+   与 `min(TrajectoryConfig.max_joint_speed_rad_s, RobotConfig关节.max_velocity_rad_s)` 比较；禁止 `actual_command_dt≤0`；
+8. 独立调用 `forward_leg_kinematics()`，只对受约束轴计算范数误差并与回代误差上限比较；
+9. **全部通过**才写 `result`，更新上一有效髋/膝角、`previous_success_time_s=previous_command_time_s=control_time_s`、`has_success=true`、`has_command=true`。
 
 ### 5.1 为什么不用 `max_solution_delta_rad` 代替速度检查
 
 `max_solution_delta_rad=0.05 rad` 是 IK 的“单周期最终解相对参考角不跨分支”的连续性保护，并不是关节速度限制。按 50 Hz 换算，0.05 rad/0.02 s 相当于 2.5 rad/s；实际允许速度随控制周期和机器人配置改变。因此执行器仍独立检查相邻采样的 Δq/Δt，两套约束各司其职。
 
-### 5.2 失败原子性
+### 5.2 失败原子性与时间基准（审计修复）
 
-- 任一步失败：`result` 保持原值；
-- `state.previous_hip_angle_rad`、`previous_knee_angle_rad`、`previous_time_s`、`has_previous` 保持上一成功值；
-- 仅 `state.last_ik_status` 可在 IK 失败时更新为诊断原因（不参与下一周期求解）；
-- 快轨迹/限速失败不会把失败角写入参考；下一次调用仍从最后有效角开始；
-- 初始 `has_previous=false` 时只用初始参考角做第一帧 IK，不计算初速度；首帧成功后从下一帧开始速度检查。
+- 对有效控制时刻的失败（`limit_exceeded`、`initial_pose_mismatch`、`ik_failed`、位置/速度限位、回代/数值失败）：`result`、上一有效髋/膝角、`previous_success_time_s`、`has_success` 保持原值；
+- 但本次控制周期实际发出的是“保持上一有效关节角”，所以 `previous_command_time_s=control_time_s` 且 `has_command=true`；`last_ik_status` 记录 IK 诊断（不参与下一周期参考角）；
+- 非法配置/非法时间/空指针等输入校验失败不更新任何状态；
+- **速度额度不累积**：重试分母是距上一实际指令时刻的 Δt，并封顶于一个标称周期 `control_period_s`。同目标下一周期重试不会被旧实现算成 0.04 s；连续失败时每个失败保持周期继续推进指令时刻；暂停 0.5 s 后重试也最多只有 0.02 s 的位移额度；
+- 首帧必须通过初始姿态一致性校验，`has_success=false` 时每次尝试都检查；匹配初始目标后自然完成初始化，不要求额外初始化调用；不匹配的参考角永不更新；
+- 首个成功帧的关节速度为 0 仅因为参考目标与初始姿态一致；3 mm 首帧偏移不再被接受为零速度成功。
+
+审计复现实测：`max_joint_speed_rad_s=1.0 rad/s` 时 t=0.30 s 成功、t=0.32 s 首次 `joint_velocity_limit`。t=0.34 s 同目标重试仍拒绝（有效 Δt=0.02 s，角速度约 1.0453 rad/s）；t=0.36/0.38/0.40/0.42 s 连续重试全部拒绝；再暂停 0.5 s 重试仍拒绝。每次失败只把 `previous_command_time_s` 推进到当前控制时刻，参考角与成功时刻保持 0.30 s 的值。首帧 Z+3 mm 返回 `initial_pose_mismatch`；仅 Y 自由轴 +3 mm 接受；随后给出匹配初始姿态的目标可成功初始化。
 
 ## 6. C ABI 与 Python 适配
 
 追加 [wheelleg_trajectory.h](../../include/kairtos/wheelleg_trajectory.h)，与既有运动学符号一起编入 `libwheelleg_kinematics.so/.dll`：
 
 ```c
-uint32_t wheelleg_trajectory_abi_version(void); // 1
+uint32_t wheelleg_trajectory_abi_version(void); // 2
 int wheelleg_trajectory_default_config(WheelLegTrajectoryConfig*);
 int wheelleg_trajectory_validate(const WheelLegTrajectorySegment*, const WheelLegTrajectoryConfig*);
 int wheelleg_trajectory_sample(const WheelLegTrajectorySegment*, const WheelLegTrajectoryConfig*,
@@ -176,15 +196,24 @@ int wheelleg_trajectory_step(const WheelLegKinematicsConfig*, uint32_t leg_index
                              WheelLegTrajectoryExecutionState*, WheelLegTrajectoryStepResult*);
 ```
 
-- `WHEEL_LEG_TRAJECTORY_ABI_VERSION=1`；返回码 `WHEEL_LEG_TRAJECTORY_*` 与 C++ `TrajectoryStatus` 数值一致；
+- `WHEEL_LEG_TRAJECTORY_ABI_VERSION=2`（状态改为双时间+双标志并加入 `INITIAL_POSE_MISMATCH=11`）；返回码 `WHEEL_LEG_TRAJECTORY_*` 与 C++ `TrajectoryStatus` 数值一致；
 - `WheelLegTrajectoryConfig` 嵌入 `WheelLegKinematicsIKContinuityConfig`，继续使用已有连续性 IK；
-- `WheelLegTrajectoryExecutionState` 是调用者持有的普通 C 结构，不是堆对象，失败仅可更新 `last_ik_status`；
+- `WheelLegTrajectoryExecutionState` 是调用者持有的普通 C 结构，不是堆对象：有效时刻失败只推进 `previous_command_time_s`/`has_command` 并保留有效参考角、成功时刻、`has_success`；`result` 不变；
 - C ABI 追加不改既有 `WheelLegKinematicsConfig/SolverConfig` 布局；旧 IK/FK/C 控制器 ABI 保持兼容。
+
+### 6.1 C ABI 原始整数严格校验
+
+- `validate` / `sample` / `step` 在把 `WheelLegTrajectoryConfig.free_axes_mask`（`uint32_t`）窄化为 C++ `uint8_t` **之前**先检查原值 `0..6`；`ik.branch_switch_allowed` 原值必须先严格为 0 或 1；
+- 直接注入原值 `7、256、258、262、263、UINT32_MAX` 均返回 `INVALID_CONFIG`，不再出现 256→0、258→2、262→6 的截断接受；`validate/sample/step` 输出保持不变；
+- IK 连续性入口的 `branch_switch_allowed` 原值必须 0/1，2 或 `UINT32_MAX` 返回 `IK_INVALID_CONFIG`；
+- `WheelLegKinematicsState.valid` / `WheelLegKinematicsDifferentialState.valid` 原值必须 0/1（2 被 IK 返回 `INVALID_STATE`，FK/微分返回非零失败）；`WheelLegKinematicsConfig.hip_abduction_actuated` 原值必须 0/1，2 被 IK/轨迹返回 `INVALID_CONFIG`；
+- `WheelLegTrajectoryExecutionState.has_success` / `has_command` 输入原值必须 0/1，2 或 `UINT32_MAX` 返回 `INVALID_PARAMETER`；输出字段始终只写 0/1；
+- v1 旧 Python 适配器检查 `wheelleg_trajectory_abi_version()==1`；新库返回2，因此旧适配器会给出 ABI 版本不匹配的 `KinematicsLibraryError`，不会按旧小结构体调用造成内存越界。新 `TrajectoryState` 暴露 `previous_success_time_s`、`previous_command_time_s`、`has_success`、`has_command`。
 
 Python [trajectory.py](../../hal/sim/wheelleg/trajectory.py)：
 
-- `TrajectoryAdapter` 加载同一动态库；检查 `wheelleg_trajectory_abi_version()==1` 和全部新符号，缺失则抛 `KinematicsLibraryError`；
-- `TrajectoryState(initial_hip, initial_knee)` 保存显式状态，成功后才更新参考属性；
+- `TrajectoryAdapter` 加载同一动态库；检查 `wheelleg_trajectory_abi_version()==2` 和全部新符号，缺失则抛 `KinematicsLibraryError`；
+- `TrajectoryState(initial_hip, initial_knee)` 保存显式状态；成功更新参考角/成功时刻/指令时刻，失败只推进指令时刻；
 - `sample(segment, t, config)` 返回 NumPy 位置/速度/加速度；
 - `step(leg_index, segment, local_t, control_t, state, config)` 调 C++ 执行器；
 - 失败抛 `TrajectoryError`，带 `status/status_name/ik_status/ik_status_name`；
@@ -249,12 +278,15 @@ Python [trajectory.py](../../hal/sim/wheelleg/trajectory.py)：
 | 起点/终点/时长含 NaN/Inf | `invalid_parameter`；配置非有限为 `invalid_config` 或 Python `ValueError` |
 | 采样时间超过终点 | 钳位到终点，`finished`，速度/加速度为零；重复采样稳定 |
 | 负/NaN/Inf 采样时间 | `invalid_time`，输出不变 |
-| 目标不可达 | IK 返回非零→`ik_failed`，`state.last_ik_status`/Python 异常保留具体 IK 原因；此前有效参考角和结果不变 |
+| 目标不可达 | IK 返回非零→`ik_failed`，`state.last_ik_status`/Python 异常保留具体 IK 原因；有效参考角、成功时刻和结果不变，实际指令时刻推进为本次控制时刻 |
 | 轨迹运动时间过短 | 解析峰值线速度/线加速度超限→`limit_exceeded`，明确拒绝，不自动改时长 |
-| 关节速度超限 | `joint_velocity_limit`；收紧 `max_joint_speed_rad_s` 的正常 1 s 轨迹在运动中明确拒绝，参考角和结果保持上一成功帧 |
+| 关节速度超限 / 失败重试 | `joint_velocity_limit`；收紧 `max_joint_speed_rad_s=1.0` 的 1 s 轨迹在 t=0.32 s 首次拒绝，t=0.34 s 同目标重试仍拒绝；连续失败/暂停0.5 s后重试均拒绝；仅推进实际指令时刻，参考角/成功时刻/结果保持原有效值 |
+| 首帧偏离初始姿态 | 3 mm Z 偏移→`initial_pose_mismatch`，不报告零速度成功、不更新参考/结果；重试仍拒绝直到给出匹配目标；仅自由 Y 偏3 mm允许 |
 | IK 中途失败 | `ik_failed`；失败帧不写下一周期参考角（原生和 Python 均有中途不可达测试） |
 | 非递增控制时间 | `invalid_time`，状态/结果不变 |
 | 非法自由轴 mask、IK 迭代 0、非正限速/回代误差 | C++ `invalid_config`；Python 对整数/有限标量提前 `ValueError` 或 C++ 返回错误 |
+| C ABI 原始 mask 截断 | 直接调用 `validate/sample/step` 注入 `uint32` 原值 7/256/258/262/263/`UINT32_MAX` 全部 `INVALID_CONFIG`，输出不变 |
+| C ABI 布尔字段 | `branch_switch_allowed`、`state.valid`、`hip_abduction_actuated`、`has_success`、`has_command` 原值仅接受0/1；2/`UINT32_MAX` 被 IK/FK/轨迹明确拒绝 |
 | 重复执行 | 176 点序列第二次运行逐样本完全一致，输出文件字节一致 |
 | 动态内存分配 | 原生全局 `operator new` 计数：`sample_trajectory` 10000 次、`execute_trajectory_step` 1000 次，均为 0 |
 | 核心阻塞 | 轨迹/IK 核心无 `sleep()`、无系统时钟读取、无动态分配、函数 `noexcept` |

@@ -49,14 +49,14 @@ typedef struct WheelLegKinematicsLegGeometry {
 /* C ABI 只传递运动学需要的拓扑、四腿几何与时效阈值，不携带控制/惯量等无关字段。 */
 typedef struct WheelLegKinematicsConfig {
     uint32_t joint_count;             /**< 主动关节数；当前只接受 12。 */
-    uint32_t hip_abduction_actuated;  /**< 是否有主动髋外展；12-DOF 必须为 0。 */
+    uint32_t hip_abduction_actuated;  /**< 是否有主动髋外展；仅允许0/1，12-DOF必须为0。 */
     double observation_timeout_s;     /**< 允许的最大状态年龄，单位 s；必须有限且大于 0。 */
     WheelLegKinematicsLegGeometry legs[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 几何。 */
 } WheelLegKinematicsConfig;
 
 typedef struct WheelLegKinematicsState {
     uint32_t joint_count;             /**< 主动关节数；必须为 12。 */
-    uint32_t valid;                   /**< 状态有效标志；0 无效，非 0 有效。 */
+    uint32_t valid;                   /**< 状态有效标志；仅允许0无效或1有效。 */
     double age_s;                     /**< 当前控制时刻减采样时刻的年龄，单位 s；须在 [0, observation_timeout_s]。 */
     double joint_positions_rad[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角，前 8 项为四腿髋/膝。 */
 } WheelLegKinematicsState;
@@ -84,7 +84,7 @@ typedef struct WheelLegKinematicsWheelVelocity {
 /* 新增类型而不是修改既有 WheelLegKinematicsState，保持 v2 现有结构体布局兼容。 */
 typedef struct WheelLegKinematicsDifferentialState {
     uint32_t joint_count;             /**< 主动关节数；必须为 12。 */
-    uint32_t valid;                   /**< 状态有效标志；0 无效，非 0 有效。 */
+    uint32_t valid;                   /**< 状态有效标志；仅允许0无效或1有效。 */
     double age_s;                     /**< 状态年龄，单位 s；须位于 [0, observation_timeout_s]。 */
     double joint_positions_rad[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角，前 8 项为四腿髋/膝。 */
     double joint_velocities_rad_s[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角速度，前 8 项为四腿髋/膝。 */
@@ -138,7 +138,7 @@ typedef struct WheelLegKinematicsIKContinuityConfig {
     double damping; /**< DLS 阻尼，必须 >0，默认 1e-4。 */
     double max_step_rad; /**< 每步每关节最大变化，单位 rad，默认 0.3。 */
     double max_solution_delta_rad; /**< 最终解相对参考角的每关节最大变化，默认 0.05 rad。 */
-    uint32_t branch_switch_allowed; /**< 0 严格连续（默认）；非 0 允许分支切换。 */
+    uint32_t branch_switch_allowed; /**< 仅允许0严格连续（默认）或1允许分支切换。 */
 } WheelLegKinematicsIKContinuityConfig;
 
 /* 单腿 IK 结果；只在返回 WHEEL_LEG_IK_OK 时被写入。 */

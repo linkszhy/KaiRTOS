@@ -37,6 +37,7 @@ TRAJECTORY_STATUS_NAMES = {
     8: "joint_velocity_limit",
     9: "roundtrip_error",
     10: "numeric_error",
+    11: "initial_pose_mismatch",
 }
 
 
@@ -99,8 +100,10 @@ class _TrajectoryExecutionState(ctypes.Structure):
     _fields_ = [
         ("previous_hip_angle_rad", ctypes.c_double),
         ("previous_knee_angle_rad", ctypes.c_double),
-        ("previous_time_s", ctypes.c_double),
-        ("has_previous", ctypes.c_uint32),
+        ("previous_success_time_s", ctypes.c_double),
+        ("previous_command_time_s", ctypes.c_double),
+        ("has_success", ctypes.c_uint32),
+        ("has_command", ctypes.c_uint32),
         ("last_ik_status", ctypes.c_int32),
     ]
 
@@ -124,20 +127,20 @@ class TrajectoryState:
         self,
         initial_hip_angle_rad: float,
         initial_knee_angle_rad: float,
-        previous_time_s: float = 0.0,
     ) -> None:
         """创建尚未有成功步骤的状态，并保存初始参考角。
 
         参数：
             initial_hip_angle_rad: 初始有效髋角，单位 rad。
             initial_knee_angle_rad: 初始有效膝角，单位 rad。
-            previous_time_s: 初始全局时间，单位 s；首次成功将覆盖此值。
         """
         self._c = _TrajectoryExecutionState()
         self._c.previous_hip_angle_rad = float(initial_hip_angle_rad)
         self._c.previous_knee_angle_rad = float(initial_knee_angle_rad)
-        self._c.previous_time_s = float(previous_time_s)
-        self._c.has_previous = 0
+        self._c.previous_success_time_s = 0.0
+        self._c.previous_command_time_s = 0.0
+        self._c.has_success = 0
+        self._c.has_command = 0
         self._c.last_ik_status = 0
 
     @property
@@ -151,14 +154,24 @@ class TrajectoryState:
         return float(self._c.previous_knee_angle_rad)
 
     @property
-    def has_previous(self) -> bool:
-        """是否已至少成功提交过一个控制周期。"""
-        return bool(self._c.has_previous)
+    def previous_success_time_s(self) -> float:
+        """上一次成功求解并提交新参考角的全局时间，单位 s。"""
+        return float(self._c.previous_success_time_s)
 
     @property
-    def previous_time_s(self) -> float:
-        """最近一次成功步骤的全局单调时间，单位 s。"""
-        return float(self._c.previous_time_s)
+    def previous_command_time_s(self) -> float:
+        """上一次实际控制时刻（新指令或失败保持旧指令），单位 s。"""
+        return float(self._c.previous_command_time_s)
+
+    @property
+    def has_success(self) -> bool:
+        """是否已经至少成功提交过一个控制周期。"""
+        return bool(self._c.has_success)
+
+    @property
+    def has_command(self) -> bool:
+        """是否已有实际控制基准；失败保持旧指令也会置位。"""
+        return bool(self._c.has_command)
 
     @property
     def last_ik_status(self) -> int:
@@ -226,8 +239,8 @@ class TrajectoryAdapter:
             ctypes.POINTER(_TrajectoryStepResult),
         ]
         self._lib.wheelleg_trajectory_step.restype = ctypes.c_int
-        if int(self._lib.wheelleg_trajectory_abi_version()) != 1:
-            raise KinematicsLibraryError("轨迹 C ABI 版本不匹配，期望 1")
+        if int(self._lib.wheelleg_trajectory_abi_version()) != 2:
+            raise KinematicsLibraryError("轨迹 C ABI 版本不匹配，期望 2")
         self._config = _TrajectoryConfig()
         if self._lib.wheelleg_trajectory_default_config(ctypes.byref(self._config)) != 0:
             raise KinematicsLibraryError("无法读取默认轨迹配置")

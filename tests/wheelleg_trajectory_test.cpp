@@ -300,7 +300,10 @@ void test_lift_and_return_sequence() {
         first_knee[index] = result.ik.knee_angle_rad;
         target_velocity[index] = result.desired.velocity_mps.z;
     }
-    check(state.has_previous, "sequence must commit a successful reference");
+    check(state.has_success && state.has_command &&
+          state.previous_success_time_s == 3.5 &&
+          state.previous_command_time_s == 3.5,
+          "sequence must commit a successful reference and both actual times");
     check(close(state.previous_hip_angle_rad,
                 robot.default_joint_positions_rad[0], 1e-3) &&
           close(state.previous_knee_angle_rad,
@@ -352,7 +355,7 @@ void test_lift_and_return_sequence() {
           close(c_config.ik.max_solution_delta_rad, 0.05) &&
           c_config.ik.branch_switch_allowed == 0U,
           "C ABI trajectory default values");
-    check(wheelleg_trajectory_abi_version() == 1U, "trajectory C ABI version");
+    check(wheelleg_trajectory_abi_version() == 2U, "trajectory C ABI version");
     WheelLegTrajectorySegment c_segment{};
     c_segment.start_m = {start.x, start.y, start.z};
     c_segment.end_m = {lifted.x, lifted.y, lifted.z};
@@ -393,7 +396,7 @@ void test_lift_and_return_sequence() {
               &c_state, &c_step) == WHEEL_LEG_TRAJECTORY_OK,
           "C ABI trajectory step succeeds");
     check(c_step.ik.status == 0 && c_step.status == WHEEL_LEG_TRAJECTORY_OK &&
-          c_state.has_previous != 0U &&
+          c_state.has_success != 0U && c_state.has_command != 0U &&
           c_step.roundtrip_error_m < 1e-4 &&
           c_step.desired.position_m.z == c_segment.start_m.z,
           "C ABI trajectory step fills result and commits reference");
@@ -432,6 +435,7 @@ void test_execution_atomic_failures() {
               TrajectoryStatus::ok,
           "slow-limit initial static sample succeeds");
     TrajectoryStatus slow_status = TrajectoryStatus::ok;
+    double slow_failure_time = 0.0;
     TrajectoryExecutionState before_slow_failure = slow_state;
     TrajectoryStepResult slow_previous = slow_result;
     for (int i = 1; i < 51; ++i) {
@@ -441,6 +445,7 @@ void test_execution_atomic_failures() {
             robot, 0U, lift, slow_config, i * 0.02, i * 0.02,
             slow_state, slow_result);
         if (slow_status != TrajectoryStatus::ok) {
+            slow_failure_time = i * 0.02;
             break;
         }
     }
@@ -448,10 +453,13 @@ void test_execution_atomic_failures() {
           "tightened joint speed limit rejects fast motion");
     check(slow_state.previous_hip_angle_rad == before_slow_failure.previous_hip_angle_rad &&
           slow_state.previous_knee_angle_rad == before_slow_failure.previous_knee_angle_rad &&
-          slow_state.previous_time_s == before_slow_failure.previous_time_s &&
-          slow_state.has_previous == before_slow_failure.has_previous &&
+          slow_state.previous_success_time_s ==
+              before_slow_failure.previous_success_time_s &&
+          slow_state.previous_command_time_s == slow_failure_time &&
+          slow_state.has_success == before_slow_failure.has_success &&
+          slow_state.has_command == before_slow_failure.has_command &&
           slow_state.last_ik_status == IKStatus::ok,
-          "joint-speed failure does not advance reference or time");
+          "joint-speed failure keeps reference/success time but advances actual command time");
     check(slow_result.ik.hip_angle_rad == slow_previous.ik.hip_angle_rad &&
           slow_result.ik.knee_angle_rad == slow_previous.ik.knee_angle_rad &&
           slow_result.status == slow_previous.status,
@@ -470,6 +478,7 @@ void test_execution_atomic_failures() {
     TrajectoryStepResult far_result{};
     TrajectoryStatus far_status = TrajectoryStatus::ok;
     int far_steps_ok = 0;
+    double far_failure_time = 0.0;
     for (int i = 0; i <= 500; ++i) {
         const double time = static_cast<double>(i) * 0.02;
         const TrajectoryExecutionState before_failure = far_state;
@@ -477,13 +486,17 @@ void test_execution_atomic_failures() {
         far_status = kairtos::wheelleg::execute_trajectory_step(
             robot, 0U, far_segment, far_config, time, time, far_state, far_result);
         if (far_status != TrajectoryStatus::ok) {
+            far_failure_time = time;
             check(far_state.previous_hip_angle_rad ==
                       before_failure.previous_hip_angle_rad &&
                   far_state.previous_knee_angle_rad ==
                       before_failure.previous_knee_angle_rad &&
-                  far_state.previous_time_s == before_failure.previous_time_s &&
-                  far_state.has_previous == before_failure.has_previous,
-                  "mid-trajectory IK failure keeps last valid reference/time");
+                  far_state.previous_success_time_s ==
+                      before_failure.previous_success_time_s &&
+                  far_state.previous_command_time_s == time &&
+                  far_state.has_success == before_failure.has_success &&
+                  far_state.has_command == before_failure.has_command,
+                  "mid-trajectory IK failure keeps reference/success time but advances command time");
             check(far_result.ik.hip_angle_rad == previous_result.ik.hip_angle_rad &&
                   far_result.ik.knee_angle_rad == previous_result.ik.knee_angle_rad &&
                   far_result.status == previous_result.status,
@@ -496,8 +509,11 @@ void test_execution_atomic_failures() {
           "unreachable mid-trajectory target returns ik_failed after valid steps");
     check(far_state.last_ik_status != IKStatus::ok,
           "ik_failed records explicit IK cause in state.last_ik_status");
-    check(far_state.has_previous && far_state.previous_time_s > 0.0,
-          "failed far trajectory kept its last successful reference");
+    check(far_state.has_success && far_state.has_command &&
+          far_state.previous_success_time_s > 0.0 &&
+          far_state.previous_success_time_s < far_failure_time &&
+          far_state.previous_command_time_s == far_failure_time,
+          "failed far trajectory kept last successful reference and exact command time");
 
     // 执行器对 NaN/非递增时间/非法配置给出明确失败，原结果不变。
     TrajectoryExecutionState guard_state = saved_state;
@@ -514,10 +530,346 @@ void test_execution_atomic_failures() {
           "NaN executor config rejected");
     check(guard_state.previous_hip_angle_rad == saved_state.previous_hip_angle_rad &&
           guard_state.previous_knee_angle_rad == saved_state.previous_knee_angle_rad &&
-          guard_state.previous_time_s == saved_state.previous_time_s &&
+          guard_state.previous_success_time_s == saved_state.previous_success_time_s &&
+          guard_state.previous_command_time_s == saved_state.previous_command_time_s &&
+          guard_state.has_success == saved_state.has_success &&
+          guard_state.has_command == saved_state.has_command &&
           guard_result.ik.hip_angle_rad == saved_result.ik.hip_angle_rad &&
           guard_result.status == saved_result.status,
           "failed execution leaves state reference and result unchanged");
+}
+
+/// @brief 审计回归：重建 1 rad/s 限速下首次失败、同目标重试、连续失败、暂停重试与速度额度。
+void test_velocity_retry_pause_and_initial_pose() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const TrajectorySegment lift = lift_segment(robot, 1.0);
+    TrajectoryConfig limit_config{};
+    limit_config.free_axes_mask = 2U;
+    limit_config.max_joint_speed_rad_s = 1.0;
+    TrajectoryExecutionState state{};
+    state.previous_hip_angle_rad = robot.default_joint_positions_rad[0];
+    state.previous_knee_angle_rad = robot.default_joint_positions_rad[1];
+    TrajectoryStepResult result{};
+    TrajectoryStatus status = TrajectoryStatus::ok;
+    int failure_index = -1;
+    int successes_before_failure = 0;
+    for (int i = 0; i <= 50; ++i) {
+        status = kairtos::wheelleg::execute_trajectory_step(
+            robot, 0U, lift, limit_config, i * 0.02, i * 0.02, state, result);
+        if (status != TrajectoryStatus::ok) {
+            failure_index = i;
+            break;
+        }
+        ++successes_before_failure;
+    }
+    check(status == TrajectoryStatus::joint_velocity_limit &&
+          failure_index == 16 && failures == 0,
+          "1 rad/s limit must first reject the audit frame at t=0.32 s");
+    const double failure_time = failure_index * 0.02;
+    const double success_time_before = state.previous_success_time_s;
+    const TrajectoryStepResult last_success = result;
+    check(close(success_time_before, 0.30, 1e-12) &&
+          state.previous_command_time_s == failure_time &&
+          state.has_success && state.has_command &&
+          state.previous_hip_angle_rad == last_success.ik.hip_angle_rad &&
+          state.previous_knee_angle_rad == last_success.ik.knee_angle_rad,
+          "first speed failure keeps t=0.30 reference/success time and marks t=0.32 hold command");
+    check(last_success.status == TrajectoryStatus::ok &&
+          successes_before_failure == 16,
+          "audit frame failure leaves previous valid result intact");
+
+    // 审计核心：下一周期重试同一目标（relative=0.32），控制时间只前进一个周期。
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, lift, limit_config, failure_time,
+        failure_time + 0.02, state, result);
+    check(status == TrajectoryStatus::joint_velocity_limit,
+          "same target retried one cycle later must still be rejected");
+    check(state.previous_command_time_s == failure_time + 0.02 &&
+          state.previous_success_time_s == success_time_before &&
+          state.previous_hip_angle_rad == last_success.ik.hip_angle_rad &&
+          state.previous_knee_angle_rad == last_success.ik.knee_angle_rad &&
+          result.ik.hip_angle_rad == last_success.ik.hip_angle_rad &&
+          result.ik.knee_angle_rad == last_success.ik.knee_angle_rad &&
+          result.status == last_success.status,
+          "retry advances only command time; reference/success/result stay unchanged");
+
+    // 连续失败：每个失败帧都实际发出保持旧指令，指令时刻持续推进但参考角不动。
+    double last_failure_time = failure_time;
+    for (int retry = 1; retry <= 4; ++retry) {
+        const double retry_time = failure_time + 0.02 * (retry + 1);
+        status = kairtos::wheelleg::execute_trajectory_step(
+            robot, 0U, lift, limit_config, failure_time,
+            retry_time, state, result);
+        check(status == TrajectoryStatus::joint_velocity_limit &&
+              state.previous_command_time_s == retry_time &&
+              state.previous_success_time_s == success_time_before &&
+              state.previous_knee_angle_rad == last_success.ik.knee_angle_rad &&
+              result.ik.knee_angle_rad == last_success.ik.knee_angle_rad,
+              "continuous failures advance only command time and keep valid reference");
+        last_failure_time = retry_time;
+    }
+
+    // 暂停重试：跳过 0.5 s 后再请求同一目标，最多只给一个标称周期0.02 s的位移额度。
+    const double pause_retry_time = last_failure_time + 0.5;
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, lift, limit_config, failure_time,
+        pause_retry_time, state, result);
+    check(status == TrajectoryStatus::joint_velocity_limit,
+          "pause retry must not gain accumulated velocity allowance");
+    check(state.previous_command_time_s == pause_retry_time &&
+          state.previous_success_time_s == success_time_before &&
+          state.previous_knee_angle_rad == last_success.ik.knee_angle_rad &&
+          result.ik.knee_angle_rad == last_success.ik.knee_angle_rad,
+          "pause retry keeps prior valid reference and records actual hold tick");
+
+    // 首帧目标偏离初始FK 3 mm：拒绝、报告明确状态、不产生虚假成功/零速度。
+    const WheelPosition initial = default_fl_position(robot);
+    TrajectorySegment offset{};
+    offset.start_m = initial;
+    offset.start_m.z += 0.003;
+    offset.end_m = offset.start_m;
+    offset.duration_s = 0.5;
+    TrajectoryConfig pose_config{};
+    pose_config.free_axes_mask = 2U;
+    TrajectoryExecutionState pose_state{};
+    pose_state.previous_hip_angle_rad = robot.default_joint_positions_rad[0];
+    pose_state.previous_knee_angle_rad = robot.default_joint_positions_rad[1];
+    TrajectoryStepResult pose_result{};
+    pose_result.hip_velocity_rad_s = 123.0;
+    pose_result.status = TrajectoryStatus::numeric_error;
+    const TrajectoryStepResult pose_sentinel = pose_result;
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, offset, pose_config, 0.0, 0.0, pose_state, pose_result);
+    check(status == TrajectoryStatus::initial_pose_mismatch,
+          "first frame 3 mm target offset must be rejected as initial_pose_mismatch");
+    check(!pose_state.has_success && pose_state.has_command &&
+          pose_state.previous_success_time_s == 0.0 &&
+          pose_state.previous_command_time_s == 0.0 &&
+          pose_state.previous_hip_angle_rad == robot.default_joint_positions_rad[0] &&
+          pose_state.previous_knee_angle_rad == robot.default_joint_positions_rad[1] &&
+          pose_result.hip_velocity_rad_s == pose_sentinel.hip_velocity_rad_s &&
+          pose_result.status == pose_sentinel.status,
+          "initial mismatch makes no reference/success/result update");
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, offset, pose_config, 0.02, 0.02, pose_state, pose_result);
+    check(status == TrajectoryStatus::initial_pose_mismatch &&
+          !pose_state.has_success && pose_state.has_command &&
+          pose_state.previous_command_time_s == 0.02 &&
+          pose_state.previous_hip_angle_rad == robot.default_joint_positions_rad[0],
+          "offset retry before first success is still rejected and advances hold tick");
+
+    // 正确初始目标在下一周期可完成初始化；不要求额外显式建状态步骤。
+    TrajectorySegment initial_hold{};
+    initial_hold.start_m = initial;
+    initial_hold.end_m = initial;
+    initial_hold.duration_s = 0.5;
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, initial_hold, pose_config, 0.0, 0.04, pose_state, pose_result);
+    check(status == TrajectoryStatus::ok && pose_state.has_success &&
+          pose_state.has_command &&
+          pose_state.previous_success_time_s == 0.04 &&
+          pose_state.previous_command_time_s == 0.04 &&
+          close(pose_state.previous_hip_angle_rad,
+                robot.default_joint_positions_rad[0]) &&
+          close(pose_state.previous_knee_angle_rad,
+                robot.default_joint_positions_rad[1]),
+          "matching initial target initializes successfully and reports state times");
+
+    // 只有自由轴Y偏3 mm：受约束XZ仍一致，应按自由轴语义接受。
+    TrajectorySegment free_y_offset{};
+    free_y_offset.start_m = initial;
+    free_y_offset.start_m.y += 0.003;
+    free_y_offset.end_m = free_y_offset.start_m;
+    free_y_offset.duration_s = 0.5;
+    TrajectoryExecutionState free_y_state{};
+    free_y_state.previous_hip_angle_rad = robot.default_joint_positions_rad[0];
+    free_y_state.previous_knee_angle_rad = robot.default_joint_positions_rad[1];
+    TrajectoryStepResult free_y_result{};
+    status = kairtos::wheelleg::execute_trajectory_step(
+        robot, 0U, free_y_offset, pose_config, 0.0, 0.0,
+        free_y_state, free_y_result);
+    check(status == TrajectoryStatus::ok && free_y_state.has_success,
+          "3 mm offset only on free Y axis is accepted by first-pose check");
+    std::printf(
+        "PASS velocity retry audit / limit=1 rad/s first rejection t=%.2f s; "
+        "same-target retry+4 continuous+pause(%.1f s) all rejected; "
+        "reference/success time preserved; first-frame 3 mm offset rejected; free-Y accepted\n",
+        failure_time, pause_retry_time - last_failure_time);
+}
+
+/// @brief 直接调用 C ABI：原始 uint32 mask 不得窄化截断，所有布尔字段严格0/1。
+void test_trajectory_c_abi_raw_validation() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const WheelPosition start = default_fl_position(robot);
+    WheelPosition lifted = start;
+    lifted.z += 0.1;
+    WheelLegKinematicsConfig c_robot{};
+    check(wheelleg_kinematics_default_config(&c_robot) == 0,
+          "default C robot config for raw validation");
+    WheelLegTrajectoryConfig base_config{};
+    check(wheelleg_trajectory_default_config(&base_config) ==
+              WHEEL_LEG_TRAJECTORY_OK,
+          "default trajectory config for raw validation");
+    base_config.free_axes_mask = 2U;
+    WheelLegTrajectorySegment segment{};
+    segment.start_m = {start.x, start.y, start.z};
+    segment.end_m = {lifted.x, lifted.y, lifted.z};
+    segment.duration_s = 1.0;
+    check(wheelleg_trajectory_validate(&segment, &base_config) ==
+              WHEEL_LEG_TRAJECTORY_OK,
+          "baseline raw trajectory config valid");
+    WheelLegTrajectoryExecutionState baseline_state{};
+    baseline_state.previous_hip_angle_rad = robot.default_joint_positions_rad[0];
+    baseline_state.previous_knee_angle_rad = robot.default_joint_positions_rad[1];
+    WheelLegTrajectoryStepResult sentinel_result{};
+    sentinel_result.hip_velocity_rad_s = 123.0;
+    sentinel_result.status = WHEEL_LEG_TRAJECTORY_NUMERIC_ERROR;
+
+    const uint32_t bad_masks[] = {7U, 256U, 258U, 262U, 263U, 0xFFFFFFFFU};
+    for (uint32_t bad_mask : bad_masks) {
+        WheelLegTrajectoryConfig raw_config = base_config;
+        raw_config.free_axes_mask = bad_mask;
+        check(wheelleg_trajectory_validate(&segment, &raw_config) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_CONFIG,
+              "validate rejects raw free_axes_mask before narrowing");
+        WheelLegTrajectorySample sample{};
+        sample.status = WHEEL_LEG_TRAJECTORY_NUMERIC_ERROR;
+        check(wheelleg_trajectory_sample(
+                  &segment, &raw_config, 0.5, &sample) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_CONFIG &&
+              sample.status == WHEEL_LEG_TRAJECTORY_NUMERIC_ERROR,
+              "sample rejects raw free_axes_mask without writing sample");
+        WheelLegTrajectoryExecutionState state = baseline_state;
+        WheelLegTrajectoryStepResult step_result = sentinel_result;
+        check(wheelleg_trajectory_step(
+                  &c_robot, 0U, &segment, &raw_config, 0.0, 0.0,
+                  &state, &step_result) == WHEEL_LEG_TRAJECTORY_INVALID_CONFIG &&
+              state.previous_hip_angle_rad == baseline_state.previous_hip_angle_rad &&
+              state.previous_knee_angle_rad == baseline_state.previous_knee_angle_rad &&
+              state.previous_success_time_s == 0.0 &&
+              state.previous_command_time_s == 0.0 &&
+              state.has_success == 0U && state.has_command == 0U &&
+              step_result.hip_velocity_rad_s == sentinel_result.hip_velocity_rad_s &&
+              step_result.status == sentinel_result.status,
+              "step rejects raw free_axes_mask before narrowing and stays atomic");
+    }
+
+    const uint32_t bad_flags[] = {2U, 0xFFFFFFFFU};
+    for (uint32_t bad_flag : bad_flags) {
+        WheelLegTrajectoryConfig raw_config = base_config;
+        raw_config.ik.branch_switch_allowed = bad_flag;
+        check(wheelleg_trajectory_validate(&segment, &raw_config) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_CONFIG,
+              "branch flag raw invalid rejected by validate");
+        WheelLegTrajectorySample sample{};
+        check(wheelleg_trajectory_sample(
+                  &segment, &raw_config, 0.5, &sample) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_CONFIG,
+              "branch flag raw invalid rejected by sample");
+        WheelLegTrajectoryExecutionState state = baseline_state;
+        WheelLegTrajectoryStepResult step_result = sentinel_result;
+        check(wheelleg_trajectory_step(
+                  &c_robot, 0U, &segment, &raw_config, 0.0, 0.0,
+                  &state, &step_result) == WHEEL_LEG_TRAJECTORY_INVALID_CONFIG &&
+              step_result.status == sentinel_result.status,
+              "branch flag raw invalid rejected by step");
+    }
+
+    WheelLegKinematicsIKContinuityConfig c_solver{};
+    check(wheelleg_kinematics_default_ik_continuity_config(&c_solver) == 0,
+          "default continuity solver for raw validation");
+    WheelLegKinematicsLegIKTarget target{};
+    target.position_m = {start.x, start.y, start.z};
+    target.free_axes_mask = 0U;
+    WheelLegKinematicsLegIKResult ik_result{};
+    for (uint32_t bad_flag : bad_flags) {
+        WheelLegKinematicsIKContinuityConfig raw_solver = c_solver;
+        raw_solver.branch_switch_allowed = bad_flag;
+        check(wheelleg_kinematics_inverse_leg_with_continuity(
+                  &c_robot, 0U, &target,
+                  robot.default_joint_positions_rad[0],
+                  robot.default_joint_positions_rad[1],
+                  &raw_solver, &ik_result) == WHEEL_LEG_IK_INVALID_CONFIG,
+              "IK C ABI branch_switch_allowed raw uint32 must be 0/1");
+    }
+
+    WheelLegKinematicsState c_state{};
+    c_state.joint_count = 12U;
+    c_state.valid = 1U;
+    for (std::size_t i = 0; i < 12U; ++i) {
+        c_state.joint_positions_rad[i] = robot.default_joint_positions_rad[i];
+    }
+    WheelLegKinematicsLegIKTarget c_targets[4]{};
+    for (std::size_t leg = 0; leg < 4U; ++leg) {
+        WheelPosition leg_position{};
+        check(kairtos::wheelleg::forward_leg_kinematics(
+                  robot.leg_geometry[leg],
+                  robot.default_joint_positions_rad[2 * leg],
+                  robot.default_joint_positions_rad[2 * leg + 1], leg_position),
+              "default leg FK for whole-body raw validation");
+        c_targets[leg].position_m = {
+            leg_position.x, leg_position.y, leg_position.z};
+        c_targets[leg].free_axes_mask = 0U;
+    }
+    WheelLegKinematicsInverseResult inverse_result{};
+    check(wheelleg_kinematics_inverse_with_continuity(
+              &c_robot, &c_state, c_targets, &c_solver, &inverse_result) ==
+              WHEEL_LEG_IK_OK,
+          "baseline whole-body continuity IK valid for raw flag checks");
+    WheelLegKinematicsState bad_state = c_state;
+    bad_state.valid = 2U;
+    check(wheelleg_kinematics_inverse_with_continuity(
+              &c_robot, &bad_state, c_targets, &c_solver, &inverse_result) ==
+              WHEEL_LEG_IK_INVALID_STATE,
+          "state.valid=2 rejected by continuity whole-body IK");
+    WheelLegKinematicsIKSolverConfig legacy_solver{};
+    wheelleg_kinematics_default_ik_config(&legacy_solver);
+    check(wheelleg_kinematics_inverse(
+              &c_robot, &bad_state, c_targets, &legacy_solver, &inverse_result) ==
+              WHEEL_LEG_IK_INVALID_STATE,
+          "state.valid=2 rejected by legacy whole-body IK");
+    WheelLegKinematicsResult forward_result{};
+    check(wheelleg_kinematics_forward(&c_robot, &bad_state, &forward_result) != 0,
+          "state.valid=2 rejected by FK C ABI");
+
+    WheelLegKinematicsConfig bad_robot = c_robot;
+    bad_robot.hip_abduction_actuated = 2U;
+    check(wheelleg_kinematics_inverse_with_continuity(
+              &bad_robot, &c_state, c_targets, &c_solver, &inverse_result) ==
+              WHEEL_LEG_IK_INVALID_CONFIG,
+          "hip_abduction_actuated=2 rejected as invalid config by IK");
+    check(wheelleg_kinematics_forward(&bad_robot, &c_state, &forward_result) != 0,
+          "hip_abduction_actuated=2 rejected by FK C ABI");
+    WheelLegTrajectoryConfig valid_trajectory_config = base_config;
+    WheelLegTrajectoryExecutionState trajectory_state = baseline_state;
+    WheelLegTrajectoryStepResult trajectory_result{};
+    check(wheelleg_trajectory_step(
+              &bad_robot, 0U, &segment, &valid_trajectory_config, 0.0, 0.0,
+              &trajectory_state, &trajectory_result) ==
+              WHEEL_LEG_TRAJECTORY_INVALID_CONFIG,
+          "hip_abduction_actuated=2 rejected by trajectory C ABI");
+
+    for (uint32_t bad_state_flag : bad_flags) {
+        WheelLegTrajectoryExecutionState raw_state = baseline_state;
+        raw_state.has_success = bad_state_flag;
+        check(wheelleg_trajectory_step(
+                  &c_robot, 0U, &segment, &valid_trajectory_config, 0.0, 0.0,
+                  &raw_state, &trajectory_result) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER,
+              "trajectory has_success raw flag must be 0/1");
+        raw_state = baseline_state;
+        raw_state.has_command = bad_state_flag;
+        check(wheelleg_trajectory_step(
+                  &c_robot, 0U, &segment, &valid_trajectory_config, 0.0, 0.0,
+                  &raw_state, &trajectory_result) ==
+                  WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER,
+              "trajectory has_command raw flag must be 0/1");
+    }
+    std::printf(
+        "PASS C ABI raw validation / masks 7,256,258,262,263,UINT32_MAX rejected "
+        "by validate+sample+step; branch_switch_allowed/state.valid/config flags "
+        "only 0 or 1; outputs unchanged\n"
+    );
 }
 
 /// @brief 统计轨迹采样与完整执行路径的全局 new 次数，确认核心零动态分配。
@@ -587,6 +939,8 @@ int main() {
     test_trajectory_validation_and_errors();
     test_lift_and_return_sequence();
     test_execution_atomic_failures();
+    test_velocity_retry_pause_and_initial_pose();
+    test_trajectory_c_abi_raw_validation();
     test_trajectory_zero_allocation();
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d wheelleg trajectory assertions\n", failures);

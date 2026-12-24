@@ -21,7 +21,7 @@
 extern "C" {
 #endif
 
-#define WHEEL_LEG_TRAJECTORY_ABI_VERSION 1U
+#define WHEEL_LEG_TRAJECTORY_ABI_VERSION 2U
 
 #define WHEEL_LEG_TRAJECTORY_OK 0
 #define WHEEL_LEG_TRAJECTORY_FINISHED 1
@@ -34,6 +34,7 @@ extern "C" {
 #define WHEEL_LEG_TRAJECTORY_JOINT_VELOCITY_LIMIT 8
 #define WHEEL_LEG_TRAJECTORY_ROUNDTRIP_ERROR 9
 #define WHEEL_LEG_TRAJECTORY_NUMERIC_ERROR 10
+#define WHEEL_LEG_TRAJECTORY_INITIAL_POSE_MISMATCH 11
 
 typedef struct WheelLegTrajectoryAcceleration {
     double x; /**< 机体系 x 向加速度，单位 m/s²。 */
@@ -60,15 +61,17 @@ typedef struct WheelLegTrajectoryConfig {
     double control_period_s; /**< 标称控制周期，默认 0.02 s。 */
     double max_joint_speed_rad_s; /**< 任务允许的最大髋/膝角速度，默认 12 rad/s。 */
     double max_roundtrip_error_m; /**< 受约束轴 FK 回代误差上限，默认 1e-4 m。 */
-    uint32_t free_axes_mask; /**< IK 自由轴掩码，0..6。 */
+    uint32_t free_axes_mask; /**< 原始uint32必须在0..6内再验证/窄化；7及其他值拒绝。 */
     WheelLegKinematicsIKContinuityConfig ik; /**< IK 迭代/连续性配置，由默认函数填充。 */
 } WheelLegTrajectoryConfig;
 
 typedef struct WheelLegTrajectoryExecutionState {
     double previous_hip_angle_rad; /**< 上一次成功髋角；首次调用前为初始参考角。 */
     double previous_knee_angle_rad; /**< 上一次成功膝角；首次调用前为初始参考角。 */
-    double previous_time_s; /**< 上一次成功的全局/单调时间，单位 s。 */
-    uint32_t has_previous; /**< 是否已有成功周期；0 首次只建立参考，不检查初速度。 */
+    double previous_success_time_s; /**< 上一次成功求解/提交新参考角的全局时间，单位 s。 */
+    double previous_command_time_s; /**< 上一次实际控制时刻（成功新指令或失败保持旧指令），单位 s。 */
+    uint32_t has_success; /**< 是否至少成功一次；仅允许0或1，0时首帧需通过初始姿态一致性。 */
+    uint32_t has_command; /**< 是否已有实际控制基准；仅允许 0 或 1；失败保持旧指令也推进时刻。 */
     int32_t last_ik_status; /**< 最近一次 IK 返回的 IKStatus 数值；仅作诊断。 */
 } WheelLegTrajectoryExecutionState;
 
@@ -107,7 +110,8 @@ WHEEL_LEG_TRAJECTORY_API int wheelleg_trajectory_sample(
 /*
  * 一个控制周期：采样→IK→关节位置/速度限位→FK 回代，全部通过才提交新参考角。
  * robot_config 复用 C ABI 真实几何/拓扑；state 是显式调用者状态，失败只更新
- * last_ik_status 诊断，不改变参考角/时间/has_previous 或 result。
+ * last_ik_status 诊断，保留上一有效参考角/成功时刻；失败保持旧指令会推进
+ * previous_command_time_s 并置 has_command=1，禁止后续通过累积时间放宽速度检查。
  */
 WHEEL_LEG_TRAJECTORY_API int wheelleg_trajectory_step(
     const WheelLegKinematicsConfig* robot_config,

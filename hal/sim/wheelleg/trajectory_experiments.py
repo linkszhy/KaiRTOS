@@ -535,6 +535,15 @@ def run_trajectory_experiment(
         "final_y_drift_mm": float(final_row["achieved_y_rel_mm"]),
         "ik_position_tolerance_m": 1e-10,
         "free_axes_mask": 2,
+        "trajectory_abi_version": 2,
+        "initial_pose_validation": (
+            "first success requires constrained FK(initial reference) to match target "
+            "within config.ik.position_tolerance_m; mismatch returns initial_pose_mismatch"
+        ),
+        "joint_speed_time_reference": (
+            "previous actual command time; effective dt = min(command dt, control_period_s); "
+            "failure advances command time but keeps valid reference/success time"
+        ),
         "dynamic_allocation_core": "verified zero by C++ native trajectory test",
         "artifacts": {
             "csv": "results/wheelleg_trajectory.csv",

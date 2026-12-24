@@ -273,10 +273,12 @@ def test_python_atomic_failures() -> None:
     check(first["status_name"] == "ok", "initial slow-limit sample succeeds")
     last_good_hip = state.previous_hip_angle_rad
     last_good_knee = state.previous_knee_angle_rad
+    last_good_success_time = state.previous_success_time_s
     error = None
     for index in range(1, 51):
         before_hip = state.previous_hip_angle_rad
         before_knee = state.previous_knee_angle_rad
+        before_success_time = state.previous_success_time_s
         try:
             adapter.step(0, lift, index * 0.02, index * 0.02, state, config=config)
         except TrajectoryError as exc:
@@ -286,13 +288,19 @@ def test_python_atomic_failures() -> None:
             check(state.previous_hip_angle_rad == before_hip and
                   state.previous_knee_angle_rad == before_knee,
                   "joint-speed failure leaves Python state reference unchanged")
+            check(state.previous_command_time_s == index * 0.02 and
+                  state.previous_success_time_s == before_success_time and
+                  state.has_success and state.has_command,
+                  "joint-speed failure advances actual command time, not success time")
             break
         last_good_hip = state.previous_hip_angle_rad
         last_good_knee = state.previous_knee_angle_rad
+        last_good_success_time = state.previous_success_time_s
     check(error is not None, "tightened joint speed limit must reject motion")
     check(state.previous_hip_angle_rad == last_good_hip and
-          state.previous_knee_angle_rad == last_good_knee,
-          "failed sample never becomes next reference")
+          state.previous_knee_angle_rad == last_good_knee and
+          state.previous_success_time_s == last_good_success_time,
+          "failed sample never becomes next reference or success time")
 
     too_fast = {"start_m": start, "end_m": lifted, "duration_s": 0.1}
     fast_state = TrajectoryState(0.55, -1.125)
@@ -302,10 +310,12 @@ def test_python_atomic_failures() -> None:
         5, "too-fast Python step",
     )
     check(exc.status_name == "limit_exceeded" and
-          not fast_state.has_previous and
+          not fast_state.has_success and fast_state.has_command and
+          fast_state.previous_success_time_s == 0.0 and
+          fast_state.previous_command_time_s == 0.0 and
           fast_state.previous_hip_angle_rad == 0.55 and
           fast_state.previous_knee_angle_rad == -1.125,
-          "too-fast motion rejected without changing initial state")
+          "too-fast motion rejected, keeps initial reference and records hold tick")
 
     far = {"start_m": start, "end_m": np.array([10.0, 0.0, 0.0]),
            "duration_s": 10.0}
@@ -316,14 +326,17 @@ def test_python_atomic_failures() -> None:
     }
     adapter.step(0, far, 0.0, 0.0, far_state, config=far_config)
     far_error = None
+    far_failure_time = 0.0
     for index in range(1, 501):
         before_hip = far_state.previous_hip_angle_rad
         before_knee = far_state.previous_knee_angle_rad
+        before_success_time = far_state.previous_success_time_s
         try:
             adapter.step(0, far, index * 0.02, index * 0.02, far_state,
                          config=far_config)
         except TrajectoryError as exc:
             far_error = exc
+            far_failure_time = index * 0.02
             check(exc.status == 6 and exc.status_name == "ik_failed" and
                   exc.ik_status != 0 and
                   far_state.last_ik_status == exc.ik_status,
@@ -331,16 +344,146 @@ def test_python_atomic_failures() -> None:
             check(far_state.previous_hip_angle_rad == before_hip and
                   far_state.previous_knee_angle_rad == before_knee,
                   "IK failure leaves last successful Python reference angles unchanged")
+            check(far_state.previous_success_time_s == before_success_time and
+                  far_state.previous_command_time_s == far_failure_time,
+                  "IK failure keeps success time and advances actual command time")
             break
     check(far_error is not None and
           far_error.ik_status_name in {"target_too_far", "not_converged"},
           "unreachable target should expose an explicit IK failure diagnostic")
-    check(far_state.has_previous and far_state.previous_time_s > 0.0,
-          "state keeps only the last successful time after failure")
+    check(far_state.has_success and far_state.has_command and
+          far_state.previous_success_time_s > 0.0 and
+          far_state.previous_success_time_s < far_failure_time,
+          "state keeps last successful time distinct from failing command time")
     print(
         "PASS trajectory Python atomic failures / joint_velocity_limit leaves "
         "reference unchanged / too-fast limit_exceeded / mid-path ik_failed "
         f"({far_error.ik_status_name}) keeps last valid reference and exposes cause"
+    )
+
+
+def test_velocity_retry_pause_and_initial_pose() -> None:
+    """审计回归：1 rad/s 失败重试不得累积速度额度；首帧3 mm偏移必须拒绝。"""
+    adapter = TrajectoryAdapter()
+    start = adapter.kinematics.forward_leg(0, 0.55, -1.125)
+    lifted = start.copy()
+    lifted[2] += 0.1
+    lift = {"start_m": start, "end_m": lifted, "duration_s": 1.0}
+    state = TrajectoryState(0.55, -1.125)
+    config = {"free_axes_mask": 2, "max_joint_speed_rad_s": 1.0}
+    first_error = None
+    last_success = None
+    failure_index = -1
+    for index in range(51):
+        try:
+            last_success = adapter.step(
+                0, lift, index * 0.02, index * 0.02, state, config=config
+            )
+        except TrajectoryError as exc:
+            first_error = exc
+            failure_index = index
+            break
+    check(first_error is not None and failure_index == 16 and
+          first_error.status == 8 and first_error.status_name == "joint_velocity_limit",
+          "1 rad/s audit case must first reject t=0.32 s as joint_velocity_limit")
+    failure_time = failure_index * 0.02
+    success_time_before = state.previous_success_time_s
+    last_success_hip = state.previous_hip_angle_rad
+    last_success_knee = state.previous_knee_angle_rad
+    check(last_success is not None and
+          abs(success_time_before - 0.30) < 1e-12 and
+          state.previous_command_time_s == failure_time and
+          state.has_success and state.has_command and
+          state.previous_hip_angle_rad == last_success["hip_angle_rad"] and
+          state.previous_knee_angle_rad == last_success["knee_angle_rad"],
+          "first failure marks hold tick but preserves t=0.30 reference")
+
+    # 旧实现用 t=0.34-0.30=0.04 s 计算，错误地接受同目标；修复后仍须拒绝。
+    retry_time = failure_time + 0.02
+    retry_error = _expect_trajectory_error(
+        lambda: adapter.step(0, lift, failure_time, retry_time, state, config=config),
+        8, "same target retry one cycle later",
+    )
+    check(retry_error.status_name == "joint_velocity_limit" and
+          state.previous_command_time_s == retry_time and
+          state.previous_success_time_s == success_time_before and
+          state.previous_hip_angle_rad == last_success_hip and
+          state.previous_knee_angle_rad == last_success_knee,
+          "retry advances actual command time while preserving reference/success time")
+    last_failure_time = retry_time
+    for retry in range(1, 5):
+        tick = failure_time + 0.02 * (retry + 1)
+        _expect_trajectory_error(
+            lambda tick=tick: adapter.step(
+                0, lift, failure_time, tick, state, config=config
+            ),
+            8, f"continuous failure retry {retry}",
+        )
+        check(state.previous_command_time_s == tick and
+              state.previous_success_time_s == success_time_before and
+              state.previous_knee_angle_rad == last_success_knee,
+              "continuous failures only advance actual command time")
+        last_failure_time = tick
+    pause_time = last_failure_time + 0.5
+    _expect_trajectory_error(
+        lambda: adapter.step(0, lift, failure_time, pause_time, state, config=config),
+        8, "pause retry after 0.5 s",
+    )
+    check(state.previous_command_time_s == pause_time and
+          state.previous_success_time_s == success_time_before and
+          state.previous_knee_angle_rad == last_success_knee,
+          "0.5 s pause does not accumulate extra one-period displacement allowance")
+
+    offset = start.copy()
+    offset[2] += 0.003
+    offset_segment = {"start_m": offset, "end_m": offset, "duration_s": 0.5}
+    pose_config = {"free_axes_mask": 2}
+    pose_state = TrajectoryState(0.55, -1.125)
+    pose_error = _expect_trajectory_error(
+        lambda: adapter.step(0, offset_segment, 0.0, 0.0, pose_state,
+                             config=pose_config),
+        11, "first-frame 3 mm offset",
+    )
+    check(pose_error.status_name == "initial_pose_mismatch" and
+          not pose_state.has_success and pose_state.has_command and
+          pose_state.previous_success_time_s == 0.0 and
+          pose_state.previous_command_time_s == 0.0 and
+          pose_state.previous_hip_angle_rad == 0.55 and
+          pose_state.previous_knee_angle_rad == -1.125,
+          "initial mismatch rejected without success/zero-velocity acceptance")
+    _expect_trajectory_error(
+        lambda: adapter.step(0, offset_segment, 0.02, 0.02, pose_state,
+                             config=pose_config),
+        11, "first-frame offset retry before success",
+    )
+    check(pose_state.previous_command_time_s == 0.02 and
+          not pose_state.has_success and
+          pose_state.previous_hip_angle_rad == 0.55,
+          "offset retries before first success stay rejected and advance hold tick")
+    initial_hold = {"start_m": start, "end_m": start, "duration_s": 0.5}
+    initialized = adapter.step(
+        0, initial_hold, 0.0, 0.04, pose_state, config=pose_config
+    )
+    check(initialized["status_name"] == "ok" and pose_state.has_success and
+          pose_state.previous_success_time_s == 0.04 and
+          pose_state.previous_command_time_s == 0.04 and
+          abs(pose_state.previous_hip_angle_rad - 0.55) < 1e-9 and
+          abs(pose_state.previous_knee_angle_rad + 1.125) < 1e-9,
+          "matching initial target succeeds and initializes both state times")
+    free_offset = start.copy()
+    free_offset[1] += 0.003
+    free_segment = {"start_m": free_offset, "end_m": free_offset, "duration_s": 0.5}
+    free_state = TrajectoryState(0.55, -1.125)
+    free_result = adapter.step(
+        0, free_segment, 0.0, 0.0, free_state, config=pose_config
+    )
+    check(free_result["status_name"] == "ok" and free_state.has_success,
+          "3 mm offset only on free Y axis remains valid at initialization")
+    print(
+        "PASS trajectory Python audit regression / limit 1 rad/s first reject "
+        "t=0.32 s; retry+continuous+pause rejected; reference/success time preserved; "
+        "command time advances; first-frame 3 mm offset initial_pose_mismatch; "
+        "free-Y offset accepted"
     )
 
 
@@ -353,6 +496,7 @@ def main() -> int:
     test_quintic_sampling_and_errors()
     test_lift_and_return_experiment()
     test_python_atomic_failures()
+    test_velocity_retry_pause_and_initial_pose()
     print("PASS wheelleg trajectory planning / quintic, tracking constraints, 176-point experiment")
     return 0
 

@@ -154,6 +154,23 @@ IKSolverConfig to_cpp_ik_continuity_config(
     return config;
 }
 
+/// @brief 检查 C ABI 布尔字段原始值是否严格为 0 或 1。
+/// @param value 调用者传入的原始 uint32 标志。
+/// @return 仅 value==0 或 value==1 时返回 true。
+bool valid_flag_01(uint32_t value) noexcept {
+    return value <= 1U;
+}
+
+/// @brief 在窄化/映射前检查 C ABI 轨迹配置的原始整数约束。
+/// @param source 调用者提供的原始轨迹配置。
+/// @return free_axes_mask 原值在0..6且 ik.branch_switch_allowed 原值为0/1时返回 true。
+bool valid_raw_trajectory_config(
+    const WheelLegTrajectoryConfig& source
+) noexcept {
+    return source.free_axes_mask <= 6U &&
+        valid_flag_01(source.ik.branch_switch_allowed);
+}
+
 /// @brief 把 C++ LegIKResult 复制为 C ABI 输出结构体。
 /// @param source 成功求解的 C++ 单腿结果。
 /// @param target 调用者提供的 C 输出结构体。
@@ -238,6 +255,12 @@ int inverse_impl(
 ) {
     if (config == nullptr || state == nullptr || targets == nullptr || result == nullptr) {
         return WHEEL_LEG_IK_INVALID_ARGUMENT;
+    }
+    if (!valid_flag_01(config->hip_abduction_actuated)) {
+        return WHEEL_LEG_IK_INVALID_CONFIG;
+    }
+    if (!valid_flag_01(state->valid)) {
+        return WHEEL_LEG_IK_INVALID_STATE;
     }
     RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
     cpp_config.joint_count = config->joint_count;
@@ -326,8 +349,10 @@ TrajectoryExecutionState to_cpp_trajectory_state(
     TrajectoryExecutionState state{};
     state.previous_hip_angle_rad = source.previous_hip_angle_rad;
     state.previous_knee_angle_rad = source.previous_knee_angle_rad;
-    state.previous_time_s = source.previous_time_s;
-    state.has_previous = source.has_previous != 0U;
+    state.previous_success_time_s = source.previous_success_time_s;
+    state.previous_command_time_s = source.previous_command_time_s;
+    state.has_success = source.has_success != 0U;
+    state.has_command = source.has_command != 0U;
     state.last_ik_status = static_cast<IKStatus>(source.last_ik_status);
     return state;
 }
@@ -341,8 +366,10 @@ void from_cpp_trajectory_state(
 ) noexcept {
     target.previous_hip_angle_rad = source.previous_hip_angle_rad;
     target.previous_knee_angle_rad = source.previous_knee_angle_rad;
-    target.previous_time_s = source.previous_time_s;
-    target.has_previous = source.has_previous ? 1U : 0U;
+    target.previous_success_time_s = source.previous_success_time_s;
+    target.previous_command_time_s = source.previous_command_time_s;
+    target.has_success = source.has_success ? 1U : 0U;
+    target.has_command = source.has_command ? 1U : 0U;
     target.last_ik_status = static_cast<int32_t>(source.last_ik_status);
 }
 
@@ -464,6 +491,10 @@ int wheelleg_kinematics_forward(
     if (config == nullptr || state == nullptr || result == nullptr) {
         return 1;
     }
+    if (!valid_flag_01(config->hip_abduction_actuated) ||
+        !valid_flag_01(state->valid)) {
+        return 1;
+    }
     RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
     cpp_config.joint_count = config->joint_count;
     cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
@@ -565,6 +596,10 @@ int wheelleg_kinematics_differential(
     WheelLegKinematicsDifferentialResult* result
 ) {
     if (config == nullptr || state == nullptr || result == nullptr) {
+        return 1;
+    }
+    if (!valid_flag_01(config->hip_abduction_actuated) ||
+        !valid_flag_01(state->valid)) {
         return 1;
     }
     RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
@@ -709,6 +744,9 @@ int wheelleg_kinematics_inverse_leg_with_continuity(
     if (solver == nullptr) {
         return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
+    if (!valid_flag_01(solver->branch_switch_allowed)) {
+        return WHEEL_LEG_IK_INVALID_CONFIG;
+    }
     return inverse_leg_impl(
         config, leg_index, target, reference_hip_angle_rad,
         reference_knee_angle_rad, to_cpp_ik_continuity_config(*solver), result);
@@ -731,12 +769,15 @@ int wheelleg_kinematics_inverse_with_continuity(
     if (solver == nullptr) {
         return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
+    if (!valid_flag_01(solver->branch_switch_allowed)) {
+        return WHEEL_LEG_IK_INVALID_CONFIG;
+    }
     return inverse_impl(
         config, state, targets, to_cpp_ik_continuity_config(*solver), result);
 }
 
 /// @brief 返回轨迹 C ABI 版本号。
-/// @return 当前轨迹 ABI 版本 1。
+/// @return 当前轨迹 ABI 版本 2（区分成功时刻/指令时刻并带首帧姿态校验）。
 uint32_t wheelleg_trajectory_abi_version(void) {
     return WHEEL_LEG_TRAJECTORY_ABI_VERSION;
 }
@@ -763,6 +804,9 @@ int wheelleg_trajectory_validate(
     if (segment == nullptr || config == nullptr) {
         return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
     }
+    if (!valid_raw_trajectory_config(*config)) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_CONFIG;
+    }
     return static_cast<int>(kairtos::wheelleg::validate_trajectory(
         to_cpp_trajectory_segment(*segment), to_cpp_trajectory_config(*config)));
 }
@@ -782,6 +826,9 @@ int wheelleg_trajectory_sample(
     if (segment == nullptr || config == nullptr || sample == nullptr) {
         return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
     }
+    if (!valid_raw_trajectory_config(*config)) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_CONFIG;
+    }
     TrajectorySample cpp_sample{};
     const TrajectoryStatus status = kairtos::wheelleg::sample_trajectory(
         to_cpp_trajectory_segment(*segment), to_cpp_trajectory_config(*config),
@@ -800,7 +847,7 @@ int wheelleg_trajectory_sample(
 /// @param config 轨迹/约束/IK 配置指针。
 /// @param relative_time_s 相对当前段起点的时间，单位 s。
 /// @param control_time_s 全局单调控制时刻，单位 s。
-/// @param state 调用者显式状态指针；失败只可更新 last_ik_status 诊断。
+/// @param state 调用者显式状态；失败保留参考角/成功时刻，推进实际指令时刻。
 /// @param result 成功（OK/FINISHED）时写入的步骤结果指针。
 /// @return WHEEL_LEG_TRAJECTORY_*；失败不写 result、不提交新参考角。
 int wheelleg_trajectory_step(
@@ -815,6 +862,13 @@ int wheelleg_trajectory_step(
 ) {
     if (robot_config == nullptr || segment == nullptr || config == nullptr ||
         state == nullptr || result == nullptr) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
+    }
+    if (!valid_raw_trajectory_config(*config) ||
+        !valid_flag_01(robot_config->hip_abduction_actuated)) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_CONFIG;
+    }
+    if (!valid_flag_01(state->has_success) || !valid_flag_01(state->has_command)) {
         return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
     }
     RobotConfig cpp_robot = kairtos::wheelleg::make_wheelleg_12dof_config();
