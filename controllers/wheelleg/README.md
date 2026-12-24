@@ -59,7 +59,7 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 
 `compute_leg_jacobian()` 输出 3×2 `LegJacobian`（行 x/y/z、列 [髋,膝]，单位 m/rad），`compute_wheel_velocity()` 计算 `v=J·qdot` 的机体系轮心相对速度（m/s），`differential_kinematics()` 对有效未超时 12-DOF 状态输出四腿 J 与四轮心 v。三者均由 `LegKinematicChain` 与 Day 3 FK 共享同一三维链，使用旋转关节公式 `J_j=a_j×(p_c-p_j)`，保留安装偏角导致的 y 分量；不含机身运动和轮自转。`differential_kinematics()` 复用共享拓扑/状态时效检查，拒绝 NaN/Inf 角速度或 16-DOF，失败不改输出，实时路径零分配。
 
-C ABI 保持既有 v2 兼容，仅新增 `wheelleg_kinematics_leg_jacobian/wheel_velocity/differential` 及新结构体；Python 适配新增 `leg_jacobian()`、`wheel_velocity_from_jacobian()`、`differential_kinematics()`。原生中心差分最大元素误差 `1.731e-10 m/rad`（目标 `<1e-7`），MuJoCo `mj_jacGeom` 24000 个元素最大误差 `7.216e-16 m/rad`（目标 `<1e-8`），`mj_objectVelocity` 4000 个轮心速度最大误差 `1.998e-15 m/s`（目标 `<1e-7`）。推导和结果见[微分运动学与几何雅可比](../../docs/architecture/wheelleg_jacobian.md)。
+C ABI 保持既有 v2 兼容，仅新增 `wheelleg_kinematics_leg_jacobian/wheel_velocity/differential` 及新结构体；Python 适配新增 `leg_jacobian()`、`wheel_velocity_from_jacobian()`、`differential_kinematics()`，并在构造时检查三个新增符号，遇到旧版 v2 库会抛出明确的 `KinematicsLibraryError`。原生中心差分最大元素误差 `1.731e-10 m/rad`（目标 `<1e-7`），MuJoCo `mj_jacGeom` 24000 个元素最大误差 `7.216e-16 m/rad`（目标 `<1e-8`），`mj_objectVelocity` 4000 个轮心速度最大误差 `1.998e-15 m/s`（目标 `<1e-7`）；单关节隔离覆盖全部八个髋/膝关节。推导和结果见[微分运动学与几何雅可比](../../docs/architecture/wheelleg_jacobian.md)。
 
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 

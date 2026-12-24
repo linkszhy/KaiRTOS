@@ -115,7 +115,7 @@ class KinematicsAdapter:
         参数：
             library_path: 可选动态库路径；None 时使用 build 目录默认产物。
         异常：
-            KinematicsLibraryError: 动态库缺失、加载失败或 ABI 版本不符。
+            KinematicsLibraryError: 动态库缺失、加载失败、缺少所需符号或 ABI 版本不符。
         """
         self.library_path = Path(
             library_path or default_kinematics_library_path()
@@ -131,6 +131,29 @@ class KinematicsAdapter:
             raise KinematicsLibraryError(
                 f"无法加载正运动学动态库 {self.library_path}: {exc}"
             ) from exc
+        # 新旧库的 ABI 版本号都可能是 2；必须逐个确认今天新增的雅可比/速度符号。
+        # 旧版 v2 库缺少这些导出时在构造阶段给出可定位的错误，而不是调用方法时泄漏
+        # ctypes 的裸 AttributeError: undefined symbol。
+        required_symbols = (
+            "wheelleg_kinematics_abi_version",
+            "wheelleg_kinematics_default_config",
+            "wheelleg_kinematics_forward_leg",
+            "wheelleg_kinematics_forward",
+            "wheelleg_kinematics_leg_jacobian",
+            "wheelleg_kinematics_wheel_velocity",
+            "wheelleg_kinematics_differential",
+        )
+        missing_symbols = [
+            name for name in required_symbols if not hasattr(self._lib, name)
+        ]
+        if missing_symbols:
+            raise KinematicsLibraryError(
+                "运动学动态库缺少所需 C ABI 符号："
+                + ", ".join(missing_symbols)
+                + "。该库可能是旧版 v2 正运动学库，不含雅可比/轮心速度接口；"
+                "请重新运行 make wheelleg-kinematics-lib 或 "
+                "build_wheelleg_kinematics.ps1 -Force 重建库。"
+            )
         self._lib.wheelleg_kinematics_abi_version.argtypes = []
         self._lib.wheelleg_kinematics_abi_version.restype = ctypes.c_uint32
         self._lib.wheelleg_kinematics_default_config.argtypes = [

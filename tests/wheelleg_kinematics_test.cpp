@@ -292,7 +292,7 @@ void test_central_difference() {
     );
 }
 
-/// @brief 验证关节静止、仅轮自转、仅髋运动以及 v=J*qdot 的关系。
+/// @brief 验证关节静止、仅轮自转、逐个八关节隔离运动以及 v=J*qdot 的关系。
 void test_velocity_relations() {
     const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
     RobotState state = make_default_state(config);
@@ -321,32 +321,42 @@ void test_velocity_relations() {
               "wheel-only self rotation produces zero wheel-center relative velocity");
     }
 
-    // 仅 FL 髋关节运动：v 必须等于 J 的第一列，其余腿速度为零。
-    state = make_default_state(config);
-    state.joint_velocities_rad_s[0] = 0.73;
-    check(kairtos::wheelleg::differential_kinematics(state, config, result),
-          "FL-hip-only differential kinematics must solve");
-    const WheelVelocity& expected = result.wheel_velocities[0];
-    check(close(expected.x, 0.73 * result.jacobians[0].data[0][0]),
-          "FL hip-only vx equals Jacobian column 0 row x");
-    check(close(expected.y, 0.73 * result.jacobians[0].data[1][0]),
-          "FL hip-only vy equals Jacobian column 0 row y");
-    check(close(expected.z, 0.73 * result.jacobians[0].data[2][0]),
-          "FL hip-only vz equals Jacobian column 0 row z");
-    for (std::size_t leg = 1; leg < 4; ++leg) {
-        check(result.wheel_velocities[leg].x == 0.0 &&
-              result.wheel_velocities[leg].y == 0.0 &&
-              result.wheel_velocities[leg].z == 0.0,
-              "non-moving legs have zero wheel-center velocity");
+    // 逐个只驱动八个髋/膝关节之一：运动腿 v 等于 J 对应列乘角速度，
+    // 其余三条腿的轮心相对速度必须严格为零。避免只测 FL 髋造成覆盖缺口。
+    for (std::size_t joint = 0; joint < 8; ++joint) {
+        state = make_default_state(config);
+        const double angular_velocity = 0.37 + 0.11 * static_cast<double>(joint);
+        state.joint_velocities_rad_s[joint] = angular_velocity;
+        check(kairtos::wheelleg::differential_kinematics(state, config, result),
+              "single-joint differential kinematics must solve");
+        const std::size_t leg = joint / 2;
+        const std::size_t column = joint % 2;
+        const WheelVelocity& actual = result.wheel_velocities[leg];
+        const LegJacobian& jacobian = result.jacobians[leg];
+        check(close(actual.x, angular_velocity * jacobian.data[0][column]),
+              "single-joint vx equals matching Jacobian column times velocity");
+        check(close(actual.y, angular_velocity * jacobian.data[1][column]),
+              "single-joint vy equals matching Jacobian column times velocity");
+        check(close(actual.z, angular_velocity * jacobian.data[2][column]),
+              "single-joint vz equals matching Jacobian column times velocity");
+        for (std::size_t other = 0; other < 4; ++other) {
+            if (other == leg) {
+                continue;
+            }
+            check(result.wheel_velocities[other].x == 0.0 &&
+                  result.wheel_velocities[other].y == 0.0 &&
+                  result.wheel_velocities[other].z == 0.0,
+                  "non-moving legs have zero wheel-center velocity");
+        }
+        WheelVelocity velocity{};
+        check(kairtos::wheelleg::compute_wheel_velocity(
+                  jacobian, column == 0 ? angular_velocity : 0.0,
+                  column == 1 ? angular_velocity : 0.0, velocity),
+              "compute_wheel_velocity single-joint must solve");
+        check(close(velocity.x, actual.x) && close(velocity.y, actual.y) &&
+              close(velocity.z, actual.z),
+              "compute_wheel_velocity agrees with differential_kinematics");
     }
-
-    WheelVelocity velocity{};
-    check(kairtos::wheelleg::compute_wheel_velocity(
-              result.jacobians[0], 0.73, 0.0, velocity),
-          "compute_wheel_velocity hip-only must solve");
-    check(close(velocity.x, expected.x) && close(velocity.y, expected.y) &&
-          close(velocity.z, expected.z),
-          "compute_wheel_velocity agrees with differential_kinematics");
 }
 
 /// @brief 验证奇异姿态、非法几何/角速度、过期状态和 16-DOF 拒绝及输出保护。

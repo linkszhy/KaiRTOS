@@ -125,6 +125,8 @@ bool differential_kinematics(
 
 Python [kinematics.py](../../hal/sim/wheelleg/kinematics.py) 保留原 `forward/forward_leg`，新增 `leg_jacobian()`、`wheel_velocity_from_jacobian()`、`differential_kinematics()`。
 
+旧版 v2 动态库与新库版本号同为 2，但缺少新增的三个符号；适配器构造时会显式检查全部所需符号，发现旧库时抛出 `KinematicsLibraryError` 并列出缺失符号、提示重新构建，而不是把 ctypes 的裸 `AttributeError` 泄漏给调用方。
+
 ## 6. 原生验证结果
 
 扩展 [wheelleg_kinematics_test.cpp](../../tests/wheelleg_kinematics_test.cpp)：
@@ -137,7 +139,7 @@ Python [kinematics.py](../../hal/sim/wheelleg/kinematics.py) 保留原 `forward/
 | 中心差分 `ε=1e-6 rad` 最大元素误差 | `1.731e-10 m/rad`（目标 `<1e-7`） |
 | 关节静止 | 轮心相对速度为零 |
 | 仅驱动轮自转 | 轮心相对速度为零 |
-| 仅 FL 髋运动 | 等于 J 的第一列乘以角速度 |
+| 逐个隔离 8 个髋/膝关节 | 每个关节的结果等于对应 J 列乘其角速度，其余三腿速度为零 |
 | 奇异姿态（理想腿完全伸直） | 有限、可降秩，无 NaN/Inf |
 | 非法角速度 / 过期状态 / 16-DOF | 拒绝且输出不变 |
 | 连续 10000 次微分运动学 | 零堆分配 |
@@ -154,7 +156,7 @@ Python [kinematics.py](../../hal/sim/wheelleg/kinematics.py) 保留原 `forward/
 5. 调用 **`mj_objectVelocity()`** 取轮心世界线速度，乘 `R_base^T` 并与 C++ `J·q̇` 比较；底座 `qvel=0`，所以该速度就是相对 base_link 的速度；
 6. 保持轮自转随机，验证自转不进入轮心相对平移速度。
 
-本次结果来自 [wheelleg_jacobian_report.json](../../results/wheelleg_jacobian_report.json)（seed `20261223`）：
+本次结果来自 `results/wheelleg_jacobian_report.json`（seed `20261223`）：
 
 | 指标 | 实测值 | 目标 |
 |---|---:|---:|

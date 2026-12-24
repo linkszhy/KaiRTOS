@@ -16,7 +16,7 @@
 | `make wheelleg-check` | 额外运行[轮腿仿真测试](wheelleg_sim_test.py)；缺少可选依赖时打印 SKIP |
 | `make wheelleg-controller-test` | [旧 C++ 控制律测试](wheelleg_velocity_test.cpp)、[统一架构原生测试](wheelleg_controller_architecture_test.cpp)、[旧 ABI 集成](wheelleg_controller_test.py)、[12-DOF 统一接口集成](wheelleg_unified_controller_test.py)、[验收/末步故障注入](wheelleg_acceptance_test.py)和[可视化状态机回归](wheelleg_visual_session_test.py)；覆盖旧新同输入一致、非法状态/过期观测、零分配 update 与真实 12-DOF 闭环 |
 | `python3 -m hal.sim.wheelleg.experiments` | 当前默认 12-DOF + 统一控制器的固定 10 组基线及验收，输出到 `results/wheelleg_phase1/` |
-| `make wheelleg-kinematics-test` | [C++ 正运动学/微分运动学测试](wheelleg_kinematics_test.cpp)（真实几何、二连杆解析式与解析雅可比、默认站姿、1000 组中心有限差分、静止/仅轮自转/仅髋运动、奇异姿态、非法输入、C ABI v2、零分配）与 [1000 组 MuJoCo 交叉验证](wheelleg_kinematics_test.py)（FK 4000 个轮心、`mj_jacGeom` 4000 个雅可比/24000 个元素、`mj_objectVelocity` 4000 个轮心速度） |
+| `make wheelleg-kinematics-test` | [C++ 正运动学/微分运动学测试](wheelleg_kinematics_test.cpp)（真实几何、二连杆解析式与解析雅可比、默认站姿、1000 组中心有限差分、静止/仅轮自转/逐个 8 个髋膝关节隔离运动、奇异姿态、非法输入、C ABI v2、零分配）与 [1000 组 MuJoCo 交叉验证](wheelleg_kinematics_test.py)（FK 4000 个轮心、`mj_jacGeom` 4000 个雅可比/24000 个元素、`mj_objectVelocity` 4000 个轮心速度） |
 | `powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1` | Windows 一键运行全部真实 MuJoCo 测试和 10 组实验，随后在 MuJoCo 窗口里逐组实时驱动轮腿并显示 HUD；`-Headless` 可只跑数据测试 |
 
 文档检查跳过生成目录 build、results、缓存和隐藏目录。不要在临时可见目录放个人数据。
@@ -38,6 +38,8 @@
 正运动学测试输出 `results/wheelleg_kinematics_report.json`，记录随机种子、1000 组/4000 位置、最大/RMS 误差、默认站姿坐标和通过状态。0.1 mm 是仿真几何一致性门槛，不是实测加工精度。
 
 微分运动学测试同时输出 `results/wheelleg_jacobian_report.json`：原生中心差分 `ε=1e-6 rad` 最大元素误差实测 `1.731e-10 m/rad`（门槛 `<1e-7`）；MuJoCo `mj_jacGeom` 机体系雅可比最大元素误差 `7.216e-16 m/rad`（门槛 `<1e-8`）；`mj_objectVelocity` 轮心相对速度最大误差 `1.998e-15 m/s`（门槛 `<1e-7`）。既有速度实验仍 10/10。
+
+工程验收回归还覆盖：文档不把被忽略的运行产物写成 Markdown 链接，缺少 MuJoCo 或 `results/` 时文档检查仍通过；新版 Python 适配器加载只含旧 v2 四个函数的模拟库时，必须抛出带缺失符号和重建提示的 `KinematicsLibraryError`。
 
 第二轮运动学审计回归覆盖：`forward_kinematics()` 对 `age_s=0.10 s` 接受、对 `0.100001 s/1.0 s/NaN/负数` 拒绝且不改输出；C ABI v2 的 `age_s/observation_timeout_s` 边界；`valid_robot_topology()` 拒绝交换 FL/FR 整组配置；每个异常用例从干净状态初始化，不再残留前一项的 Inf；Python 交叉验证在 C++ 或 MuJoCo 坐标/误差出现 NaN/Inf 时立即失败，并显式注入 NaN/Inf 参考坐标证明守卫有效。
 

@@ -7,6 +7,8 @@ import math
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -14,8 +16,9 @@ sys.path.insert(0, str(ROOT))
 try:
     import mujoco
     import numpy as np
+    from hal.sim.wheelleg import kinematics as kinematics_module
     from hal.sim.wheelleg.constants import WHEEL_JOINT_NAMES
-    from hal.sim.wheelleg.kinematics import KinematicsAdapter
+    from hal.sim.wheelleg.kinematics import KinematicsAdapter, KinematicsLibraryError
     from hal.sim.wheelleg.model import WheelLegModel
 except ImportError as exc:  # pragma: no cover - optional dependency path
     if os.environ.get("KAIRTOS_REQUIRE_SIM_DEPS") == "1":
@@ -411,6 +414,33 @@ def test_adapter_derivative_methods():
     print("PASS Python adapter / single-leg Jacobian and J*qdot equal integral differential result")
 
 
+def test_legacy_v2_library_detection():
+    """模拟只含旧 v2 四个函数的库，确认适配器给出明确 KinematicsLibraryError。"""
+    legacy_library = SimpleNamespace(
+        wheelleg_kinematics_abi_version=lambda: 2,
+        wheelleg_kinematics_default_config=lambda *args: 0,
+        wheelleg_kinematics_forward_leg=lambda *args: 0,
+        wheelleg_kinematics_forward=lambda *args: 0,
+    )
+    try:
+        with patch.object(kinematics_module.ctypes, "CDLL", return_value=legacy_library):
+            KinematicsAdapter()
+    except KinematicsLibraryError as exc:
+        message = str(exc)
+        for missing_name in (
+            "wheelleg_kinematics_leg_jacobian",
+            "wheelleg_kinematics_wheel_velocity",
+            "wheelleg_kinematics_differential",
+        ):
+            check(missing_name in message,
+                  f"旧库错误信息未列出缺失符号 {missing_name}: {message}")
+        check("旧版 v2" in message and "重建" in message,
+              f"旧库错误信息未提示重新编译: {message}")
+    else:
+        raise AssertionError("缺少三个新符号的旧 v2 动态库必须被拒绝")
+    print("PASS Python adapter / legacy v2 library missing Jacobian symbols gives KinematicsLibraryError")
+
+
 def test_invalid_kinematics_inputs():
     """确认错误长度、NaN/Inf 和过期状态被拒绝，且非有限误差不会假通过。"""
     adapter = KinematicsAdapter()
@@ -521,6 +551,7 @@ def main():
         max_velocity_error,
     ) = test_random_mujoco_cross_validation()
     test_adapter_derivative_methods()
+    test_legacy_v2_library_detection()
     test_invalid_kinematics_inputs()
     report = {
         "schema": 1,
