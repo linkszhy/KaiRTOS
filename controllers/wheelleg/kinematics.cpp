@@ -304,7 +304,10 @@ bool valid_ik_config(const IKSolverConfig& config) noexcept {
         finite(config.position_tolerance_m) && config.position_tolerance_m > 0.0 &&
         finite(config.damping) && config.damping > 0.0 &&
         finite(config.max_step_rad) && config.max_step_rad > 0.0 &&
-        config.max_step_rad <= 1.0;
+        config.max_step_rad <= 1.0 &&
+        finite(config.max_solution_delta_rad) &&
+        config.max_solution_delta_rad > 0.0 &&
+        config.max_solution_delta_rad <= 6.283185307179586;
 }
 
 /// 逆运动学解析初值集合：最多包含两个膝分支的 (髋, 膝) 角度。
@@ -677,6 +680,7 @@ const char* ik_status_name(IKStatus status) noexcept {
         case IKStatus::joint_limit: return "joint_limit";
         case IKStatus::not_converged: return "not_converged";
         case IKStatus::numeric_error: return "numeric_error";
+        case IKStatus::discontinuous_solution: return "discontinuous_solution";
     }
     return "unknown";
 }
@@ -688,9 +692,9 @@ const char* ik_status_name(IKStatus status) noexcept {
 /// @param target 目标轮心位置与自由轴掩码；bit=1 的轴不参与残差。
 /// @param reference_hip_angle_rad 当前/上一次髋角，单位 rad，用于分支连续性选择。
 /// @param reference_knee_angle_rad 当前/上一次膝角，单位 rad，用于分支连续性选择。
-/// @param config IK 最大迭代次数、容差、阻尼和最大步长。
+/// @param config IK 最大迭代次数、容差、阻尼、最大步长与最终输出连续性限制。
 /// @param result 成功时写入关节角、回代位置、误差、迭代次数与 ok 状态；失败保持原值。
-/// @return ok 或明确失败状态；全部候选都不收敛时不输出越限或半更新结果。
+/// @return ok 或明确失败状态；默认拒绝相对参考角超过 max_solution_delta_rad 的跳分支解。
 IKStatus inverse_leg_kinematics(
     const LegGeometry& geometry,
     const JointLimits& hip_limits,
@@ -736,12 +740,33 @@ IKStatus inverse_leg_kinematics(
         }
     }
 
+    // 自由轴只由参考姿态的 FK 值填入解析初值；调用者给自由轴填的占位数字
+    // 不得改变解析种子、分支选择或求解成败。DLS 本身仍只使用受约束轴的残差行。
+    WheelPosition analytic_target = target.position_m;
+    if (target.free_axes_mask != 0U) {
+        WheelPosition reference_position{};
+        if (!forward_leg_kinematics(
+                geometry, reference_hip_angle_rad, reference_knee_angle_rad,
+                reference_position)) {
+            return IKStatus::numeric_error;
+        }
+        if ((target.free_axes_mask & kIKFreeX) != 0U) {
+            analytic_target.x = reference_position.x;
+        }
+        if ((target.free_axes_mask & kIKFreeY) != 0U) {
+            analytic_target.y = reference_position.y;
+        }
+        if ((target.free_axes_mask & kIKFreeZ) != 0U) {
+            analytic_target.z = reference_position.z;
+        }
+    }
+
     // 候选种子 0 为当前/上一次姿态，保证连续运动优先留在原分支；
     // 随后加入余弦定理给出的两个解析膝分支，即使参考姿态在另一分支也能找到目标。
     double seed_hip[3] = {reference_hip_angle_rad, 0.0, 0.0};
     double seed_knee[3] = {reference_knee_angle_rad, 0.0, 0.0};
     std::size_t seed_count = 1U;
-    const AnalyticIKSeeds analytic = analytic_ik_seeds(geometry, target.position_m);
+    const AnalyticIKSeeds analytic = analytic_ik_seeds(geometry, analytic_target);
     for (std::size_t i = 0; i < analytic.count; ++i) {
         seed_hip[seed_count] = analytic.hip_rad[i];
         seed_knee[seed_count] = analytic.knee_rad[i];
@@ -753,6 +778,7 @@ IKStatus inverse_leg_kinematics(
     LegIKResult best{};
     bool saw_joint_limit = false;
     bool saw_numeric_error = false;
+    bool saw_discontinuous = false;
     for (std::size_t candidate_index = 0; candidate_index < seed_count;
          ++candidate_index) {
         LegIKResult candidate{};
@@ -762,6 +788,12 @@ IKStatus inverse_leg_kinematics(
         if (status == IKStatus::ok) {
             const double hip_delta = candidate.hip_angle_rad - reference_hip_angle_rad;
             const double knee_delta = candidate.knee_angle_rad - reference_knee_angle_rad;
+            const double max_delta = std::max(std::abs(hip_delta), std::abs(knee_delta));
+            if (!config.branch_switch_allowed &&
+                max_delta > config.max_solution_delta_rad + 1e-12) {
+                saw_discontinuous = true;
+                continue;
+            }
             const double cost = std::sqrt(
                 hip_delta * hip_delta + knee_delta * knee_delta);
             if (!have_solution || cost < best_cost) {
@@ -778,6 +810,9 @@ IKStatus inverse_leg_kinematics(
     if (have_solution) {
         result = best;
         return IKStatus::ok;
+    }
+    if (saw_discontinuous) {
+        return IKStatus::discontinuous_solution;
     }
     if (saw_numeric_error) {
         return IKStatus::numeric_error;

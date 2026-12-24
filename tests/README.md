@@ -43,6 +43,10 @@
 
 逆运动学回归：`tests/wheelleg_kinematics_test.py` 增加 1000 组随机 FK 目标 ×4 腿 =4000 次 IK 回代，输出 `results/wheelleg_ik_report.json`；C++ 原生测试覆盖理想二连杆解析 IK、双分支、奇异完全伸直、限位、不可达、NaN/过期、整机原子失败与 10000 次零堆分配。[wheelleg_ik_lift_test.py](wheelleg_ik_lift_test.py) 运行 FL X 固定、Z 每步 +1 mm 共 100 mm 的连续实验，输出 `results/wheelleg_ik_lift.csv`、`wheelleg_ik_lift_angles.svg`、`wheelleg_ik_lift_report.json`，并验收误差、Y 自然变化与无分支跳变。
 
+逆运动学审计回归：FR 髋固定0.55 rad、膝从-0.125 rad到+0.125 rad每步+0.001 rad跨越伸直姿态。默认严格连续模式接受189步后返回 `discontinuous_solution`，连续段最大单步0.001397 rad；显式 `branch_switch_allowed=true` 时251/251成功且暴露0.121047 rad跳变。FL固定XZ，只改变自由Y占位值0.198917/0/0.4/-7.5，输出角度/位置/迭代必须完全一致。Python在ctypes前拒绝非整数/越界参数：`2.9`、`4294967360`、整机mask含`2.9/4294967297/2.0/True` 等；新适配器还通过 `wheelleg_kinematics_ik_abi_version()` 检测缺少连续性字段的上一版IK动态库。
+
+C ABI 兼容性：旧4字段 `WheelLegKinematicsIKSolverConfig` 与旧 `default_ik_config/inverse_leg/inverse` 保持布局和行为；连续性使用追加的 `WheelLegKinematicsIKContinuityConfig` 与 `*_with_continuity` 函数。原生测试同时验证旧入口仍可成功求解，手工复验了上一提交的 Python 适配器加载新 DLL 仍正常。
+
 第二轮运动学审计回归覆盖：`forward_kinematics()` 对 `age_s=0.10 s` 接受、对 `0.100001 s/1.0 s/NaN/负数` 拒绝且不改输出；C ABI v2 的 `age_s/observation_timeout_s` 边界；`valid_robot_topology()` 拒绝交换 FL/FR 整组配置；每个异常用例从干净状态初始化，不再残留前一项的 Inf；Python 交叉验证在 C++ 或 MuJoCo 坐标/误差出现 NaN/Inf 时立即失败，并显式注入 NaN/Inf 参考坐标证明守卫有效。
 
 Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.venv/pyvenv.cfg`。若 `uv` 把 `home` 指向 `WindowsApps` 下的商店 Python 别名，启动器可能在连续子进程间偶发返回 101（`Unable to create process using ...`）；脚本会把 `home` 改成 `py` 启动器找到的同主次版本稳定安装目录，并用虚拟环境 `python.exe` 探测一次。修复失败会恢复原 `pyvenv.cfg`，运行命令只重试一次 101，不改变测试断言或验收标准。

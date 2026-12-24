@@ -52,6 +52,7 @@ enum class IKStatus : std::uint8_t {
     joint_limit = 7,        ///< 目标需要越过关节机械限位。
     not_converged = 8,      ///< 在最大迭代次数内未达到位置容差。
     numeric_error = 9,      ///< 求解产生非有限值或法方程数值奇异。
+    discontinuous_solution = 10,  ///< 最终解相对参考角的关节变化超过连续性门限。
 };
 
 /// 自由轴掩码的位定义：置位表示该坐标不参与目标残差，允许随机构自然变化。
@@ -78,6 +79,8 @@ struct IKSolverConfig {
     double position_tolerance_m = 1e-6;         ///< 约束轴位置误差阈值，单位 m（默认 0.001 mm）。
     double damping = 1e-4;                      ///< DLS 阻尼 λ，要求有限且 >0；单位 m/rad。
     double max_step_rad = 0.3;                  ///< 单次迭代每关节步长上限，单位 rad，必须 >0。
+    double max_solution_delta_rad = 0.05;       ///< 最终解相对参考角的每关节最大变化，单位 rad。
+    bool branch_switch_allowed = false;         ///< true 允许跨分支/大变化，默认 false 强制连续性。
 };
 
 /// 单腿逆解结果；成功时写入，失败时调用者提供的原结果保持不变。

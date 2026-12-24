@@ -51,6 +51,9 @@ def main():
     check(report["max_step_hip_rad"] < report["continuity_limit_rad"] and
           report["max_step_knee_rad"] < report["continuity_limit_rad"],
           "joint angle per-step change must show no branch jump")
+    check(report["solver_branch_switch_allowed"] is False and
+          report["solver_max_solution_delta_rad"] == 0.05,
+          "lift must pass using default strict continuity solver settings")
     check(report["knee_sign_switches"] == 0,
           "continuity requires no knee sign switch")
     check(report["joint_limit_violations"] == 0,

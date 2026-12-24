@@ -435,11 +435,30 @@ def test_legacy_v2_library_detection():
         "wheelleg_kinematics_default_ik_config",
         "wheelleg_kinematics_inverse_leg",
         "wheelleg_kinematics_inverse",
+        "wheelleg_kinematics_default_ik_continuity_config",
+        "wheelleg_kinematics_inverse_leg_with_continuity",
+        "wheelleg_kinematics_inverse_with_continuity",
+        "wheelleg_kinematics_ik_abi_version",
+    )
+    previous_ik_symbols = dict(
+        wheelleg_kinematics_default_ik_config=lambda *args: 0,
+        wheelleg_kinematics_inverse_leg=lambda *args: 0,
+        wheelleg_kinematics_inverse=lambda *args: 0,
     )
     cases = (
         ("pre-Jacobian", base_symbols,
          tuple(derivative_symbols) + ik_symbols),
         ("day4-without-IK", {**base_symbols, **derivative_symbols}, ik_symbols),
+        (
+            "previous-IK-without-continuity",
+            {**base_symbols, **derivative_symbols, **previous_ik_symbols},
+            (
+                "wheelleg_kinematics_default_ik_continuity_config",
+                "wheelleg_kinematics_inverse_leg_with_continuity",
+                "wheelleg_kinematics_inverse_with_continuity",
+                "wheelleg_kinematics_ik_abi_version",
+            ),
+        ),
     )
     for label, symbols, expected_missing in cases:
         legacy_library = SimpleNamespace(**symbols)
@@ -458,7 +477,8 @@ def test_legacy_v2_library_detection():
         else:
             raise AssertionError(f"{label} 旧 v2 动态库必须被拒绝")
     print(
-        "PASS Python adapter / old v2 libraries missing Jacobian or IK symbols "
+        "PASS Python adapter / old v2 libraries missing Jacobian, IK or continuity "
+        "capability symbols "
         "raise KinematicsLibraryError"
     )
 
@@ -516,7 +536,8 @@ def test_ik_mujoco_roundtrip():
             attempts += 1
             try:
                 solution = adapter.inverse_leg_kinematics(
-                    leg, targets[leg], reference_hip, reference_knee
+                    leg, targets[leg], reference_hip, reference_knee,
+                    solver_config={"branch_switch_allowed": True},
                 )
             except KinematicsSolveError:
                 continue
@@ -567,23 +588,27 @@ def test_ik_adapter_errors_and_whole_body():
         lambda: adapter.inverse_leg_kinematics(0, far_target, 0.55, -1.125),
         5, "target too far",
     )
-    _expect_ik_error(
+    _expect_value_error(
         lambda: adapter.inverse_leg_kinematics(
             0, far_target, 0.55, -1.125, free_axes_mask=7
         ),
-        1, "all-free mask",
+        "all-free mask",
     )
-    _expect_ik_error(
+    _expect_value_error(
         lambda: adapter.inverse_leg_kinematics(
             0, far_target, 0.55, -1.125, solver_config={"max_iterations": 0}
         ),
-        2, "zero max_iterations",
+        "zero max_iterations",
     )
     hard_target = adapter.forward_leg(0, 0.8, -1.4)
     _expect_ik_error(
         lambda: adapter.inverse_leg_kinematics(
             0, hard_target, 0.55, -1.125,
-            solver_config={"max_iterations": 1, "position_tolerance_m": 1e-12},
+            solver_config={
+                "max_iterations": 1,
+                "position_tolerance_m": 1e-12,
+                "branch_switch_allowed": True,
+            },
         ),
         8, "iteration limit",
     )
@@ -629,11 +654,11 @@ def test_ik_adapter_errors_and_whole_body():
         ),
         4, "whole-body stale state",
     )
-    _expect_ik_error(
+    _expect_value_error(
         lambda: adapter.inverse_kinematics(
             default_targets, DEFAULT_ANGLES_RAD, free_axes_mask=[0, 0, 7, 0]
         ),
-        1, "whole-body all-free leg",
+        "whole-body all-free leg",
     )
     _expect_value_error(
         lambda: adapter.inverse_kinematics(default_targets[:3], DEFAULT_ANGLES_RAD),
@@ -646,7 +671,149 @@ def test_ik_adapter_errors_and_whole_body():
     check(adapter.inverse_kinematics(
         default_targets, DEFAULT_ANGLES_RAD
     )["status"] == 0, "adapter remains usable after failed IK calls")
-    print("PASS Python IK / explicit failure statuses, whole-body atomic errors, invalid input guards")
+    # Python 必须在进入 ctypes 前拒绝浮点截断、大整数回绕与 bool 伪装整数。
+    for bad_mask in (2.9, 2.0, True, -1, 7, 8, "2"):
+        _expect_value_error(
+            lambda value=bad_mask: adapter.inverse_leg_kinematics(
+                0, hard_target, 0.55, -1.125, free_axes_mask=value
+            ),
+            f"invalid free_axes_mask {bad_mask!r}",
+        )
+    for bad_iterations in (2.9, 2.0, 4294967360, 0, 10001, True, -1, "64"):
+        _expect_value_error(
+            lambda value=bad_iterations: adapter.inverse_leg_kinematics(
+                0, hard_target, 0.55, -1.125,
+                solver_config={"max_iterations": value},
+            ),
+            f"invalid max_iterations {bad_iterations!r}",
+        )
+    _expect_value_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, hard_target, 0.55, -1.125,
+            solver_config={"branch_switch_allowed": 2},
+        ),
+        "branch_switch_allowed outside bool/0/1",
+    )
+    for bad_masks in (
+        [0, 0, 2.9, 0],
+        [0, 4294967297, 0, 0],
+        [0.0, 0.0, 2.0, 0.0],
+        [0, 1, 2],
+        "2222",
+        [0, 1, 2, True],
+    ):
+        _expect_value_error(
+            lambda value=bad_masks: adapter.inverse_kinematics(
+                default_targets, DEFAULT_ANGLES_RAD, free_axes_mask=value
+            ),
+            f"invalid whole-body mask {bad_masks!r}",
+        )
+    print(
+        "PASS Python IK / explicit failure statuses, whole-body atomic errors, "
+        "invalid input guards, strict integer type/range checks"
+    )
+
+
+def test_ik_singular_continuity_and_free_axis():
+    """FR 跨伸直姿态不得无提示跳分支；自由轴占位值不得改变 IK 结果。"""
+    adapter = KinematicsAdapter()
+    leg = 1
+    hip = 0.55
+    reference = np.array([hip, -0.125], dtype=np.float64)
+    accepted = 0
+    discontinuities = 0
+    max_accepted_delta = 0.0
+    for step in range(251):
+        target_knee = round(-0.125 + 0.001 * step, 10)
+        target = adapter.forward_leg(leg, hip, target_knee)
+        try:
+            solution = adapter.inverse_leg_kinematics(
+                leg, target, float(reference[0]), float(reference[1])
+            )
+        except KinematicsSolveError as exc:
+            check(exc.status == 10 and exc.status_name == "discontinuous_solution",
+                  f"unexpected crossing status {exc.status} ({exc.status_name})")
+            discontinuities += 1
+            break
+        result_angles = np.array(
+            [solution["hip_angle_rad"], solution["knee_angle_rad"]], dtype=np.float64
+        )
+        delta = float(np.max(np.abs(result_angles - reference)))
+        max_accepted_delta = max(max_accepted_delta, delta)
+        check(delta <= 0.05 + 1e-12,
+              f"accepted crossing solution jumped {delta} rad > 0.05")
+        check(float(np.linalg.norm(
+            solution["achieved_position_m"] - target
+        )) * 1000.0 < 0.1, "accepted crossing solution must reach target")
+        reference = result_angles
+        accepted += 1
+    check(discontinuities == 1 and accepted > 100,
+          "strict continuity must reject the branch jump after smooth crossing steps")
+    check(max_accepted_delta <= 0.05 + 1e-12,
+          "strict crossing output never exceeds max_solution_delta_rad")
+
+    reference = np.array([hip, -0.125], dtype=np.float64)
+    max_relaxed_delta = 0.0
+    max_error_mm = 0.0
+    solved = 0
+    for step in range(251):
+        target_knee = round(-0.125 + 0.001 * step, 10)
+        target = adapter.forward_leg(leg, hip, target_knee)
+        solution = adapter.inverse_leg_kinematics(
+            leg, target, float(reference[0]), float(reference[1]),
+            solver_config={"branch_switch_allowed": True},
+        )
+        result_angles = np.array(
+            [solution["hip_angle_rad"], solution["knee_angle_rad"]], dtype=np.float64
+        )
+        max_relaxed_delta = max(
+            max_relaxed_delta, float(np.max(np.abs(result_angles - reference)))
+        )
+        max_error_mm = max(max_error_mm, float(np.linalg.norm(
+            solution["achieved_position_m"] - target
+        )) * 1000.0)
+        reference = result_angles
+        solved += 1
+    check(solved == 251, "relaxed crossing must solve all 251 targets")
+    check(max_relaxed_delta > 0.05,
+          "branch_switch_allowed crossing should expose the large branch jump")
+    check(max_error_mm < 0.1, "relaxed crossing FK error must stay <0.1 mm")
+
+    free_y_results = []
+    for placeholder in (0.198917, 0.0, 0.4, -7.5):
+        free_y_results.append(adapter.inverse_leg_kinematics(
+            leg_index=0,
+            target_position_m=np.array([0.066680, placeholder, 0.220587]),
+            reference_hip_angle_rad=0.55,
+            reference_knee_angle_rad=-1.125,
+            free_axes_mask=2,
+            solver_config={"branch_switch_allowed": True},
+        ))
+    baseline = free_y_results[0]
+    for solution in free_y_results[1:]:
+        check(solution["hip_angle_rad"] == baseline["hip_angle_rad"] and
+              solution["knee_angle_rad"] == baseline["knee_angle_rad"] and
+              np.array_equal(solution["achieved_position_m"],
+                             baseline["achieved_position_m"]) and
+              solution["iterations"] == baseline["iterations"],
+              "changing only free-Y placeholder must not alter IK result")
+    print(
+        f"PASS Python IK continuity / FR crossing strict accepted={accepted} then "
+        f"discontinuous; max_cont_step={max_accepted_delta:.6f} rad; "
+        f"relaxed solved={solved}, max_jump={max_relaxed_delta:.6f} rad, "
+        f"max_error={max_error_mm:.3e} mm"
+    )
+    print(
+        "PASS Python IK free-axis invariance / FL XZ fixed with Y placeholders "
+        "0.198917/0/0.4/-7.5 -> identical angles, position, iterations"
+    )
+    return {
+        "strict_accepted_before_discontinuity": accepted,
+        "strict_max_continuous_step_rad": max_accepted_delta,
+        "relaxed_crossing_solved": solved,
+        "relaxed_max_jump_rad": max_relaxed_delta,
+        "relaxed_max_error_mm": max_error_mm,
+    }
 
 
 def test_invalid_kinematics_inputs():
@@ -762,6 +929,7 @@ def main():
     test_legacy_v2_library_detection()
     ik_metrics = test_ik_mujoco_roundtrip()
     test_ik_adapter_errors_and_whole_body()
+    continuity_metrics = test_ik_singular_continuity_and_free_axis()
     test_invalid_kinematics_inputs()
     report = {
         "schema": 1,
@@ -820,18 +988,39 @@ def main():
         "single_leg_ik_validations": ik_metrics["attempts"],
         "reachable_successes": ik_metrics["successes"],
         "success_rate": ik_metrics["successes"] / ik_metrics["attempts"],
-        "target_source": "C++ FK of 1000 random legal joint sets; C++ FK independently validated against MuJoCo",
+        "target_source": (
+            "C++ FK of 1000 random legal joint sets; C++ FK independently validated "
+            "against MuJoCo; random independent targets use branch_switch_allowed=True"
+        ),
         "tolerance_mm": MAX_ERROR_MM,
         "max_roundtrip_error_mm": ik_metrics["max_roundtrip_error_mm"],
         "joint_limit_violations": ik_metrics["limit_violations"],
         "max_iterations_observed": ik_metrics["max_iterations"],
         "total_iterations": ik_metrics["total_iterations"],
         "invalid_input_rejection": "passed by test_ik_adapter_errors_and_whole_body",
+        "default_max_solution_delta_rad": 0.05,
+        "default_branch_switch_allowed": False,
+        "singular_crossing_strict_accepted_steps": continuity_metrics[
+            "strict_accepted_before_discontinuity"
+        ],
+        "singular_crossing_strict_max_continuous_step_rad": continuity_metrics[
+            "strict_max_continuous_step_rad"
+        ],
+        "singular_crossing_relaxed_solved": continuity_metrics[
+            "relaxed_crossing_solved"
+        ],
+        "singular_crossing_relaxed_max_jump_rad": continuity_metrics[
+            "relaxed_max_jump_rad"
+        ],
+        "free_axis_placeholder_invariance": "passed for Y placeholders 0.198917/0/0.4/-7.5",
         "zero_allocation": "verified by C++ native wheelleg_kinematics_test",
         "passed": (
             ik_metrics["successes"] == ik_metrics["attempts"]
             and ik_metrics["limit_violations"] == 0
             and ik_metrics["max_roundtrip_error_mm"] < MAX_ERROR_MM
+            and continuity_metrics["relaxed_crossing_solved"] == 251
+            and continuity_metrics["relaxed_max_jump_rad"] > 0.05
+            and continuity_metrics["strict_max_continuous_step_rad"] <= 0.05
         ),
     }
     ik_report_path = results_dir / "wheelleg_ik_report.json"

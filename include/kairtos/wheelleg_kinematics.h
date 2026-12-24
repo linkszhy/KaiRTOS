@@ -21,6 +21,7 @@ extern "C" {
 
 #define WHEEL_LEG_KINEMATICS_MAX_JOINTS 16
 #define WHEEL_LEG_KINEMATICS_LEG_COUNT 4
+#define WHEEL_LEG_KINEMATICS_IK_ABI_VERSION 2U
 
 typedef struct WheelLegKinematicsVec3 {
     double x; /**< x 分量，单位 m。 */
@@ -105,6 +106,7 @@ typedef struct WheelLegKinematicsDifferentialResult {
 #define WHEEL_LEG_IK_JOINT_LIMIT 7
 #define WHEEL_LEG_IK_NOT_CONVERGED 8
 #define WHEEL_LEG_IK_NUMERIC_ERROR 9
+#define WHEEL_LEG_IK_DISCONTINUOUS_SOLUTION 10
 
 /* 自由轴掩码：置位表示对应坐标不参与残差，允许随机构自然变化。 */
 #define WHEEL_LEG_IK_FREE_X 1U
@@ -125,6 +127,20 @@ typedef struct WheelLegKinematicsIKSolverConfig {
     double max_step_rad; /**< 每步每关节最大变化，单位 rad，默认 0.3。 */
 } WheelLegKinematicsIKSolverConfig;
 
+/*
+ * 追加的连续性配置类型：不改变既有 IKSolverConfig 布局，旧 v2 调用方不受影响。
+ * max_solution_delta_rad 约束最终解相对参考角的每关节最大变化；
+ * branch_switch_allowed=0（默认）禁止跨分支大跳，非 0 允许独立全局求解。
+ */
+typedef struct WheelLegKinematicsIKContinuityConfig {
+    uint32_t max_iterations; /**< 每个种子最大 DLS 迭代次数，1..10000。 */
+    double position_tolerance_m; /**< 约束轴位置误差容差，单位 m，默认 1e-6。 */
+    double damping; /**< DLS 阻尼，必须 >0，默认 1e-4。 */
+    double max_step_rad; /**< 每步每关节最大变化，单位 rad，默认 0.3。 */
+    double max_solution_delta_rad; /**< 最终解相对参考角的每关节最大变化，默认 0.05 rad。 */
+    uint32_t branch_switch_allowed; /**< 0 严格连续（默认）；非 0 允许分支切换。 */
+} WheelLegKinematicsIKContinuityConfig;
+
 /* 单腿 IK 结果；只在返回 WHEEL_LEG_IK_OK 时被写入。 */
 typedef struct WheelLegKinematicsLegIKResult {
     double hip_angle_rad; /**< 髋俯仰角，单位 rad。 */
@@ -142,6 +158,12 @@ typedef struct WheelLegKinematicsInverseResult {
 
 /* 返回正运动学 C ABI 版本；当前为 2（v2 起整机入口校验状态年龄与配置超时）。 */
 WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_abi_version(void);
+
+/*
+ * 返回 IK 扩展 ABI 版本；带连续性约束的当前版本为 2。
+ * 旧版 IK 动态库没有本函数，新 Python 适配器以此识别旧库并要求重建。
+ */
+WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_ik_abi_version(void);
 
 /*
  * 填充分配给 12-DOF 机器人的四腿真实安装几何与 observation_timeout_s（来自 robot_config.hpp）。
@@ -215,8 +237,17 @@ WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_default_ik_config(
 );
 
 /*
+ * 输出带最终输出连续性约束的扩展 IK 配置。
+ * 默认：上述四项 + max_solution_delta_rad=0.05、branch_switch_allowed=0。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_default_ik_continuity_config(
+    WheelLegKinematicsIKContinuityConfig* config
+);
+
+/*
  * 单腿逆运动学 C ABI；leg_index=0..3 对应 FL、FR、RL、RR。
  * 使用配置中的真实几何与默认 RobotConfig 的关节限位；参考角用于多解连续性选择。
+ * 旧 v2 兼容入口：保持此前允许分支切换的行为，不使用新增连续性门限。
  * 返回 WHEEL_LEG_IK_OK(0) 才写 result；任一失败状态不写 result。
  */
 WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse_leg(
@@ -238,6 +269,28 @@ WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse(
     const WheelLegKinematicsState* state,
     const WheelLegKinematicsLegIKTarget* targets,
     const WheelLegKinematicsIKSolverConfig* solver,
+    WheelLegKinematicsInverseResult* result
+);
+
+/*
+ * 带最终输出连续性约束的 C ABI 扩展入口；新 Python 适配器使用这些函数。
+ * 语义同 inverse_leg/inverse，但接收 IKContinuityConfig，默认拒绝超门限分支跳变。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse_leg_with_continuity(
+    const WheelLegKinematicsConfig* config,
+    uint32_t leg_index,
+    const WheelLegKinematicsLegIKTarget* target,
+    double reference_hip_angle_rad,
+    double reference_knee_angle_rad,
+    const WheelLegKinematicsIKContinuityConfig* solver,
+    WheelLegKinematicsLegIKResult* result
+);
+
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse_with_continuity(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    const WheelLegKinematicsLegIKTarget* targets,
+    const WheelLegKinematicsIKContinuityConfig* solver,
     WheelLegKinematicsInverseResult* result
 );
 

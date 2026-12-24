@@ -117,15 +117,32 @@ LegIKTarget to_cpp_ik_target(const WheelLegKinematicsLegIKTarget& source) noexce
     return target;
 }
 
-/// @brief 把 C ABI IK 求解配置复制为 C++ IKSolverConfig。
+/// @brief 把旧 v2 IKSolverConfig 转为 C++ 配置，保持原允许分支切换的兼容行为。
 /// @param source 调用者提供的最大迭代、容差、阻尼与步长。
-/// @return 字段值相同的 C++ 求解配置。
+/// @return 映射后的 C++ 配置；branch_switch_allowed=true 以保留旧接口行为。
 IKSolverConfig to_cpp_ik_config(const WheelLegKinematicsIKSolverConfig& source) noexcept {
     IKSolverConfig config{};
     config.max_iterations = source.max_iterations;
     config.position_tolerance_m = source.position_tolerance_m;
     config.damping = source.damping;
     config.max_step_rad = source.max_step_rad;
+    config.branch_switch_allowed = true;
+    return config;
+}
+
+/// @brief 把带连续性约束的扩展 C ABI IK 配置复制为 C++ 配置。
+/// @param source 调用者提供的六项求解与最终输出连续性字段。
+/// @return 字段值相同的 C++ 求解配置。
+IKSolverConfig to_cpp_ik_continuity_config(
+    const WheelLegKinematicsIKContinuityConfig& source
+) noexcept {
+    IKSolverConfig config{};
+    config.max_iterations = source.max_iterations;
+    config.position_tolerance_m = source.position_tolerance_m;
+    config.damping = source.damping;
+    config.max_step_rad = source.max_step_rad;
+    config.max_solution_delta_rad = source.max_solution_delta_rad;
+    config.branch_switch_allowed = source.branch_switch_allowed != 0U;
     return config;
 }
 
@@ -144,6 +161,108 @@ void from_cpp_ik_result(
     target.status = static_cast<int32_t>(source.status);
 }
 
+/// @brief C ABI 单腿 IK 的共享实现：转换 C 配置/目标后调用 C++ 核心。
+/// @param config C ABI 真实几何与拓扑配置，必须为 12-DOF。
+/// @param leg_index 0..3 对应 FL、FR、RL、RR。
+/// @param target 目标轮心位置与自由轴掩码。
+/// @param reference_hip_angle_rad 当前/上一次髋角，用于连续性分支选择。
+/// @param reference_knee_angle_rad 当前/上一次膝角，用于连续性分支选择。
+/// @param solver 已转换的 C++ IK 配置（含连续性字段）。
+/// @param result 成功时写入 C 结果；失败保持原值。
+/// @return WHEEL_LEG_IK_OK 或 C++ 核心的明确失败状态。
+int inverse_leg_impl(
+    const WheelLegKinematicsConfig* config,
+    uint32_t leg_index,
+    const WheelLegKinematicsLegIKTarget* target,
+    double reference_hip_angle_rad,
+    double reference_knee_angle_rad,
+    const IKSolverConfig& solver,
+    WheelLegKinematicsLegIKResult* result
+) {
+    if (config == nullptr || target == nullptr || result == nullptr) {
+        return WHEEL_LEG_IK_INVALID_ARGUMENT;
+    }
+    if (leg_index >= WHEEL_LEG_KINEMATICS_LEG_COUNT) {
+        return WHEEL_LEG_IK_INVALID_ARGUMENT;
+    }
+    if (config->joint_count != 12U || config->hip_abduction_actuated != 0U) {
+        return WHEEL_LEG_IK_INVALID_CONFIG;
+    }
+    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    cpp_config.observation_timeout_s = config->observation_timeout_s;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
+    }
+    const std::size_t index = static_cast<std::size_t>(leg_index);
+    const JointLimits hip_limits{
+        cpp_config.joints[2 * index].lower_rad,
+        cpp_config.joints[2 * index].upper_rad,
+    };
+    const JointLimits knee_limits{
+        cpp_config.joints[2 * index + 1].lower_rad,
+        cpp_config.joints[2 * index + 1].upper_rad,
+    };
+    LegIKResult cpp_result{};
+    const IKStatus status = kairtos::wheelleg::inverse_leg_kinematics(
+        cpp_config.leg_geometry[index], hip_limits, knee_limits,
+        to_cpp_ik_target(*target), reference_hip_angle_rad,
+        reference_knee_angle_rad, solver, cpp_result);
+    if (status != IKStatus::ok) {
+        return static_cast<int>(status);
+    }
+    from_cpp_ik_result(cpp_result, *result);
+    return WHEEL_LEG_IK_OK;
+}
+
+/// @brief C ABI 整机 IK 的共享实现：转换状态/四目标后调用 C++ 核心。
+/// @param config C ABI 几何、拓扑与超时配置。
+/// @param state 提供当前参考角、有效标志与年龄的 C 状态。
+/// @param targets 指向 FL、FR、RL、RR 四个目标的数组。
+/// @param solver 已转换的 C++ IK 配置（含连续性字段）。
+/// @param result 四腿全部成功时一次性写入；失败保持原值。
+/// @return WHEEL_LEG_IK_OK 或 C++ 核心的明确失败状态。
+int inverse_impl(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    const WheelLegKinematicsLegIKTarget* targets,
+    const IKSolverConfig& solver,
+    WheelLegKinematicsInverseResult* result
+) {
+    if (config == nullptr || state == nullptr || targets == nullptr || result == nullptr) {
+        return WHEEL_LEG_IK_INVALID_ARGUMENT;
+    }
+    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    cpp_config.joint_count = config->joint_count;
+    cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
+    cpp_config.observation_timeout_s = config->observation_timeout_s;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
+    }
+    RobotState cpp_state{};
+    cpp_state.joint_count = state->joint_count;
+    cpp_state.valid = state->valid != 0U;
+    cpp_state.age_s = state->age_s;
+    for (std::size_t i = 0; i < kairtos::wheelleg::kMaxJointCount; ++i) {
+        cpp_state.joint_positions_rad[i] = state->joint_positions_rad[i];
+    }
+    std::array<LegIKTarget, kairtos::wheelleg::kLegCount> cpp_targets{};
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_targets[leg] = to_cpp_ik_target(targets[leg]);
+    }
+    InverseKinematicsResult cpp_result{};
+    const IKStatus status = kairtos::wheelleg::inverse_kinematics(
+        cpp_state, cpp_config, cpp_targets, solver, cpp_result);
+    if (status != IKStatus::ok) {
+        return static_cast<int>(status);
+    }
+    WheelLegKinematicsInverseResult converted{};
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        from_cpp_ik_result(cpp_result.legs[leg], converted.legs[leg]);
+    }
+    *result = converted;
+    return WHEEL_LEG_IK_OK;
+}
+
 }  // namespace
 
 extern "C" {
@@ -152,6 +271,12 @@ extern "C" {
 /// @return 当前版本 1。
 uint32_t wheelleg_kinematics_abi_version(void) {
     return 2U;
+}
+
+/// @brief 返回带连续性约束的 IK 扩展 ABI 版本。
+/// @return 当前版本 2；旧版无此函数也不包含新增连续性字段。
+uint32_t wheelleg_kinematics_ik_abi_version(void) {
+    return WHEEL_LEG_KINEMATICS_IK_ABI_VERSION;
 }
 
 /// @brief 把编译进 C++ 的默认 12-DOF 四腿真实几何复制到 C 配置结构体。
@@ -350,7 +475,7 @@ int wheelleg_kinematics_differential(
     return 0;
 }
 
-/// @brief 输出默认 IK 求解配置（64 次迭代、1e-6 m 容差、1e-4 阻尼、0.3 rad 步长）。
+/// @brief 输出旧 v2 IK 兼容配置（64 次迭代、1e-6 m 容差、1e-4 阻尼、0.3 rad 步长）。
 /// @param config 调用者提供的输出指针，可为空以触发错误。
 /// @return 0 成功；空指针返回 1。
 int wheelleg_kinematics_default_ik_config(WheelLegKinematicsIKSolverConfig* config) {
@@ -367,7 +492,28 @@ int wheelleg_kinematics_default_ik_config(WheelLegKinematicsIKSolverConfig* conf
     return 0;
 }
 
-/// @brief C ABI 单腿 IK 入口；使用配置几何与默认 RobotConfig 的关节限位。
+/// @brief 输出带最终输出连续性约束的扩展 IK 默认配置。
+/// @param config 调用者提供的输出指针，可为空以触发错误。
+/// @return 0 成功；空指针返回 1。
+int wheelleg_kinematics_default_ik_continuity_config(
+    WheelLegKinematicsIKContinuityConfig* config
+) {
+    if (config == nullptr) {
+        return 1;
+    }
+    const IKSolverConfig defaults{};
+    *config = WheelLegKinematicsIKContinuityConfig{
+        defaults.max_iterations,
+        defaults.position_tolerance_m,
+        defaults.damping,
+        defaults.max_step_rad,
+        defaults.max_solution_delta_rad,
+        defaults.branch_switch_allowed ? 1U : 0U,
+    };
+    return 0;
+}
+
+/// @brief 旧 v2 C ABI 单腿 IK 入口；保持原允许分支切换行为以向后兼容。
 /// @param config C ABI 真实几何与拓扑配置，必须为 12-DOF。
 /// @param leg_index 0..3 对应 FL、FR、RL、RR。
 /// @param target 目标轮心位置与自由轴掩码。
@@ -385,42 +531,15 @@ int wheelleg_kinematics_inverse_leg(
     const WheelLegKinematicsIKSolverConfig* solver,
     WheelLegKinematicsLegIKResult* result
 ) {
-    if (config == nullptr || target == nullptr || solver == nullptr || result == nullptr) {
+    if (solver == nullptr) {
         return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
-    if (leg_index >= WHEEL_LEG_KINEMATICS_LEG_COUNT) {
-        return WHEEL_LEG_IK_INVALID_ARGUMENT;
-    }
-    if (config->joint_count != 12U || config->hip_abduction_actuated != 0U) {
-        return WHEEL_LEG_IK_INVALID_CONFIG;
-    }
-    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
-    cpp_config.observation_timeout_s = config->observation_timeout_s;
-    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
-        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
-    }
-    const std::size_t index = static_cast<std::size_t>(leg_index);
-    const JointLimits hip_limits{
-        cpp_config.joints[2 * index].lower_rad,
-        cpp_config.joints[2 * index].upper_rad,
-    };
-    const JointLimits knee_limits{
-        cpp_config.joints[2 * index + 1].lower_rad,
-        cpp_config.joints[2 * index + 1].upper_rad,
-    };
-    LegIKResult cpp_result{};
-    const IKStatus status = kairtos::wheelleg::inverse_leg_kinematics(
-        cpp_config.leg_geometry[index], hip_limits, knee_limits,
-        to_cpp_ik_target(*target), reference_hip_angle_rad,
-        reference_knee_angle_rad, to_cpp_ik_config(*solver), cpp_result);
-    if (status != IKStatus::ok) {
-        return static_cast<int>(status);
-    }
-    from_cpp_ik_result(cpp_result, *result);
-    return WHEEL_LEG_IK_OK;
+    return inverse_leg_impl(
+        config, leg_index, target, reference_hip_angle_rad,
+        reference_knee_angle_rad, to_cpp_ik_config(*solver), result);
 }
 
-/// @brief C ABI 整机四腿 IK 入口；复用 12-DOF 拓扑/时效校验与真实关节限位。
+/// @brief 旧 v2 C ABI 整机 IK 入口；保持原允许分支切换行为以向后兼容。
 /// @param config C ABI 几何、拓扑与超时配置。
 /// @param state 提供当前参考角、有效标志与年龄的 C 状态。
 /// @param targets 指向 FL、FR、RL、RR 四个目标的数组。
@@ -434,41 +553,58 @@ int wheelleg_kinematics_inverse(
     const WheelLegKinematicsIKSolverConfig* solver,
     WheelLegKinematicsInverseResult* result
 ) {
-    if (config == nullptr || state == nullptr || targets == nullptr ||
-        solver == nullptr || result == nullptr) {
+    if (solver == nullptr) {
         return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
-    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
-    cpp_config.joint_count = config->joint_count;
-    cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
-    cpp_config.observation_timeout_s = config->observation_timeout_s;
-    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
-        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
+    return inverse_impl(
+        config, state, targets, to_cpp_ik_config(*solver), result);
+}
+
+/// @brief 带最终输出连续性约束的单腿 IK C ABI 扩展入口。
+/// @param config C ABI 真实几何与拓扑配置，必须为 12-DOF。
+/// @param leg_index 0..3 对应 FL、FR、RL、RR。
+/// @param target 目标轮心位置与自由轴掩码。
+/// @param reference_hip_angle_rad 当前/上一次髋角，用于连续性选择。
+/// @param reference_knee_angle_rad 当前/上一次膝角，用于连续性选择。
+/// @param solver 带 max_solution_delta_rad/branch_switch_allowed 的配置。
+/// @param result 成功时写入单腿结果；失败保持不变。
+/// @return WHEEL_LEG_IK_OK 或明确失败状态（含 DISCONTINUOUS_SOLUTION）。
+int wheelleg_kinematics_inverse_leg_with_continuity(
+    const WheelLegKinematicsConfig* config,
+    uint32_t leg_index,
+    const WheelLegKinematicsLegIKTarget* target,
+    double reference_hip_angle_rad,
+    double reference_knee_angle_rad,
+    const WheelLegKinematicsIKContinuityConfig* solver,
+    WheelLegKinematicsLegIKResult* result
+) {
+    if (solver == nullptr) {
+        return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
-    RobotState cpp_state{};
-    cpp_state.joint_count = state->joint_count;
-    cpp_state.valid = state->valid != 0U;
-    cpp_state.age_s = state->age_s;
-    for (std::size_t i = 0; i < kairtos::wheelleg::kMaxJointCount; ++i) {
-        cpp_state.joint_positions_rad[i] = state->joint_positions_rad[i];
+    return inverse_leg_impl(
+        config, leg_index, target, reference_hip_angle_rad,
+        reference_knee_angle_rad, to_cpp_ik_continuity_config(*solver), result);
+}
+
+/// @brief 带最终输出连续性约束的整机四腿 IK C ABI 扩展入口。
+/// @param config C ABI 几何、拓扑与超时配置。
+/// @param state 提供当前参考角、有效标志与年龄的 C 状态。
+/// @param targets FL、FR、RL、RR 四个目标数组。
+/// @param solver 带 max_solution_delta_rad/branch_switch_allowed 的配置。
+/// @param result 四腿全部成功时写入；任一失败保持原值。
+/// @return WHEEL_LEG_IK_OK 或明确失败状态（含 DISCONTINUOUS_SOLUTION）。
+int wheelleg_kinematics_inverse_with_continuity(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    const WheelLegKinematicsLegIKTarget* targets,
+    const WheelLegKinematicsIKContinuityConfig* solver,
+    WheelLegKinematicsInverseResult* result
+) {
+    if (solver == nullptr) {
+        return WHEEL_LEG_IK_INVALID_ARGUMENT;
     }
-    std::array<LegIKTarget, kairtos::wheelleg::kLegCount> cpp_targets{};
-    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
-        cpp_targets[leg] = to_cpp_ik_target(targets[leg]);
-    }
-    InverseKinematicsResult cpp_result{};
-    const IKStatus status = kairtos::wheelleg::inverse_kinematics(
-        cpp_state, cpp_config, cpp_targets, to_cpp_ik_config(*solver),
-        cpp_result);
-    if (status != IKStatus::ok) {
-        return static_cast<int>(status);
-    }
-    WheelLegKinematicsInverseResult converted{};
-    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
-        from_cpp_ik_result(cpp_result.legs[leg], converted.legs[leg]);
-    }
-    *result = converted;
-    return WHEEL_LEG_IK_OK;
+    return inverse_impl(
+        config, state, targets, to_cpp_ik_continuity_config(*solver), result);
 }
 
 }  // extern "C"

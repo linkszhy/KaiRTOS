@@ -229,6 +229,8 @@ def run_lift_experiment(
         "step_count": STEPS,
         "rows_including_initial": len(rows),
         "step_mm": STEP_M * 1000.0,
+        "solver_branch_switch_allowed": False,
+        "solver_max_solution_delta_rad": 0.05,
         "start_position_m": start.tolist(),
         "target_x_fixed_m": float(start[0]),
         "free_axes": ["y"],

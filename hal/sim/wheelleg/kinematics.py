@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import math
 import sys
+from numbers import Integral, Real
 from pathlib import Path
 
 import numpy as np
@@ -105,6 +106,8 @@ class _IKConfig(ctypes.Structure):
         ("position_tolerance_m", ctypes.c_double),
         ("damping", ctypes.c_double),
         ("max_step_rad", ctypes.c_double),
+        ("max_solution_delta_rad", ctypes.c_double),
+        ("branch_switch_allowed", ctypes.c_uint32),
     ]
 
 
@@ -134,7 +137,9 @@ IK_STATUS_NAMES = {
     7: "joint_limit",
     8: "not_converged",
     9: "numeric_error",
+    10: "discontinuous_solution",
 }
+IK_ABI_VERSION = 2
 
 
 class KinematicsSolveError(RuntimeError):
@@ -151,6 +156,64 @@ class KinematicsSolveError(RuntimeError):
         self.status_name = IK_STATUS_NAMES.get(self.status, "unknown")
         text = message or "IK solve failed"
         super().__init__(f"{text}: {self.status_name} (status={self.status})")
+
+
+def _require_integer_in_range(value, minimum: int, maximum: int, name: str) -> int:
+    """严格验证整数类型与闭区间范围，绝不截断浮点或大整数。
+
+    参数：
+        value: 待检查的原始参数。
+        minimum: 允许的最小整数（含）。
+        maximum: 允许的最大整数（含）。
+        name: 错误信息中的参数名。
+    返回：
+        通过校验后的 Python int。
+    异常：
+        ValueError: 不是非 bool 整数，或超出范围。
+    """
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise ValueError(f"{name} must be an integer in [{minimum}, {maximum}]")
+    integer = int(value)
+    if integer < minimum or integer > maximum:
+        raise ValueError(f"{name} must be an integer in [{minimum}, {maximum}]")
+    return integer
+
+
+def _validated_free_axes_mask(value) -> int:
+    """验证单腿自由轴掩码为 0..6 的整数，拒绝浮点隐式截断。
+
+    参数：
+        value: 原始自由轴掩码。
+    返回：
+        通过校验的 Python int。
+    """
+    return _require_integer_in_range(value, 0, 6, "free_axes_mask")
+
+
+def _validated_free_axes_masks(value) -> list[int]:
+    """在转换为 ctypes 数组前验证整机四腿掩码的每个原始元素。
+
+    参数：
+        value: 单个整数（四腿共用）或长度为 4 的整数序列。
+    返回：
+        四个已验证的 Python int 掩码。
+    异常：
+        ValueError: 类型、长度或任一元素不在 0..6。
+    """
+    if isinstance(value, bool) or isinstance(value, (str, bytes)):
+        raise ValueError("free_axes_mask must be an integer or a length-4 integer sequence")
+    if isinstance(value, Integral):
+        mask = _validated_free_axes_mask(value)
+        return [mask, mask, mask, mask]
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError(
+            "free_axes_mask must be an integer or a length-4 integer sequence"
+        ) from exc
+    if len(items) != 4:
+        raise ValueError("free_axes_mask sequence must have length 4")
+    return [_validated_free_axes_mask(item) for item in items]
 
 
 def default_kinematics_library_path() -> Path:
@@ -206,6 +269,10 @@ class KinematicsAdapter:
             "wheelleg_kinematics_default_ik_config",
             "wheelleg_kinematics_inverse_leg",
             "wheelleg_kinematics_inverse",
+            "wheelleg_kinematics_default_ik_continuity_config",
+            "wheelleg_kinematics_inverse_leg_with_continuity",
+            "wheelleg_kinematics_inverse_with_continuity",
+            "wheelleg_kinematics_ik_abi_version",
         )
         missing_symbols = [
             name for name in required_symbols if not hasattr(self._lib, name)
@@ -214,7 +281,7 @@ class KinematicsAdapter:
             raise KinematicsLibraryError(
                 "运动学动态库缺少所需 C ABI 符号："
                 + ", ".join(missing_symbols)
-                + "。该库可能是旧版 v2 正运动学库，不含雅可比/轮心速度接口；"
+                + "。该库可能是缺少雅可比/IK 或连续性约束接口的旧版 v2 库；"
                 "请重新运行 make wheelleg-kinematics-lib 或 "
                 "build_wheelleg_kinematics.ps1 -Force 重建库。"
             )
@@ -259,14 +326,36 @@ class KinematicsAdapter:
             ctypes.POINTER(_LegIKResult),
         ]
         self._lib.wheelleg_kinematics_inverse_leg.restype = ctypes.c_int
+        self._lib.wheelleg_kinematics_default_ik_continuity_config.argtypes = [
+            ctypes.POINTER(_IKConfig)
+        ]
+        self._lib.wheelleg_kinematics_default_ik_continuity_config.restype = ctypes.c_int
+        self._lib.wheelleg_kinematics_inverse_leg_with_continuity.argtypes = [
+            ctypes.POINTER(_Config), ctypes.c_uint32, ctypes.POINTER(_IKTarget),
+            ctypes.c_double, ctypes.c_double, ctypes.POINTER(_IKConfig),
+            ctypes.POINTER(_LegIKResult),
+        ]
+        self._lib.wheelleg_kinematics_inverse_leg_with_continuity.restype = ctypes.c_int
+        self._lib.wheelleg_kinematics_inverse_with_continuity.argtypes = [
+            ctypes.POINTER(_Config), ctypes.POINTER(_State),
+            ctypes.POINTER(_IKTarget), ctypes.POINTER(_IKConfig),
+            ctypes.POINTER(_InverseResult),
+        ]
+        self._lib.wheelleg_kinematics_inverse_with_continuity.restype = ctypes.c_int
         self._lib.wheelleg_kinematics_inverse.argtypes = [
             ctypes.POINTER(_Config), ctypes.POINTER(_State),
             ctypes.POINTER(_IKTarget), ctypes.POINTER(_IKConfig),
             ctypes.POINTER(_InverseResult),
         ]
         self._lib.wheelleg_kinematics_inverse.restype = ctypes.c_int
+        self._lib.wheelleg_kinematics_ik_abi_version.argtypes = []
+        self._lib.wheelleg_kinematics_ik_abi_version.restype = ctypes.c_uint32
         if int(self._lib.wheelleg_kinematics_abi_version()) != 2:
             raise KinematicsLibraryError("正运动学 ABI 版本不匹配，期望 2")
+        if int(self._lib.wheelleg_kinematics_ik_abi_version()) != IK_ABI_VERSION:
+            raise KinematicsLibraryError(
+                f"IK 扩展 ABI 版本不匹配，期望 {IK_ABI_VERSION}；请重新构建"
+            )
         self._config = _Config()
         if self._lib.wheelleg_kinematics_default_config(ctypes.byref(self._config)) != 0:
             raise KinematicsLibraryError("无法读取默认正运动学配置")
@@ -482,25 +571,43 @@ class KinematicsAdapter:
 
         参数：
             solver_config: 可选 dict，允许键 max_iterations、position_tolerance_m、
-                damping、max_step_rad；缺省键使用 C++ 默认值。
+                damping、max_step_rad、max_solution_delta_rad、branch_switch_allowed；
+                缺省键使用 C++ 默认值。
         返回：
             ctypes IK 配置结构体。
         异常：
-            ValueError: 传入未知配置键。
+            ValueError: 传入未知配置键，或整数参数类型/范围非法。
             KinematicsLibraryError: 默认 IK 配置读取失败。
         """
         config = _IKConfig()
-        if self._lib.wheelleg_kinematics_default_ik_config(ctypes.byref(config)) != 0:
+        if self._lib.wheelleg_kinematics_default_ik_continuity_config(
+            ctypes.byref(config)
+        ) != 0:
             raise KinematicsLibraryError("无法读取默认 IK 求解配置")
         if solver_config is not None:
             allowed = {
-                "max_iterations", "position_tolerance_m", "damping", "max_step_rad"
+                "max_iterations", "position_tolerance_m", "damping", "max_step_rad",
+                "max_solution_delta_rad", "branch_switch_allowed",
             }
             unknown = set(solver_config) - allowed
             if unknown:
                 raise ValueError(f"unknown IK solver config keys: {sorted(unknown)}")
             for key, value in solver_config.items():
-                setattr(config, key, int(value) if key == "max_iterations" else float(value))
+                if key == "max_iterations":
+                    config.max_iterations = _require_integer_in_range(
+                        value, 1, 10000, "max_iterations"
+                    )
+                elif key == "branch_switch_allowed":
+                    if isinstance(value, bool):
+                        config.branch_switch_allowed = int(value)
+                    elif isinstance(value, Integral) and int(value) in (0, 1):
+                        config.branch_switch_allowed = int(value)
+                    else:
+                        raise ValueError(
+                            "branch_switch_allowed must be bool or integer 0/1"
+                        )
+                else:
+                    setattr(config, key, float(value))
         return config
 
     def _decode_leg_ik_result(self, result: _LegIKResult) -> dict:
@@ -546,8 +653,8 @@ class KinematicsAdapter:
             target_position_m: 目标轮心位置，长度 3，单位 m，相对 base_link。
             reference_hip_angle_rad: 当前/上一次髋角，单位 rad，用于分支连续性。
             reference_knee_angle_rad: 当前/上一次膝角，单位 rad，用于分支连续性。
-            free_axes_mask: bit0/1/2=1 分别表示忽略目标 x/y/z；默认 0（三轴受约束）。
-            solver_config: 可选 IK 配置覆盖，缺省使用 C++ 默认值。
+            free_axes_mask: 整数0..6；bit0/1/2=1 分别忽略 x/y/z，默认0（三轴受约束）。
+            solver_config: 可选 IK 配置覆盖（含 max_solution_delta_rad、branch_switch_allowed），缺省用 C++ 默认值。
         返回：
             候选成功的单腿结果字典；status 为 WHEEL_LEG_IK_OK(0)。
         异常：
@@ -563,9 +670,7 @@ class KinematicsAdapter:
             float(reference_knee_angle_rad)
         ):
             raise ValueError("reference angles must be finite")
-        mask = int(free_axes_mask)
-        if mask < 0 or mask > 255:
-            raise ValueError("free_axes_mask must fit uint8")
+        mask = _validated_free_axes_mask(free_axes_mask)
         target = _IKTarget()
         target.position_m.x = float(target_array[0])
         target.position_m.y = float(target_array[1])
@@ -573,7 +678,7 @@ class KinematicsAdapter:
         target.free_axes_mask = mask
         solver = self._make_ik_config(solver_config)
         result = _LegIKResult()
-        status = self._lib.wheelleg_kinematics_inverse_leg(
+        status = self._lib.wheelleg_kinematics_inverse_leg_with_continuity(
             ctypes.byref(self._config), int(leg_index), ctypes.byref(target),
             float(reference_hip_angle_rad), float(reference_knee_angle_rad),
             ctypes.byref(solver), ctypes.byref(result),
@@ -595,9 +700,9 @@ class KinematicsAdapter:
         参数：
             target_positions_m: shape=(4,3) 的目标轮心位置，顺序 FL、FR、RL、RR，单位 m。
             reference_leg_angles_rad: 长度 8 的当前腿角，顺序与 FK 一致，单位 rad。
-            free_axes_mask: 单个整数（四腿共用）或长度 4 的序列；bit=1 的轴自由。
+            free_axes_mask: 0..6 的整数（四腿共用）或长度 4 的整数序列；逐元素校验后才进入 ctypes。
             state_age_s: 状态年龄，单位 s；默认 0，超时返回 stale_state。
-            solver_config: 可选 IK 配置覆盖，缺省使用 C++ 默认值。
+            solver_config: 可选 IK 配置覆盖（含连续性字段），缺省使用 C++ 默认值。
         返回：
             含 legs（四个结果字典）、max_position_error_m、total_iterations、
             status=0、status_name="ok" 的字典。
@@ -616,11 +721,7 @@ class KinematicsAdapter:
         age_s = float(state_age_s)
         if not math.isfinite(age_s) or age_s < 0.0:
             raise ValueError("state_age_s must be finite and non-negative")
-        masks = np.asarray(free_axes_mask, dtype=np.int64)
-        if masks.shape == ():
-            masks = np.full(4, int(masks), dtype=np.int64)
-        if masks.shape != (4,) or ((masks < 0) | (masks > 255)).any():
-            raise ValueError("free_axes_mask must be a uint8 scalar or length-4 sequence")
+        masks = _validated_free_axes_masks(free_axes_mask)
         state = self._state
         state.joint_count = 12
         state.valid = 1
@@ -634,10 +735,10 @@ class KinematicsAdapter:
             c_targets[leg].position_m.x = float(targets[leg, 0])
             c_targets[leg].position_m.y = float(targets[leg, 1])
             c_targets[leg].position_m.z = float(targets[leg, 2])
-            c_targets[leg].free_axes_mask = int(masks[leg])
+            c_targets[leg].free_axes_mask = masks[leg]
         solver = self._make_ik_config(solver_config)
         result = _InverseResult()
-        status = self._lib.wheelleg_kinematics_inverse(
+        status = self._lib.wheelleg_kinematics_inverse_with_continuity(
             ctypes.byref(self._config), ctypes.byref(state), c_targets,
             ctypes.byref(solver), ctypes.byref(result),
         )
