@@ -39,7 +39,9 @@
 
 微分运动学测试同时输出 `results/wheelleg_jacobian_report.json`：原生中心差分 `ε=1e-6 rad` 最大元素误差实测 `1.731e-10 m/rad`（门槛 `<1e-7`）；MuJoCo `mj_jacGeom` 机体系雅可比最大元素误差 `7.216e-16 m/rad`（门槛 `<1e-8`）；`mj_objectVelocity` 轮心相对速度最大误差 `1.998e-15 m/s`（门槛 `<1e-7`）。既有速度实验仍 10/10。
 
-工程验收回归还覆盖：文档不把被忽略的运行产物写成 Markdown 链接，缺少 MuJoCo 或 `results/` 时文档检查仍通过；新版 Python 适配器加载只含旧 v2 四个函数的模拟库时，必须抛出带缺失符号和重建提示的 `KinematicsLibraryError`。
+工程验收回归还覆盖：文档不把被忽略的运行产物写成 Markdown 链接，缺少 MuJoCo 或 `results/` 时文档检查仍通过；新版 Python 适配器加载缺少雅可比/轮心速度/微分或 IK 符号的旧 v2 模拟库时，必须抛出带缺失符号和重建提示的 `KinematicsLibraryError`。
+
+逆运动学回归：`tests/wheelleg_kinematics_test.py` 增加 1000 组随机 FK 目标 ×4 腿 =4000 次 IK 回代，输出 `results/wheelleg_ik_report.json`；C++ 原生测试覆盖理想二连杆解析 IK、双分支、奇异完全伸直、限位、不可达、NaN/过期、整机原子失败与 10000 次零堆分配。[wheelleg_ik_lift_test.py](wheelleg_ik_lift_test.py) 运行 FL X 固定、Z 每步 +1 mm 共 100 mm 的连续实验，输出 `results/wheelleg_ik_lift.csv`、`wheelleg_ik_lift_angles.svg`、`wheelleg_ik_lift_report.json`，并验收误差、Y 自然变化与无分支跳变。
 
 第二轮运动学审计回归覆盖：`forward_kinematics()` 对 `age_s=0.10 s` 接受、对 `0.100001 s/1.0 s/NaN/负数` 拒绝且不改输出；C ABI v2 的 `age_s/observation_timeout_s` 边界；`valid_robot_topology()` 拒绝交换 FL/FR 整组配置；每个异常用例从干净状态初始化，不再残留前一项的 Inf；Python 交叉验证在 C++ 或 MuJoCo 坐标/误差出现 NaN/Inf 时立即失败，并显式注入 NaN/Inf 参考坐标证明守卫有效。
 

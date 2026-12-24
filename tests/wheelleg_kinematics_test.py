@@ -18,7 +18,11 @@ try:
     import numpy as np
     from hal.sim.wheelleg import kinematics as kinematics_module
     from hal.sim.wheelleg.constants import WHEEL_JOINT_NAMES
-    from hal.sim.wheelleg.kinematics import KinematicsAdapter, KinematicsLibraryError
+    from hal.sim.wheelleg.kinematics import (
+        KinematicsAdapter,
+        KinematicsLibraryError,
+        KinematicsSolveError,
+    )
     from hal.sim.wheelleg.model import WheelLegModel
 except ImportError as exc:  # pragma: no cover - optional dependency path
     if os.environ.get("KAIRTOS_REQUIRE_SIM_DEPS") == "1":
@@ -415,30 +419,234 @@ def test_adapter_derivative_methods():
 
 
 def test_legacy_v2_library_detection():
-    """模拟只含旧 v2 四个函数的库，确认适配器给出明确 KinematicsLibraryError。"""
-    legacy_library = SimpleNamespace(
+    """模拟缺少雅可比或缺少 IK 符号的旧 v2 库，均须给出明确 KinematicsLibraryError。"""
+    base_symbols = dict(
         wheelleg_kinematics_abi_version=lambda: 2,
         wheelleg_kinematics_default_config=lambda *args: 0,
         wheelleg_kinematics_forward_leg=lambda *args: 0,
         wheelleg_kinematics_forward=lambda *args: 0,
     )
+    derivative_symbols = dict(
+        wheelleg_kinematics_leg_jacobian=lambda *args: 0,
+        wheelleg_kinematics_wheel_velocity=lambda *args: 0,
+        wheelleg_kinematics_differential=lambda *args: 0,
+    )
+    ik_symbols = (
+        "wheelleg_kinematics_default_ik_config",
+        "wheelleg_kinematics_inverse_leg",
+        "wheelleg_kinematics_inverse",
+    )
+    cases = (
+        ("pre-Jacobian", base_symbols,
+         tuple(derivative_symbols) + ik_symbols),
+        ("day4-without-IK", {**base_symbols, **derivative_symbols}, ik_symbols),
+    )
+    for label, symbols, expected_missing in cases:
+        legacy_library = SimpleNamespace(**symbols)
+        try:
+            with patch.object(
+                kinematics_module.ctypes, "CDLL", return_value=legacy_library
+            ):
+                KinematicsAdapter()
+        except KinematicsLibraryError as exc:
+            message = str(exc)
+            for missing_name in expected_missing:
+                check(missing_name in message,
+                      f"{label} 错误信息未列出缺失符号 {missing_name}: {message}")
+            check("旧版 v2" in message and "重建" in message,
+                  f"{label} 错误信息未提示重新编译: {message}")
+        else:
+            raise AssertionError(f"{label} 旧 v2 动态库必须被拒绝")
+    print(
+        "PASS Python adapter / old v2 libraries missing Jacobian or IK symbols "
+        "raise KinematicsLibraryError"
+    )
+
+
+def _expect_ik_error(action, expected_status, label):
+    """断言 IK 调用抛出带指定状态码的 KinematicsSolveError。
+
+    参数：
+        action: 无参数 callable，内部执行一次 IK 调用。
+        expected_status: 期望的 numeric IK 状态码。
+        label: 失败诊断标签。
+    """
     try:
-        with patch.object(kinematics_module.ctypes, "CDLL", return_value=legacy_library):
-            KinematicsAdapter()
-    except KinematicsLibraryError as exc:
-        message = str(exc)
-        for missing_name in (
-            "wheelleg_kinematics_leg_jacobian",
-            "wheelleg_kinematics_wheel_velocity",
-            "wheelleg_kinematics_differential",
-        ):
-            check(missing_name in message,
-                  f"旧库错误信息未列出缺失符号 {missing_name}: {message}")
-        check("旧版 v2" in message and "重建" in message,
-              f"旧库错误信息未提示重新编译: {message}")
+        action()
+    except KinematicsSolveError as exc:
+        check(exc.status == expected_status,
+              f"{label}: expected status {expected_status}, got {exc.status} ({exc})")
     else:
-        raise AssertionError("缺少三个新符号的旧 v2 动态库必须被拒绝")
-    print("PASS Python adapter / legacy v2 library missing Jacobian symbols gives KinematicsLibraryError")
+        raise AssertionError(f"{label}: expected KinematicsSolveError")
+
+
+def _expect_value_error(action, label):
+    """断言 Python 前置校验对非法输入抛出 ValueError。
+
+    参数：
+        action: 无参数 callable，内部执行一次非法输入调用。
+        label: 失败诊断标签。
+    """
+    try:
+        action()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"{label}: expected ValueError")
+
+
+def test_ik_mujoco_roundtrip():
+    """1000 组随机关节角 × 4 腿 = 4000 次 IK；目标来自已由 MuJoCo 验证的 FK。"""
+    rng = np.random.default_rng(20261226)
+    adapter = KinematicsAdapter()
+    lower = np.array([-2.58, -2.65] * 4, dtype=np.float64)
+    upper = np.array([2.58, 2.65] * 4, dtype=np.float64)
+    reference_hip = float(DEFAULT_ANGLES_RAD[0])
+    reference_knee = float(DEFAULT_ANGLES_RAD[1])
+    attempts = 0
+    successes = 0
+    limit_violations = 0
+    max_error_mm = 0.0
+    max_iterations = 0
+    total_iterations = 0
+    for _ in range(1000):
+        angles = rng.uniform(lower, upper)
+        targets = adapter.forward(angles)
+        for leg in range(4):
+            attempts += 1
+            try:
+                solution = adapter.inverse_leg_kinematics(
+                    leg, targets[leg], reference_hip, reference_knee
+                )
+            except KinematicsSolveError:
+                continue
+            successes += 1
+            hip = solution["hip_angle_rad"]
+            knee = solution["knee_angle_rad"]
+            if hip < lower[2 * leg] or hip > upper[2 * leg]:
+                limit_violations += 1
+            if knee < lower[2 * leg + 1] or knee > upper[2 * leg + 1]:
+                limit_violations += 1
+            roundtrip = adapter.forward_leg(leg, hip, knee)
+            error_mm = float(np.linalg.norm(roundtrip - targets[leg]) * 1000.0)
+            max_error_mm = max(max_error_mm, error_mm)
+            check(error_mm < MAX_ERROR_MM,
+                  f"IK FK roundtrip error {error_mm} mm >= {MAX_ERROR_MM} mm")
+            check(solution["status"] == 0 and solution["status_name"] == "ok",
+                  "IK success must report status ok")
+            check(solution["position_error_m"] <= 1e-6,
+                  "IK reported error must be within default tolerance")
+            check(np.allclose(
+                solution["achieved_position_m"], roundtrip, rtol=0.0, atol=1e-12
+            ), "IK achieved_position_m must equal independent FK roundtrip")
+            max_iterations = max(max_iterations, solution["iterations"])
+            total_iterations += solution["iterations"]
+    check(attempts == 4000, "must validate 4000 single-leg inverse solves")
+    check(successes == attempts, f"reachable IK success {successes}/{attempts} != 100%")
+    check(limit_violations == 0, "IK emitted joint-limit violations")
+    print(
+        f"PASS IK FK round-trip / 1000 random angle sets / {successes}/{attempts} solved / "
+        f"max_error={max_error_mm:.3e} mm (<0.1) / limit_violations={limit_violations} / "
+        f"max_iterations={max_iterations} / total_iterations={total_iterations}"
+    )
+    return {
+        "attempts": attempts,
+        "successes": successes,
+        "max_roundtrip_error_mm": max_error_mm,
+        "limit_violations": limit_violations,
+        "max_iterations": max_iterations,
+        "total_iterations": total_iterations,
+    }
+
+
+def test_ik_adapter_errors_and_whole_body():
+    """验证 IK 错误状态、整机聚合、过期状态、非法输入和大小写接口一致性。"""
+    adapter = KinematicsAdapter()
+    far_target = np.array([10.0, 0.0, 0.0])
+    _expect_ik_error(
+        lambda: adapter.inverse_leg_kinematics(0, far_target, 0.55, -1.125),
+        5, "target too far",
+    )
+    _expect_ik_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, far_target, 0.55, -1.125, free_axes_mask=7
+        ),
+        1, "all-free mask",
+    )
+    _expect_ik_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, far_target, 0.55, -1.125, solver_config={"max_iterations": 0}
+        ),
+        2, "zero max_iterations",
+    )
+    hard_target = adapter.forward_leg(0, 0.8, -1.4)
+    _expect_ik_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, hard_target, 0.55, -1.125,
+            solver_config={"max_iterations": 1, "position_tolerance_m": 1e-12},
+        ),
+        8, "iteration limit",
+    )
+    _expect_value_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, np.array([np.nan, 0.0, 0.0]), 0.55, -1.125
+        ),
+        "NaN target",
+    )
+    _expect_value_error(
+        lambda: adapter.inverse_leg_kinematics(4, hard_target, 0.55, -1.125),
+        "leg index out of range",
+    )
+    _expect_value_error(
+        lambda: adapter.inverse_leg_kinematics(
+            0, hard_target, 0.55, -1.125, solver_config={"unknown": 1}
+        ),
+        "unknown solver key",
+    )
+
+    default_targets = adapter.forward(DEFAULT_ANGLES_RAD)
+    whole = adapter.inverse_kinematics(default_targets, DEFAULT_ANGLES_RAD)
+    check(whole["status"] == 0 and whole["status_name"] == "ok",
+          "whole-body IK at default stance must succeed")
+    check(whole["max_position_error_m"] <= 1e-6, "whole-body max error within tolerance")
+    for leg in range(4):
+        single = adapter.inverse_leg_kinematics(
+            leg, default_targets[leg], DEFAULT_ANGLES_RAD[2 * leg],
+            DEFAULT_ANGLES_RAD[2 * leg + 1],
+        )
+        check(whole["legs"][leg]["hip_angle_rad"] == single["hip_angle_rad"] and
+              whole["legs"][leg]["knee_angle_rad"] == single["knee_angle_rad"],
+              "whole-body IK result must equal per-leg calls")
+    bad_targets = default_targets.copy()
+    bad_targets[2] = far_target
+    _expect_ik_error(
+        lambda: adapter.inverse_kinematics(bad_targets, DEFAULT_ANGLES_RAD),
+        5, "whole-body one failing leg",
+    )
+    _expect_ik_error(
+        lambda: adapter.inverse_kinematics(
+            default_targets, DEFAULT_ANGLES_RAD, state_age_s=0.100001
+        ),
+        4, "whole-body stale state",
+    )
+    _expect_ik_error(
+        lambda: adapter.inverse_kinematics(
+            default_targets, DEFAULT_ANGLES_RAD, free_axes_mask=[0, 0, 7, 0]
+        ),
+        1, "whole-body all-free leg",
+    )
+    _expect_value_error(
+        lambda: adapter.inverse_kinematics(default_targets[:3], DEFAULT_ANGLES_RAD),
+        "whole-body wrong target shape",
+    )
+    _expect_value_error(
+        lambda: adapter.inverse_kinematics(default_targets, DEFAULT_ANGLES_RAD[:7]),
+        "whole-body wrong reference shape",
+    )
+    check(adapter.inverse_kinematics(
+        default_targets, DEFAULT_ANGLES_RAD
+    )["status"] == 0, "adapter remains usable after failed IK calls")
+    print("PASS Python IK / explicit failure statuses, whole-body atomic errors, invalid input guards")
 
 
 def test_invalid_kinematics_inputs():
@@ -542,7 +750,7 @@ def test_invalid_kinematics_inputs():
 
 
 def main():
-    """运行默认站姿、1000 组 FK/Jacobian/速度交叉验证、非法输入并写两份报告。"""
+    """运行 FK/Jacobian/IK 交叉验证与异常测试，并写三份运行报告。"""
     default_result, default_error = test_default_stance()
     (
         max_error_mm,
@@ -552,6 +760,8 @@ def main():
     ) = test_random_mujoco_cross_validation()
     test_adapter_derivative_methods()
     test_legacy_v2_library_detection()
+    ik_metrics = test_ik_mujoco_roundtrip()
+    test_ik_adapter_errors_and_whole_body()
     test_invalid_kinematics_inputs()
     report = {
         "schema": 1,
@@ -603,7 +813,33 @@ def main():
         encoding="utf-8",
     )
     print(f"jacobian_report={jacobian_report_path}")
-    print("PASS wheelleg 12-DOF forward and differential kinematics against MuJoCo")
+    ik_report = {
+        "schema": 1,
+        "seed": 20261226,
+        "random_configurations": RANDOM_CONFIGURATIONS,
+        "single_leg_ik_validations": ik_metrics["attempts"],
+        "reachable_successes": ik_metrics["successes"],
+        "success_rate": ik_metrics["successes"] / ik_metrics["attempts"],
+        "target_source": "C++ FK of 1000 random legal joint sets; C++ FK independently validated against MuJoCo",
+        "tolerance_mm": MAX_ERROR_MM,
+        "max_roundtrip_error_mm": ik_metrics["max_roundtrip_error_mm"],
+        "joint_limit_violations": ik_metrics["limit_violations"],
+        "max_iterations_observed": ik_metrics["max_iterations"],
+        "total_iterations": ik_metrics["total_iterations"],
+        "invalid_input_rejection": "passed by test_ik_adapter_errors_and_whole_body",
+        "zero_allocation": "verified by C++ native wheelleg_kinematics_test",
+        "passed": (
+            ik_metrics["successes"] == ik_metrics["attempts"]
+            and ik_metrics["limit_violations"] == 0
+            and ik_metrics["max_roundtrip_error_mm"] < MAX_ERROR_MM
+        ),
+    }
+    ik_report_path = results_dir / "wheelleg_ik_report.json"
+    ik_report_path.write_text(
+        json.dumps(ik_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    print(f"ik_report={ik_report_path}")
+    print("PASS wheelleg 12-DOF forward, differential and inverse kinematics")
 
 
 if __name__ == "__main__":

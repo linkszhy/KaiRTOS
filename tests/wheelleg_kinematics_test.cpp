@@ -4,6 +4,7 @@
 #include "controllers/wheelleg/robot_config.hpp"
 #include "controllers/wheelleg/robot_topology.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -17,9 +18,15 @@
 namespace {
 
 using kairtos::wheelleg::DifferentialKinematicsResult;
+using kairtos::wheelleg::IKStatus;
+using kairtos::wheelleg::IKSolverConfig;
+using kairtos::wheelleg::InverseKinematicsResult;
+using kairtos::wheelleg::JointLimits;
 using kairtos::wheelleg::KinematicsResult;
 using kairtos::wheelleg::LegGeometry;
 using kairtos::wheelleg::LegJacobian;
+using kairtos::wheelleg::LegIKResult;
+using kairtos::wheelleg::LegIKTarget;
 using kairtos::wheelleg::RobotConfig;
 using kairtos::wheelleg::RobotState;
 using kairtos::wheelleg::WheelPosition;
@@ -149,6 +156,59 @@ bool same_differential_result(
         }
     }
     return true;
+}
+
+/// @brief 构造理想平面二连杆几何（无安装偏置、L1=0.25 m、L2=0.20 m）。
+/// @return 用于解析 IK 测试的 LegGeometry。
+LegGeometry ideal_leg_geometry() {
+    LegGeometry geometry{};
+    geometry.hip_to_knee = {0.0, 0.0, -0.25};
+    geometry.knee_to_wheel = {0.0, 0.0, -0.20};
+    return geometry;
+}
+
+/// @brief 构造带明显标记值的单腿 IK 结果哨兵，验证失败不改输出。
+/// @return hip/knee/位置/误差/迭代/状态均被标记的结果。
+LegIKResult sentinel_leg_ik_result() {
+    LegIKResult result{};
+    result.hip_angle_rad = 11.0;
+    result.knee_angle_rad = -22.0;
+    result.achieved_position_m = {33.0, 44.0, 55.0};
+    result.position_error_m = 0.66;
+    result.iterations = 77U;
+    result.status = IKStatus::not_converged;
+    return result;
+}
+
+/// @brief 比较单腿 IK 结果全部字段是否与哨兵完全一致。
+/// @param left 实际结果。
+/// @param right 预期未修改结果。
+/// @return 六个字段全部精确相等返回 true。
+bool same_leg_ik_result(const LegIKResult& left, const LegIKResult& right) {
+    return left.hip_angle_rad == right.hip_angle_rad &&
+        left.knee_angle_rad == right.knee_angle_rad &&
+        left.achieved_position_m.x == right.achieved_position_m.x &&
+        left.achieved_position_m.y == right.achieved_position_m.y &&
+        left.achieved_position_m.z == right.achieved_position_m.z &&
+        left.position_error_m == right.position_error_m &&
+        left.iterations == right.iterations &&
+        left.status == right.status;
+}
+
+/// @brief 判断两个三维轮心位置误差是否不超过指定容差。
+/// @param left 左位置，单位 m。
+/// @param right 右位置，单位 m。
+/// @param tolerance 欧氏距离容差，单位 m。
+/// @return 距离不超过 tolerance 返回 true。
+bool positions_close(
+    const WheelPosition& left,
+    const WheelPosition& right,
+    double tolerance
+) {
+    const double dx = left.x - right.x;
+    const double dy = left.y - right.y;
+    const double dz = left.z - right.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz) <= tolerance;
 }
 
 /// @brief 验证四条腿的非对称几何都被保存在 RobotConfig 中。
@@ -767,6 +827,495 @@ void test_c_abi() {
           "C ABI differential null config rejected");
 }
 
+/// @brief 验证理想二连杆 IK 的余弦定理公式、双分支与参考姿态分支选择。
+void test_ik_analytic_and_branches() {
+    const LegGeometry geometry = ideal_leg_geometry();
+    const JointLimits hip_limits{-3.14, 3.14};
+    const JointLimits knee_limits{-3.14, 3.14};
+    const IKSolverConfig solver{};
+    const double expected_hip = 0.3;
+    const double expected_knee = -0.4;
+    WheelPosition target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              geometry, expected_hip, expected_knee, target),
+          "ideal IK target generation");
+    const double radius_squared = target.x * target.x + target.z * target.z;
+    const double cosine_knee =
+        (radius_squared - 0.25 * 0.25 - 0.20 * 0.20) / (2.0 * 0.25 * 0.20);
+    check(close(cosine_knee, std::cos(expected_knee), 1e-12),
+          "cosine law q2 matches FK target");
+    const double alpha = std::acos(std::clamp(cosine_knee, -1.0, 1.0));
+    double branch_hip[2] = {0.0, 0.0};
+    double branch_knee[2] = {alpha, -alpha};
+    for (std::size_t branch = 0; branch < 2; ++branch) {
+        const double q2 = branch_knee[branch];
+        branch_hip[branch] = std::atan2(-target.x, -target.z) -
+            std::atan2(0.20 * std::sin(q2), 0.25 + 0.20 * std::cos(q2));
+        WheelPosition reproduced{};
+        check(kairtos::wheelleg::forward_leg_kinematics(
+                  geometry, branch_hip[branch], q2, reproduced),
+              "ideal analytic IK branch must FK");
+        check(positions_close(reproduced, target, 1e-12),
+              "ideal analytic q1/q2 returns the same target for both branches");
+    }
+    check(close(branch_hip[1], expected_hip, 1e-12) &&
+          close(branch_knee[1], expected_knee, 1e-12),
+          "negative-knee analytic branch recovers original FK angles");
+
+    LegIKResult result = sentinel_leg_ik_result();
+    IKStatus status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits,
+        LegIKTarget{target, 0U}, expected_hip + 0.04, expected_knee - 0.03,
+        solver, result);
+    check(status == IKStatus::ok && result.status == IKStatus::ok,
+          "IK near negative-knee reference should solve");
+    check(close(result.hip_angle_rad, branch_hip[1], 1e-3) &&
+          close(result.knee_angle_rad, branch_knee[1], 1e-3),
+          "IK should prefer the branch nearest the negative-knee reference");
+    check(result.position_error_m < solver.position_tolerance_m,
+          "negative branch IK satisfies position tolerance");
+
+    result = sentinel_leg_ik_result();
+    status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits,
+        LegIKTarget{target, 0U}, branch_hip[0] + 0.04, branch_knee[0] + 0.03,
+        solver, result);
+    check(status == IKStatus::ok,
+          "IK near positive-knee reference should solve");
+    check(close(result.knee_angle_rad, branch_knee[0], 1e-3) &&
+          close(result.hip_angle_rad, branch_hip[0], 1e-3),
+          "IK should prefer the branch nearest the positive-knee reference");
+    check(positions_close(result.achieved_position_m, target, 1e-8),
+          "positive branch FK round-trip reaches original target");
+
+    // 完全伸直 q2=0 是奇异边界，仍需有限收敛而不能发散。
+    WheelPosition extended_target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              geometry, 0.4, 0.0, extended_target),
+          "fully extended target generation");
+    result = sentinel_leg_ik_result();
+    status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits,
+        LegIKTarget{extended_target, 0U}, 0.2, -0.3, solver, result);
+    check(status == IKStatus::ok, "fully extended reachable post should solve");
+    check(std::isfinite(result.hip_angle_rad) && std::isfinite(result.knee_angle_rad) &&
+          std::isfinite(result.position_error_m),
+          "fully extended solution has no NaN/Inf");
+    check(result.position_error_m <= solver.position_tolerance_m,
+          "fully extended solution meets tolerance");
+}
+
+/// @brief 验证 IK 对越远/内不可达/非法输入/关节限位/迭代上限/失败输出保护的处理。
+void test_ik_rejections() {
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const LegGeometry geometry = config.leg_geometry[0];
+    const JointLimits hip_limits{
+        config.joints[0].lower_rad, config.joints[0].upper_rad};
+    const JointLimits knee_limits{
+        config.joints[1].lower_rad, config.joints[1].upper_rad};
+    const IKSolverConfig solver{};
+    const LegIKResult result_sentinel = sentinel_leg_ik_result();
+    LegIKResult result = result_sentinel;
+    WheelPosition default_target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              geometry, config.default_joint_positions_rad[0],
+              config.default_joint_positions_rad[1], default_target),
+          "default target for IK rejection tests");
+    const double l1 = std::sqrt(
+        geometry.hip_to_knee.x * geometry.hip_to_knee.x +
+        geometry.hip_to_knee.y * geometry.hip_to_knee.y +
+        geometry.hip_to_knee.z * geometry.hip_to_knee.z);
+    const double l2x = geometry.knee_to_wheel.x + geometry.wheel_to_center.x;
+    const double l2y = geometry.knee_to_wheel.y + geometry.wheel_to_center.y;
+    const double l2z = geometry.knee_to_wheel.z + geometry.wheel_to_center.z;
+    const double l2 = std::sqrt(l2x * l2x + l2y * l2y + l2z * l2z);
+    const WheelPosition hip_origin{
+        geometry.base_to_abduction.x + geometry.abduction_to_hip.x,
+        geometry.base_to_abduction.y + geometry.abduction_to_hip.y,
+        geometry.base_to_abduction.z + geometry.abduction_to_hip.z,
+    };
+    const WheelPosition too_far{
+        hip_origin.x, hip_origin.y, hip_origin.z - (l1 + l2 + 0.01)};
+    result = result_sentinel;
+    IKStatus status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits, LegIKTarget{too_far, 0U},
+        0.0, 0.0, solver, result);
+    check(status == IKStatus::target_too_far,
+          "target beyond maximum reach is rejected as target_too_far");
+    check(same_leg_ik_result(result, result_sentinel),
+          "target_too_far leaves output unchanged");
+
+    result = result_sentinel;
+    status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits, LegIKTarget{hip_origin, 0U},
+        0.0, 0.0, solver, result);
+    check(status == IKStatus::unreachable,
+          "target inside inner radial workspace bound is rejected");
+    check(same_leg_ik_result(result, result_sentinel),
+          "unreachable leaves output unchanged");
+
+    WheelPosition nan_target = default_target;
+    nan_target.x = std::numeric_limits<double>::quiet_NaN();
+    result = result_sentinel;
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, hip_limits, knee_limits, LegIKTarget{nan_target, 0U},
+              0.0, 0.0, solver, result) == IKStatus::invalid_argument,
+          "NaN target rejected");
+    check(same_leg_ik_result(result, result_sentinel), "NaN target keeps output unchanged");
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, hip_limits, knee_limits, LegIKTarget{default_target, 7U},
+              0.0, 0.0, solver, result) == IKStatus::invalid_argument,
+          "all-free target mask rejected");
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, hip_limits, knee_limits, LegIKTarget{default_target, 8U},
+              0.0, 0.0, solver, result) == IKStatus::invalid_argument,
+          "unknown free-axis mask bits rejected");
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, hip_limits, knee_limits, LegIKTarget{default_target, 0U},
+              std::numeric_limits<double>::quiet_NaN(), 0.0, solver, result) ==
+              IKStatus::invalid_argument,
+          "NaN reference angle rejected");
+    IKSolverConfig zero_iterations = solver;
+    zero_iterations.max_iterations = 0U;
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, hip_limits, knee_limits, LegIKTarget{default_target, 0U},
+              0.0, 0.0, zero_iterations, result) == IKStatus::invalid_config,
+          "zero iteration limit rejected as invalid_config");
+    LegGeometry bad_geometry = geometry;
+    bad_geometry.hip_rotation = {0.0, 0.0, 0.0, 0.0};
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              bad_geometry, hip_limits, knee_limits, LegIKTarget{default_target, 0U},
+              0.0, 0.0, solver, result) == IKStatus::invalid_config,
+          "zero-quaternion geometry rejected by IK");
+    const JointLimits reversed_limits{1.0, -1.0};
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              geometry, reversed_limits, knee_limits, LegIKTarget{default_target, 0U},
+              0.0, 0.0, solver, result) == IKStatus::invalid_config,
+          "reversed joint limits rejected");
+    check(same_leg_ik_result(result, result_sentinel),
+          "invalid input/config failures keep output unchanged");
+
+    const LegGeometry ideal = ideal_leg_geometry();
+    WheelPosition folded_target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              ideal, 0.4, -1.2, folded_target),
+          "limited target generation");
+    const JointLimits limited_hip{-2.0, 2.0};
+    const JointLimits limited_knee{-0.5, 0.5};
+    result = result_sentinel;
+    status = kairtos::wheelleg::inverse_leg_kinematics(
+        ideal, limited_hip, limited_knee, LegIKTarget{folded_target, 0U},
+        0.0, 0.0, solver, result);
+    check(status == IKStatus::joint_limit,
+          "target requiring out-of-limit knee returns joint_limit");
+    check(same_leg_ik_result(result, result_sentinel),
+          "joint-limit failure outputs no out-of-limit angles");
+
+    WheelPosition roundtrip_target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              geometry, 0.8, -1.4, roundtrip_target),
+          "non-convergence test target generation");
+    IKSolverConfig tight_solver{};
+    tight_solver.max_iterations = 1U;
+    tight_solver.position_tolerance_m = 1e-12;
+    result = result_sentinel;
+    status = kairtos::wheelleg::inverse_leg_kinematics(
+        geometry, hip_limits, knee_limits, LegIKTarget{roundtrip_target, 0U},
+        config.default_joint_positions_rad[0],
+        config.default_joint_positions_rad[1], tight_solver, result);
+    check(status == IKStatus::not_converged,
+          "max-iteration exhaustion returns explicit not_converged");
+    check(same_leg_ik_result(result, result_sentinel),
+          "not_converged leaves output unchanged");
+}
+
+/// @brief 1000 组随机关节角 × 4 腿的 FK→IK→FK 回代验收：
+/// 校验 4000 次成功率、位置误差、零越限输出，不要求 q'==q。
+void test_ik_random_roundtrip() {
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const IKSolverConfig solver{};
+    std::mt19937_64 generator(20261225ULL);
+    std::uniform_real_distribution<double> hip_distribution(-2.58, 2.58);
+    std::uniform_real_distribution<double> knee_distribution(-2.65, 2.65);
+    const double reference_hip = config.default_joint_positions_rad[0];
+    const double reference_knee = config.default_joint_positions_rad[1];
+    std::size_t attempts = 0;
+    std::size_t successes = 0;
+    std::size_t limit_violations = 0;
+    double max_roundtrip_error = 0.0;
+    std::uint32_t max_iterations = 0;
+    for (std::size_t case_index = 0; case_index < 1000; ++case_index) {
+        for (std::size_t leg = 0; leg < 4; ++leg) {
+            const double hip = hip_distribution(generator);
+            const double knee = knee_distribution(generator);
+            WheelPosition target{};
+            check(kairtos::wheelleg::forward_leg_kinematics(
+                      config.leg_geometry[leg], hip, knee, target),
+                  "random roundtrip target FK must solve");
+            const JointLimits hip_limits{
+                config.joints[2 * leg].lower_rad,
+                config.joints[2 * leg].upper_rad};
+            const JointLimits knee_limits{
+                config.joints[2 * leg + 1].lower_rad,
+                config.joints[2 * leg + 1].upper_rad};
+            LegIKResult result{};
+            ++attempts;
+            const IKStatus status = kairtos::wheelleg::inverse_leg_kinematics(
+                config.leg_geometry[leg], hip_limits, knee_limits,
+                LegIKTarget{target, 0U}, reference_hip, reference_knee,
+                solver, result);
+            if (status != IKStatus::ok) {
+                continue;
+            }
+            ++successes;
+            if (result.hip_angle_rad < hip_limits.lower_rad ||
+                result.hip_angle_rad > hip_limits.upper_rad ||
+                result.knee_angle_rad < knee_limits.lower_rad ||
+                result.knee_angle_rad > knee_limits.upper_rad) {
+                ++limit_violations;
+            }
+            WheelPosition roundtrip{};
+            const bool fk_ok = kairtos::wheelleg::forward_leg_kinematics(
+                config.leg_geometry[leg], result.hip_angle_rad,
+                result.knee_angle_rad, roundtrip);
+            check(fk_ok, "IK result must pass FK roundtrip");
+            const double error =
+                std::sqrt(
+                    (roundtrip.x - target.x) * (roundtrip.x - target.x) +
+                    (roundtrip.y - target.y) * (roundtrip.y - target.y) +
+                    (roundtrip.z - target.z) * (roundtrip.z - target.z));
+            if (error > max_roundtrip_error) {
+                max_roundtrip_error = error;
+            }
+            if (result.iterations > max_iterations) {
+                max_iterations = result.iterations;
+            }
+            check(error < 0.1e-3,
+                  "FK roundtrip maximum wheel-center error must be <0.1 mm");
+            check(result.position_error_m <= solver.position_tolerance_m,
+                  "IK reported error must meet tolerance");
+            check(positions_close(result.achieved_position_m, roundtrip, 1e-12),
+                  "IK achieved_position matches independent FK roundtrip");
+        }
+    }
+    check(attempts == 4000, "must validate 4000 single-leg inverse solves");
+    check(successes == attempts, "100% of reachable FK-generated targets must solve");
+    check(limit_violations == 0, "IK must never output joint-limit violations");
+    check(max_roundtrip_error < 0.1e-3,
+          "max wheel-center roundtrip error must be <0.1 mm");
+    std::printf(
+        "PASS IK random FK round-trip / 1000 angle sets / %zu legs / "
+        "success=%zu/%zu / max_error=%.3e mm (<0.1) / limit_violations=%zu / "
+        "max_iterations=%u\n",
+        successes, successes, attempts, max_roundtrip_error * 1000.0,
+        limit_violations, static_cast<unsigned>(max_iterations));
+}
+
+/// @brief 验证四腿整机 IK 成功聚合、单腿一致、失败不更新整机结果、过期和16-DOF。
+void test_ik_whole_body() {
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    RobotState state = make_default_state(config);
+    const IKSolverConfig solver{};
+    const double leg_angles[8] = {
+        0.8, -1.4, 0.9, -1.5, 0.7, -1.3, 0.85, -1.45};
+    std::array<LegIKTarget, 4> targets{};
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(kairtos::wheelleg::forward_leg_kinematics(
+                  config.leg_geometry[leg], leg_angles[2 * leg],
+                  leg_angles[2 * leg + 1], targets[leg].position_m),
+              "whole-body IK target generation");
+    }
+    InverseKinematicsResult result{};
+    IKStatus status = kairtos::wheelleg::inverse_kinematics(
+        state, config, targets, solver, result);
+    check(status == IKStatus::ok, "whole-body IK should solve all four legs");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(result.legs[leg].status == IKStatus::ok,
+              "each whole-body leg result has ok status");
+        WheelPosition actual{};
+        check(kairtos::wheelleg::forward_leg_kinematics(
+                  config.leg_geometry[leg], result.legs[leg].hip_angle_rad,
+                  result.legs[leg].knee_angle_rad, actual),
+              "whole-body result passes FK");
+        check(positions_close(actual, targets[leg].position_m, 1e-4),
+              "whole-body each leg reaches target <0.1 mm");
+        LegIKResult single{};
+        check(kairtos::wheelleg::inverse_leg_kinematics(
+                  config.leg_geometry[leg],
+                  {config.joints[2 * leg].lower_rad, config.joints[2 * leg].upper_rad},
+                  {config.joints[2 * leg + 1].lower_rad,
+                   config.joints[2 * leg + 1].upper_rad},
+                  targets[leg], state.joint_positions_rad[2 * leg],
+                  state.joint_positions_rad[2 * leg + 1], solver, single) ==
+                  IKStatus::ok,
+              "single-leg IK agrees with whole-body success");
+        check(close(single.hip_angle_rad, result.legs[leg].hip_angle_rad) &&
+              close(single.knee_angle_rad, result.legs[leg].knee_angle_rad),
+              "whole-body IK equals per-leg inverse result");
+    }
+
+    InverseKinematicsResult guarded{};
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        guarded.legs[leg] = sentinel_leg_ik_result();
+    }
+    const InverseKinematicsResult sentinel = guarded;
+    std::array<LegIKTarget, 4> bad_targets = targets;
+    bad_targets[2].position_m.x += 10.0;
+    status = kairtos::wheelleg::inverse_kinematics(
+        state, config, bad_targets, solver, guarded);
+    check(status == IKStatus::target_too_far,
+          "one too-far leg makes whole-body IK fail");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(same_leg_ik_result(guarded.legs[leg], sentinel.legs[leg]),
+              "whole-body failure leaves all four original legs unchanged");
+    }
+    bad_targets = targets;
+    bad_targets[1].free_axes_mask = 7U;
+    check(kairtos::wheelleg::inverse_kinematics(
+              state, config, bad_targets, solver, guarded) ==
+              IKStatus::invalid_argument,
+          "whole-body invalid target rejected");
+    state.age_s = 0.100001;
+    check(kairtos::wheelleg::inverse_kinematics(
+              state, config, targets, solver, guarded) == IKStatus::stale_state,
+          "whole-body expired state returns stale_state");
+    state.valid = false;
+    check(kairtos::wheelleg::inverse_kinematics(
+              state, config, targets, solver, guarded) == IKStatus::invalid_state,
+          "whole-body invalid state returns invalid_state");
+    RobotConfig config16 = kairtos::wheelleg::make_wheelleg_16dof_config();
+    RobotState state16{};
+    state16.valid = true;
+    state16.joint_count = 16;
+    check(kairtos::wheelleg::inverse_kinematics(
+              state16, config16, targets, solver, guarded) == IKStatus::invalid_config,
+          "whole-body IK rejects 16-DOF topology");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(same_leg_ik_result(guarded.legs[leg], sentinel.legs[leg]),
+              "all failed whole-body calls keep result unchanged");
+    }
+    check(std::strcmp(kairtos::wheelleg::ik_status_name(IKStatus::ok), "ok") == 0 &&
+          std::strcmp(kairtos::wheelleg::ik_status_name(
+                          static_cast<IKStatus>(99)), "unknown") == 0,
+          "IK status name helper");
+}
+
+/// @brief 验证 IK 的 C ABI 默认配置、单腿/整机结果、非零失败状态与输出保护。
+void test_ik_c_abi() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    WheelLegKinematicsConfig c_config{};
+    check(wheelleg_kinematics_default_config(&c_config) == 0, "C ABI config for IK");
+    WheelLegKinematicsIKSolverConfig c_solver{};
+    check(wheelleg_kinematics_default_ik_config(&c_solver) == 0,
+          "C ABI default IK config");
+    check(wheelleg_kinematics_default_ik_config(nullptr) != 0,
+          "C ABI default IK config null rejected");
+    check(c_solver.max_iterations == 64U && close(c_solver.position_tolerance_m, 1e-6) &&
+          close(c_solver.damping, 1e-4) && close(c_solver.max_step_rad, 0.3),
+          "C ABI default IK config values");
+
+    RobotState cpp_state = make_default_state(robot);
+    WheelPosition target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              robot.leg_geometry[0], 0.8, -1.4, target),
+          "C ABI IK target generation");
+    WheelLegKinematicsLegIKTarget c_target{};
+    c_target.position_m = {target.x, target.y, target.z};
+    c_target.free_axes_mask = 0U;
+    LegIKResult cpp_single{};
+    check(kairtos::wheelleg::inverse_leg_kinematics(
+              robot.leg_geometry[0],
+              {robot.joints[0].lower_rad, robot.joints[0].upper_rad},
+              {robot.joints[1].lower_rad, robot.joints[1].upper_rad},
+              LegIKTarget{target, 0U},
+              cpp_state.joint_positions_rad[0], cpp_state.joint_positions_rad[1],
+              IKSolverConfig{}, cpp_single) == IKStatus::ok,
+          "C++ IK reference for C ABI");
+    WheelLegKinematicsLegIKResult c_single{};
+    check(wheelleg_kinematics_inverse_leg(
+              &c_config, 0U, &c_target,
+              cpp_state.joint_positions_rad[0], cpp_state.joint_positions_rad[1],
+              &c_solver, &c_single) == WHEEL_LEG_IK_OK,
+          "C ABI single-leg IK success");
+    check(close(c_single.hip_angle_rad, cpp_single.hip_angle_rad) &&
+          close(c_single.knee_angle_rad, cpp_single.knee_angle_rad) &&
+          close(c_single.position_error_m, cpp_single.position_error_m) &&
+          c_single.iterations == cpp_single.iterations && c_single.status == 0,
+          "C ABI single-leg IK equals C++");
+
+    WheelLegKinematicsState c_state{};
+    c_state.joint_count = 12;
+    c_state.valid = 1;
+    for (std::size_t i = 0; i < 12; ++i) {
+        c_state.joint_positions_rad[i] = cpp_state.joint_positions_rad[i];
+    }
+    std::array<LegIKTarget, 4> cpp_targets{};
+    WheelLegKinematicsLegIKTarget c_targets[4]{};
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(kairtos::wheelleg::forward_leg_kinematics(
+                  robot.leg_geometry[leg], 0.8 + 0.02 * leg,
+                  -1.4 - 0.02 * leg, cpp_targets[leg].position_m),
+              "C ABI whole-body target generation");
+        c_targets[leg].position_m = {
+            cpp_targets[leg].position_m.x, cpp_targets[leg].position_m.y,
+            cpp_targets[leg].position_m.z};
+    }
+    InverseKinematicsResult cpp_whole{};
+    check(kairtos::wheelleg::inverse_kinematics(
+              cpp_state, robot, cpp_targets, IKSolverConfig{}, cpp_whole) ==
+              IKStatus::ok,
+          "C++ whole-body IK reference");
+    WheelLegKinematicsInverseResult c_whole{};
+    check(wheelleg_kinematics_inverse(
+              &c_config, &c_state, c_targets, &c_solver, &c_whole) ==
+              WHEEL_LEG_IK_OK,
+          "C ABI whole-body IK success");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(close(c_whole.legs[leg].hip_angle_rad,
+                    cpp_whole.legs[leg].hip_angle_rad) &&
+              close(c_whole.legs[leg].knee_angle_rad,
+                    cpp_whole.legs[leg].knee_angle_rad) &&
+              close(c_whole.legs[leg].position_error_m,
+                    cpp_whole.legs[leg].position_error_m),
+              "C ABI whole-body IK equals C++");
+    }
+    WheelLegKinematicsLegIKResult guarded_single{};
+    guarded_single.hip_angle_rad = 12.0;
+    guarded_single.status = 123;
+    WheelLegKinematicsLegIKTarget far_target = c_target;
+    far_target.position_m.x = 10.0;
+    check(wheelleg_kinematics_inverse_leg(
+              &c_config, 0U, &far_target, 0.0, 0.0, &c_solver, &guarded_single) ==
+              WHEEL_LEG_IK_TARGET_TOO_FAR,
+          "C ABI single IK returns explicit too-far status");
+    check(guarded_single.hip_angle_rad == 12.0 && guarded_single.status == 123,
+          "C ABI single IK failure leaves result unchanged");
+    WheelLegKinematicsInverseResult guarded_whole{};
+    guarded_whole.legs[0].hip_angle_rad = 99.0;
+    guarded_whole.legs[0].status = 456;
+    WheelLegKinematicsLegIKTarget bad_c_targets[4]{};
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        bad_c_targets[leg] = c_targets[leg];
+    }
+    bad_c_targets[2].position_m.x = 10.0;
+    check(wheelleg_kinematics_inverse(
+              &c_config, &c_state, bad_c_targets, &c_solver, &guarded_whole) ==
+              WHEEL_LEG_IK_TARGET_TOO_FAR,
+          "C ABI whole-body IK reports failing leg status");
+    check(guarded_whole.legs[0].hip_angle_rad == 99.0 &&
+          guarded_whole.legs[0].status == 456,
+          "C ABI whole-body IK failure leaves result unchanged");
+    c_state.age_s = 0.100001;
+    check(wheelleg_kinematics_inverse(
+              &c_config, &c_state, c_targets, &c_solver, &guarded_whole) ==
+              WHEEL_LEG_IK_STALE_STATE,
+          "C ABI whole-body IK rejects expired state");
+    check(wheelleg_kinematics_inverse_leg(
+              nullptr, 0U, &c_target, 0.0, 0.0, &c_solver, &c_single) ==
+              WHEEL_LEG_IK_INVALID_ARGUMENT,
+          "C ABI IK null config rejected");
+}
+
 /// @brief 统计实时正运动学调用期间的全局 new 次数，确认栈上计算无堆分配。
 void test_zero_allocation() {
     const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
@@ -832,6 +1381,51 @@ void test_zero_allocation() {
     count_allocations = false;
     check(allocation_count == 0,
           "C ABI differential kinematics allocated heap memory");
+
+    LegIKTarget allocation_target{};
+    check(kairtos::wheelleg::forward_leg_kinematics(
+              config.leg_geometry[0], 0.8, -1.4, allocation_target.position_m),
+          "zero-allocation IK target generation");
+    const JointLimits allocation_hip_limits{
+        config.joints[0].lower_rad, config.joints[0].upper_rad};
+    const JointLimits allocation_knee_limits{
+        config.joints[1].lower_rad, config.joints[1].upper_rad};
+    LegIKResult allocation_ik_result{};
+    allocation_count = 0;
+    count_allocations = true;
+    IKStatus allocation_ik_status = IKStatus::numeric_error;
+    for (int i = 0; i < 10000; ++i) {
+        allocation_ik_status = kairtos::wheelleg::inverse_leg_kinematics(
+            config.leg_geometry[0], allocation_hip_limits, allocation_knee_limits,
+            allocation_target, config.default_joint_positions_rad[0],
+            config.default_joint_positions_rad[1], IKSolverConfig{},
+            allocation_ik_result);
+    }
+    count_allocations = false;
+    check(allocation_count == 0, "inverse_leg_kinematics allocated heap memory");
+    check(allocation_ik_status == IKStatus::ok,
+          "zero-allocation IK sample should converge");
+
+    WheelLegKinematicsLegIKTarget c_ik_target{};
+    c_ik_target.position_m = {
+        allocation_target.position_m.x, allocation_target.position_m.y,
+        allocation_target.position_m.z};
+    WheelLegKinematicsIKSolverConfig c_ik_solver{};
+    check(wheelleg_kinematics_default_ik_config(&c_ik_solver) == 0,
+          "C ABI default solver for zero-allocation IK");
+    WheelLegKinematicsLegIKResult c_ik_result{};
+    allocation_count = 0;
+    count_allocations = true;
+    for (int i = 0; i < 1000; ++i) {
+        wheelleg_kinematics_inverse_leg(
+            &c_config, 0U, &c_ik_target,
+            config.default_joint_positions_rad[0],
+            config.default_joint_positions_rad[1],
+            &c_ik_solver, &c_ik_result);
+    }
+    count_allocations = false;
+    check(allocation_count == 0,
+          "C ABI inverse_leg_kinematics allocated heap memory");
 }
 
 }  // namespace
@@ -873,6 +1467,11 @@ int main() {
     test_central_difference();
     test_velocity_relations();
     test_jacobian_rejections();
+    test_ik_analytic_and_branches();
+    test_ik_rejections();
+    test_ik_random_roundtrip();
+    test_ik_whole_body();
+    test_ik_c_abi();
     test_default_stance_reference();
     test_invalid_inputs();
     test_c_abi();
@@ -884,7 +1483,8 @@ int main() {
     std::printf(
         "PASS wheelleg kinematics / 12-DOF geometry, planar equation, default stance, "
         "geometric Jacobians, central differences, velocity isolation, invalid inputs, "
-        "C ABI v2 additive differential API, zero allocation\n"
+        "analytic/DLS inverse kinematics, round-trip limits, whole-body atomicity, "
+        "C ABI v2 additive differential/IK API, zero allocation\n"
     );
     return 0;
 }

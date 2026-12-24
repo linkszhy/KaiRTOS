@@ -61,6 +61,12 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 
 C ABI 保持既有 v2 兼容，仅新增 `wheelleg_kinematics_leg_jacobian/wheel_velocity/differential` 及新结构体；Python 适配新增 `leg_jacobian()`、`wheel_velocity_from_jacobian()`、`differential_kinematics()`，并在构造时检查三个新增符号，遇到旧版 v2 库会抛出明确的 `KinematicsLibraryError`。原生中心差分最大元素误差 `1.731e-10 m/rad`（目标 `<1e-7`），MuJoCo `mj_jacGeom` 24000 个元素最大误差 `7.216e-16 m/rad`（目标 `<1e-8`），`mj_objectVelocity` 4000 个轮心速度最大误差 `1.998e-15 m/s`（目标 `<1e-7`）；单关节隔离覆盖全部八个髋/膝关节。推导和结果见[微分运动学与几何雅可比](../../docs/architecture/wheelleg_jacobian.md)。
 
+### 逆运动学（Day 5）
+
+`inverse_leg_kinematics()` 以参考角和余弦定理双分支为候选，使用真实 FK 与几何雅可比做阻尼最小二乘（DLS）修正，输出 `LegIKResult`（髋/膝角、回代位置、受约束轴误差、迭代次数、状态）；多解优先靠近参考姿态，关节角始终夹在 `RobotConfig`/`JointLimits` 内。每条腿只有两个角度自由度，三个目标坐标通常不在可达曲面上；`LegIKTarget.free_axes_mask` 可按轴放开约束（抬轮实验放开 Y，只约束 X/Z）。`inverse_kinematics()` 复用共享拓扑/Age 检查；任一腿失败则四腿整机结果不更新。
+
+状态码包括 `ok/invalid_argument/invalid_config/invalid_state/stale_state/target_too_far/unreachable/joint_limit/not_converged/numeric_error`；支持最大迭代硬上限、NaN/Inf 拒绝、完全伸直正阻尼处理。C ABI 与 Python 适配分别新增 `wheelleg_kinematics_default_ik_config/inverse_leg/inverse` 与 `inverse_leg_kinematics/inverse_kinematics`，仍保持 v2 既有结构体布局/函数兼容。随机 1000 组 ×4 腿 FK→IK→FK 回代 4000/4000 成功、最大误差 `9.97e-4 mm`、0 越限；10000 次 IK 零堆分配。FL 连续抬轮 100×1 mm 最大误差 `3.944e-8 mm`、Y 自然漂移 `0.1625 mm`、无膝分支切换。详见[轮腿逆运动学与连续抬轮](../../docs/architecture/wheelleg_ik.md)。
+
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 
 ## 速度控制律与错误处理

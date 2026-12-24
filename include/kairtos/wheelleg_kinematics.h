@@ -94,6 +94,52 @@ typedef struct WheelLegKinematicsDifferentialResult {
     WheelLegKinematicsWheelVelocity wheel_velocities[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< 四轮心相对 base_link 的速度。 */
 } WheelLegKinematicsDifferentialResult;
 
+/* IK 状态码与 C++ kairtos::wheelleg::IKStatus 的数值一致。 */
+#define WHEEL_LEG_IK_OK 0
+#define WHEEL_LEG_IK_INVALID_ARGUMENT 1
+#define WHEEL_LEG_IK_INVALID_CONFIG 2
+#define WHEEL_LEG_IK_INVALID_STATE 3
+#define WHEEL_LEG_IK_STALE_STATE 4
+#define WHEEL_LEG_IK_TARGET_TOO_FAR 5
+#define WHEEL_LEG_IK_UNREACHABLE 6
+#define WHEEL_LEG_IK_JOINT_LIMIT 7
+#define WHEEL_LEG_IK_NOT_CONVERGED 8
+#define WHEEL_LEG_IK_NUMERIC_ERROR 9
+
+/* 自由轴掩码：置位表示对应坐标不参与残差，允许随机构自然变化。 */
+#define WHEEL_LEG_IK_FREE_X 1U
+#define WHEEL_LEG_IK_FREE_Y 2U
+#define WHEEL_LEG_IK_FREE_Z 4U
+
+/* 单腿 IK 目标轮心位置（相对 base_link，单位 m）与自由轴掩码。 */
+typedef struct WheelLegKinematicsLegIKTarget {
+    WheelLegKinematicsWheelPosition position_m; /**< 目标轮心位置，单位 m。 */
+    uint8_t free_axes_mask; /**< bit0/1/2 置位分别忽略 x/y/z；三轴全自由非法。 */
+} WheelLegKinematicsLegIKTarget;
+
+/* IK 求解配置；先用 wheelleg_kinematics_default_ik_config() 获取默认值。 */
+typedef struct WheelLegKinematicsIKSolverConfig {
+    uint32_t max_iterations; /**< 每个种子最大 DLS 迭代次数，1..10000。 */
+    double position_tolerance_m; /**< 约束轴位置误差容差，单位 m，默认 1e-6。 */
+    double damping; /**< DLS 阻尼，必须 >0，默认 1e-4。 */
+    double max_step_rad; /**< 每步每关节最大变化，单位 rad，默认 0.3。 */
+} WheelLegKinematicsIKSolverConfig;
+
+/* 单腿 IK 结果；只在返回 WHEEL_LEG_IK_OK 时被写入。 */
+typedef struct WheelLegKinematicsLegIKResult {
+    double hip_angle_rad; /**< 髋俯仰角，单位 rad。 */
+    double knee_angle_rad; /**< 膝关节角，单位 rad。 */
+    WheelLegKinematicsWheelPosition achieved_position_m; /**< FK 回代实际位置，单位 m。 */
+    double position_error_m; /**< 受约束轴范数误差，单位 m。 */
+    uint32_t iterations; /**< 所选分支 DLS 迭代次数。 */
+    int32_t status; /**< 成功时为 WHEEL_LEG_IK_OK。 */
+} WheelLegKinematicsLegIKResult;
+
+/* 整机四腿 IK 结果，顺序 FL、FR、RL、RR；只有全部成功才一次性写入。 */
+typedef struct WheelLegKinematicsInverseResult {
+    WheelLegKinematicsLegIKResult legs[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< 四腿结果。 */
+} WheelLegKinematicsInverseResult;
+
 /* 返回正运动学 C ABI 版本；当前为 2（v2 起整机入口校验状态年龄与配置超时）。 */
 WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_abi_version(void);
 
@@ -158,6 +204,41 @@ WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_differential(
     const WheelLegKinematicsConfig* config,
     const WheelLegKinematicsDifferentialState* state,
     WheelLegKinematicsDifferentialResult* result
+);
+
+/*
+ * 输出默认 IK 求解配置；config 为空返回非零。
+ * 默认值：max_iterations=64、position_tolerance_m=1e-6、damping=1e-4、max_step_rad=0.3。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_default_ik_config(
+    WheelLegKinematicsIKSolverConfig* config
+);
+
+/*
+ * 单腿逆运动学 C ABI；leg_index=0..3 对应 FL、FR、RL、RR。
+ * 使用配置中的真实几何与默认 RobotConfig 的关节限位；参考角用于多解连续性选择。
+ * 返回 WHEEL_LEG_IK_OK(0) 才写 result；任一失败状态不写 result。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse_leg(
+    const WheelLegKinematicsConfig* config,
+    uint32_t leg_index,
+    const WheelLegKinematicsLegIKTarget* target,
+    double reference_hip_angle_rad,
+    double reference_knee_angle_rad,
+    const WheelLegKinematicsIKSolverConfig* solver,
+    WheelLegKinematicsLegIKResult* result
+);
+
+/*
+ * 整机四腿逆运动学 C ABI；state 提供当前位置参考、有效性与年龄，config 提供几何/超时。
+ * 任一腿失败或状态过期/16-DOF 返回非零状态且不写 result；成功才一次性写入四腿结果。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_inverse(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsState* state,
+    const WheelLegKinematicsLegIKTarget* targets,
+    const WheelLegKinematicsIKSolverConfig* solver,
+    WheelLegKinematicsInverseResult* result
 );
 
 #ifdef __cplusplus

@@ -112,7 +112,8 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 | [model.py](model.py) | 默认加载 12-DOF 模型；保留 16-DOF profile、执行器配置、观测、接触/力矩/饱和位图 |
 | [cpp_controller.py](cpp_controller.py) | v0.1 旧 C ABI 适配，保留对照 |
 | [unified_controller.py](unified_controller.py) | 新统一 C ABI 适配：原始观测、状态估计、动作、诊断与句柄生命周期 |
-| [kinematics.py](kinematics.py) | 正运动学/微分运动学 C ABI 适配：轮心 `(4,3)` 坐标、`(4,3,2)` 雅可比、`(4,3)` 轮心相对速度与单腿方法 |
+| [kinematics.py](kinematics.py) | FK/微分/逆运动学 C ABI 适配：轮心坐标 `(4,3)`、雅可比 `(4,3,2)`、轮心速度 `(4,3)`，以及单腿/整机 IK 与 `KinematicsSolveError` 状态 |
+| [ik_experiments.py](ik_experiments.py) | FL 轮心 X 固定、Z 每步 +1 mm 共 100 mm 的离线 IK 连续抬轮实验，写 CSV/JSON/SVG 关节曲线 |
 | [simulation.py](simulation.py) | 500 Hz 物理循环、50 Hz 控制、延迟历史、CSV 与查看器；把延迟帧年龄送入控制器 |
 | [experiments.py](experiments.py) | 固定 10 组 12-DOF 基线、严格延迟验收、CSV/JSON 汇总 |
 | [visual_tests.py](visual_tests.py) | 在 MuJoCo 窗口里逐组播放 10 组真实实验并显示 HUD |
@@ -132,6 +133,8 @@ make wheelleg-check     # 构建库 + C++ 旧/新原生测试 + Python 真实仿
 正运动学由独立目标 `make wheelleg-kinematics-test` 验证：1000 组随机合法髋/膝角 × 4 轮 = 4000 个位置，对比自写 C++ 输出与 MuJoCo `mj_forward()` 的轮**碰撞圆柱几何中心**转换到 `base_link` 系后的坐标；本次最大误差 `7.581e-13 mm`。完整坐标规范、逐腿几何与默认站姿见[轮腿正运动学与坐标系规范](../../../docs/architecture/wheelleg_kinematics.md)。
 
 同一目标还验证 `J` 与轮心相对速度：原生中心有限差分 1000 组 × 4 腿最大元素误差 `1.731e-10 m/rad`；MuJoCo `mj_jacGeom` 取轮碰撞圆柱中心位置雅可比并按腿的髋/膝 DOF 列与 `R_base^T` 旋转，4000 个矩阵/24000 个元素最大误差 `7.216e-16 m/rad`；`mj_objectVelocity` 的 4000 个轮心相对速度最大误差 `1.998e-15 m/s`。详细定义、C ABI v2 兼容扩展与报告见[轮腿微分运动学与几何雅可比](../../../docs/architecture/wheelleg_jacobian.md)。
+
+IK 由同一目标的扩展和 `tests/wheelleg_ik_lift_test.py` 验证：1000 组随机合法角度 ⇒ FK 目标 ⇒ 单腿 IK（4000 次）全部成功、最大回代误差 `9.997e-4 mm`、关节越限 0；FL 连续抬轮 100 步（每步 1 mm）最大受约束误差 `3.944e-8 mm`、X 误差 `1.131e-9 mm`、Y 自由漂移 `0.1625 mm`、最大单步髋/膝变化 `0.2126°/0.4823°`、无膝分支切换。详见[轮腿逆运动学与连续抬轮](../../../docs/architecture/wheelleg_ik.md)，报告为 `results/wheelleg_ik_report.json` 与 `results/wheelleg_ik_lift_report.json`。
 
 真实仿真固定条件为 `2 ms` 物理步长、`50 Hz` 控制、4 s/组。观测延迟验收不仅要求实际最大年龄达到按物理步长量化的设定值，还要求达到该延迟后的每个控制周期年龄都与期望一致；`tests/wheelleg_acceptance_test.py` 会注入“始终使用最新帧”故障确认能拒绝。`run_headless()` 会把最后一步后的最终状态纳入峰值倾角、最低高度和倾倒判定。结果和验收门槛见 [Phase-1 基线实验](../../../docs/experiments/wheelleg_phase1.md)。
 

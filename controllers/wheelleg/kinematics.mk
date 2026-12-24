@@ -55,5 +55,6 @@ $(WHEEL_LEG_KINEMATICS_TEST): tests/wheelleg_kinematics_test.cpp \
 wheelleg-kinematics-test: $(WHEEL_LEG_KINEMATICS_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
 	./$(WHEEL_LEG_KINEMATICS_TEST)
 	$(PYTHON) tests/wheelleg_kinematics_test.py
+	$(PYTHON) tests/wheelleg_ik_lift_test.py
 
 -include $(WHEEL_LEG_KINEMATICS_OBJECTS:.o=.d)

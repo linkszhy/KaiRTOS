@@ -142,6 +142,8 @@ Invoke-PythonSuite -Title '可视化状态机回归：分帧物理推进与正�
     -Arguments @('tests\wheelleg_visual_session_test.py')
 Invoke-PythonSuite -Title '12-DOF 正运动学：1000 组随机关节角 × 4 轮与 MuJoCo 交叉验证' `
     -Arguments @('tests\wheelleg_kinematics_test.py')
+Invoke-PythonSuite -Title '12-DOF 逆运动学：FK 回代、连续抬轮 100 mm 与关节曲线' `
+    -Arguments @('tests\wheelleg_ik_lift_test.py')
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `
     -Arguments @(
         '-m', 'hal.sim.wheelleg.experiments',
