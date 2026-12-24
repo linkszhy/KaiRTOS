@@ -1,6 +1,8 @@
 #include "kairtos/wheelleg_kinematics.h"
+#include "kairtos/wheelleg_trajectory.h"
 
 #include "controllers/wheelleg/kinematics.hpp"
+#include "controllers/wheelleg/trajectory.hpp"
 
 #include <cstddef>
 
@@ -19,6 +21,12 @@ using kairtos::wheelleg::LegJacobian;
 using kairtos::wheelleg::Quaternion;
 using kairtos::wheelleg::RobotConfig;
 using kairtos::wheelleg::RobotState;
+using kairtos::wheelleg::TrajectoryConfig;
+using kairtos::wheelleg::TrajectoryExecutionState;
+using kairtos::wheelleg::TrajectorySample;
+using kairtos::wheelleg::TrajectorySegment;
+using kairtos::wheelleg::TrajectoryStatus;
+using kairtos::wheelleg::TrajectoryStepResult;
 using kairtos::wheelleg::Vec3;
 using kairtos::wheelleg::WheelPosition;
 using kairtos::wheelleg::WheelVelocity;
@@ -261,6 +269,126 @@ int inverse_impl(
     }
     *result = converted;
     return WHEEL_LEG_IK_OK;
+}
+
+/// @brief 把 C ABI 轨迹段复制为 C++ TrajectorySegment。
+/// @param source 起点、终点与持续时间。
+/// @return 字段值相同的 C++ 轨迹段。
+TrajectorySegment to_cpp_trajectory_segment(
+    const WheelLegTrajectorySegment& source
+) noexcept {
+    TrajectorySegment segment{};
+    segment.start_m = {source.start_m.x, source.start_m.y, source.start_m.z};
+    segment.end_m = {source.end_m.x, source.end_m.y, source.end_m.z};
+    segment.duration_s = source.duration_s;
+    return segment;
+}
+
+/// @brief 把 C ABI 轨迹配置与连续性 IK 配置复制为 C++ TrajectoryConfig。
+/// @param source C 轨迹速度/加速度/周期/关节限速/回代误差/自由轴/IK配置。
+/// @return 字段值相同的 C++ 轨迹配置。
+TrajectoryConfig to_cpp_trajectory_config(
+    const WheelLegTrajectoryConfig& source
+) noexcept {
+    TrajectoryConfig config{};
+    config.max_linear_speed_mps = source.max_linear_speed_mps;
+    config.max_linear_acceleration_mps2 = source.max_linear_acceleration_mps2;
+    config.control_period_s = source.control_period_s;
+    config.max_joint_speed_rad_s = source.max_joint_speed_rad_s;
+    config.max_roundtrip_error_m = source.max_roundtrip_error_m;
+    config.free_axes_mask = static_cast<std::uint8_t>(source.free_axes_mask);
+    config.ik = to_cpp_ik_continuity_config(source.ik);
+    return config;
+}
+
+/// @brief 把 C++ TrajectorySample 复制到 C ABI 采样结构体。
+/// @param source C++ 采样结果。
+/// @param target 调用者提供的 C 输出结构体。
+void from_cpp_trajectory_sample(
+    const TrajectorySample& source,
+    WheelLegTrajectorySample& target
+) noexcept {
+    target.position_m = {source.position_m.x, source.position_m.y, source.position_m.z};
+    target.velocity_mps = {
+        source.velocity_mps.x, source.velocity_mps.y, source.velocity_mps.z};
+    target.acceleration_mps2 = {
+        source.acceleration_mps2.x, source.acceleration_mps2.y,
+        source.acceleration_mps2.z};
+    target.status = static_cast<int32_t>(source.status);
+}
+
+/// @brief 把 C ABI 执行状态复制为 C++ TrajectoryExecutionState。
+/// @param source C 状态；last_ik_status 仅作为诊断保留。
+/// @return 字段值相同的 C++ 状态。
+TrajectoryExecutionState to_cpp_trajectory_state(
+    const WheelLegTrajectoryExecutionState& source
+) noexcept {
+    TrajectoryExecutionState state{};
+    state.previous_hip_angle_rad = source.previous_hip_angle_rad;
+    state.previous_knee_angle_rad = source.previous_knee_angle_rad;
+    state.previous_time_s = source.previous_time_s;
+    state.has_previous = source.has_previous != 0U;
+    state.last_ik_status = static_cast<IKStatus>(source.last_ik_status);
+    return state;
+}
+
+/// @brief 把 C++ 轨迹执行状态复制回 C ABI 状态结构体。
+/// @param source C++ 状态。
+/// @param target 调用者提供的 C 状态。
+void from_cpp_trajectory_state(
+    const TrajectoryExecutionState& source,
+    WheelLegTrajectoryExecutionState& target
+) noexcept {
+    target.previous_hip_angle_rad = source.previous_hip_angle_rad;
+    target.previous_knee_angle_rad = source.previous_knee_angle_rad;
+    target.previous_time_s = source.previous_time_s;
+    target.has_previous = source.has_previous ? 1U : 0U;
+    target.last_ik_status = static_cast<int32_t>(source.last_ik_status);
+}
+
+/// @brief 把 C++ 轨迹步骤结果复制为 C ABI 结果结构体。
+/// @param source C++ 成功步骤结果。
+/// @param target 调用者提供的 C 输出结构体。
+void from_cpp_trajectory_step_result(
+    const TrajectoryStepResult& source,
+    WheelLegTrajectoryStepResult& target
+) noexcept {
+    WheelLegTrajectoryStepResult converted{};
+    from_cpp_trajectory_sample(source.desired, converted.desired);
+    from_cpp_ik_result(source.ik, converted.ik);
+    converted.achieved_position_m = {
+        source.achieved_position_m.x, source.achieved_position_m.y,
+        source.achieved_position_m.z};
+    converted.hip_velocity_rad_s = source.hip_velocity_rad_s;
+    converted.knee_velocity_rad_s = source.knee_velocity_rad_s;
+    converted.roundtrip_error_m = source.roundtrip_error_m;
+    converted.status = static_cast<int32_t>(source.status);
+    target = converted;
+}
+
+/// @brief 把 C++ 默认轨迹配置复制到 C ABI 结构体（含连续性 IK 默认值）。
+/// @param source C++ 默认 TrajectoryConfig。
+/// @param target 调用者提供的 C 输出结构体。
+void from_cpp_trajectory_config(
+    const TrajectoryConfig& source,
+    WheelLegTrajectoryConfig& target
+) noexcept {
+    WheelLegTrajectoryConfig converted{};
+    converted.max_linear_speed_mps = source.max_linear_speed_mps;
+    converted.max_linear_acceleration_mps2 = source.max_linear_acceleration_mps2;
+    converted.control_period_s = source.control_period_s;
+    converted.max_joint_speed_rad_s = source.max_joint_speed_rad_s;
+    converted.max_roundtrip_error_m = source.max_roundtrip_error_m;
+    converted.free_axes_mask = source.free_axes_mask;
+    converted.ik = WheelLegKinematicsIKContinuityConfig{
+        source.ik.max_iterations,
+        source.ik.position_tolerance_m,
+        source.ik.damping,
+        source.ik.max_step_rad,
+        source.ik.max_solution_delta_rad,
+        source.ik.branch_switch_allowed ? 1U : 0U,
+    };
+    target = converted;
 }
 
 }  // namespace
@@ -605,6 +733,109 @@ int wheelleg_kinematics_inverse_with_continuity(
     }
     return inverse_impl(
         config, state, targets, to_cpp_ik_continuity_config(*solver), result);
+}
+
+/// @brief 返回轨迹 C ABI 版本号。
+/// @return 当前轨迹 ABI 版本 1。
+uint32_t wheelleg_trajectory_abi_version(void) {
+    return WHEEL_LEG_TRAJECTORY_ABI_VERSION;
+}
+
+/// @brief 输出默认五次多项式轨迹配置（含默认连续性 IK 配置）。
+/// @param config 调用者提供的输出指针，可为空以触发错误。
+/// @return WHEEL_LEG_TRAJECTORY_OK；空指针返回 INVALID_PARAMETER。
+int wheelleg_trajectory_default_config(WheelLegTrajectoryConfig* config) {
+    if (config == nullptr) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
+    }
+    from_cpp_trajectory_config(TrajectoryConfig{}, *config);
+    return WHEEL_LEG_TRAJECTORY_OK;
+}
+
+/// @brief 验证 C ABI 轨迹段与配置的数值、峰值速度和加速度约束。
+/// @param segment 轨迹段指针。
+/// @param config 轨迹配置指针。
+/// @return WHEEL_LEG_TRAJECTORY_*；空指针返回 INVALID_PARAMETER。
+int wheelleg_trajectory_validate(
+    const WheelLegTrajectorySegment* segment,
+    const WheelLegTrajectoryConfig* config
+) {
+    if (segment == nullptr || config == nullptr) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
+    }
+    return static_cast<int>(kairtos::wheelleg::validate_trajectory(
+        to_cpp_trajectory_segment(*segment), to_cpp_trajectory_config(*config)));
+}
+
+/// @brief C ABI 五次多项式轨迹采样入口；时间完全由调用者驱动。
+/// @param segment 轨迹段指针。
+/// @param config 轨迹配置指针。
+/// @param relative_time_s 相对时间，单位 s。
+/// @param sample 成功（OK/FINISHED）时写入的采样指针。
+/// @return WHEEL_LEG_TRAJECTORY_*；失败不写 sample。
+int wheelleg_trajectory_sample(
+    const WheelLegTrajectorySegment* segment,
+    const WheelLegTrajectoryConfig* config,
+    double relative_time_s,
+    WheelLegTrajectorySample* sample
+) {
+    if (segment == nullptr || config == nullptr || sample == nullptr) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
+    }
+    TrajectorySample cpp_sample{};
+    const TrajectoryStatus status = kairtos::wheelleg::sample_trajectory(
+        to_cpp_trajectory_segment(*segment), to_cpp_trajectory_config(*config),
+        relative_time_s, cpp_sample);
+    if (status != TrajectoryStatus::ok && status != TrajectoryStatus::finished) {
+        return static_cast<int>(status);
+    }
+    from_cpp_trajectory_sample(cpp_sample, *sample);
+    return static_cast<int>(status);
+}
+
+/// @brief C ABI 周期执行入口：采样→IK→位置/速度限位→FK 回代，成功才提交参考角。
+/// @param robot_config C ABI 真实机器人几何/拓扑配置。
+/// @param leg_index 0..3 对应 FL、FR、RL、RR。
+/// @param segment 轨迹段指针。
+/// @param config 轨迹/约束/IK 配置指针。
+/// @param relative_time_s 相对当前段起点的时间，单位 s。
+/// @param control_time_s 全局单调控制时刻，单位 s。
+/// @param state 调用者显式状态指针；失败只可更新 last_ik_status 诊断。
+/// @param result 成功（OK/FINISHED）时写入的步骤结果指针。
+/// @return WHEEL_LEG_TRAJECTORY_*；失败不写 result、不提交新参考角。
+int wheelleg_trajectory_step(
+    const WheelLegKinematicsConfig* robot_config,
+    uint32_t leg_index,
+    const WheelLegTrajectorySegment* segment,
+    const WheelLegTrajectoryConfig* config,
+    double relative_time_s,
+    double control_time_s,
+    WheelLegTrajectoryExecutionState* state,
+    WheelLegTrajectoryStepResult* result
+) {
+    if (robot_config == nullptr || segment == nullptr || config == nullptr ||
+        state == nullptr || result == nullptr) {
+        return WHEEL_LEG_TRAJECTORY_INVALID_PARAMETER;
+    }
+    RobotConfig cpp_robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    cpp_robot.joint_count = robot_config->joint_count;
+    cpp_robot.hip_abduction_actuated = robot_config->hip_abduction_actuated != 0U;
+    cpp_robot.observation_timeout_s = robot_config->observation_timeout_s;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_robot.leg_geometry[leg] = to_cpp_geometry(robot_config->legs[leg]);
+    }
+    TrajectoryExecutionState cpp_state = to_cpp_trajectory_state(*state);
+    TrajectoryStepResult cpp_result{};
+    const TrajectoryStatus status = kairtos::wheelleg::execute_trajectory_step(
+        cpp_robot, static_cast<std::size_t>(leg_index),
+        to_cpp_trajectory_segment(*segment), to_cpp_trajectory_config(*config),
+        relative_time_s, control_time_s, cpp_state, cpp_result);
+    from_cpp_trajectory_state(cpp_state, *state);
+    if (status != TrajectoryStatus::ok && status != TrajectoryStatus::finished) {
+        return static_cast<int>(status);
+    }
+    from_cpp_trajectory_step_result(cpp_result, *result);
+    return static_cast<int>(status);
 }
 
 }  // extern "C"

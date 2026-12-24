@@ -16,7 +16,7 @@
 | `make wheelleg-check` | 额外运行[轮腿仿真测试](wheelleg_sim_test.py)；缺少可选依赖时打印 SKIP |
 | `make wheelleg-controller-test` | [旧 C++ 控制律测试](wheelleg_velocity_test.cpp)、[统一架构原生测试](wheelleg_controller_architecture_test.cpp)、[旧 ABI 集成](wheelleg_controller_test.py)、[12-DOF 统一接口集成](wheelleg_unified_controller_test.py)、[验收/末步故障注入](wheelleg_acceptance_test.py)和[可视化状态机回归](wheelleg_visual_session_test.py)；覆盖旧新同输入一致、非法状态/过期观测、零分配 update 与真实 12-DOF 闭环 |
 | `python3 -m hal.sim.wheelleg.experiments` | 当前默认 12-DOF + 统一控制器的固定 10 组基线及验收，输出到 `results/wheelleg_phase1/` |
-| `make wheelleg-kinematics-test` | [C++ 正运动学/微分运动学测试](wheelleg_kinematics_test.cpp)（真实几何、二连杆解析式与解析雅可比、默认站姿、1000 组中心有限差分、静止/仅轮自转/逐个 8 个髋膝关节隔离运动、奇异姿态、非法输入、C ABI v2、零分配）与 [1000 组 MuJoCo 交叉验证](wheelleg_kinematics_test.py)（FK 4000 个轮心、`mj_jacGeom` 4000 个雅可比/24000 个元素、`mj_objectVelocity` 4000 个轮心速度） |
+| `make wheelleg-kinematics-test` | [C++ 正运动学/微分运动学测试](wheelleg_kinematics_test.cpp)（真实几何、二连杆解析式与解析雅可比、默认站姿、1000 组中心有限差分、静止/仅轮自转/逐个 8 个髋膝关节隔离运动、奇异姿态、非法输入、C ABI v2、零分配）、[1000 组 MuJoCo 交叉验证](wheelleg_kinematics_test.py)、[轨迹原生测试](wheelleg_trajectory_test.cpp)与 [176 点 FL Lift & Return 回归](wheelleg_trajectory_test.py) |
 | `powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1` | Windows 一键运行全部真实 MuJoCo 测试和 10 组实验，随后在 MuJoCo 窗口里逐组实时驱动轮腿并显示 HUD；`-Headless` 可只跑数据测试 |
 
 文档检查跳过生成目录 build、results、缓存和隐藏目录。不要在临时可见目录放个人数据。
@@ -46,6 +46,8 @@
 逆运动学审计回归：FR 髋固定0.55 rad、膝从-0.125 rad到+0.125 rad每步+0.001 rad跨越伸直姿态。默认严格连续模式接受189步后返回 `discontinuous_solution`，连续段最大单步0.001397 rad；显式 `branch_switch_allowed=true` 时251/251成功且暴露0.121047 rad跳变。FL固定XZ，只改变自由Y占位值0.198917/0/0.4/-7.5，输出角度/位置/迭代必须完全一致。Python在ctypes前拒绝非整数/越界参数：`2.9`、`4294967360`、整机mask含`2.9/4294967297/2.0/True` 等；新适配器还通过 `wheelleg_kinematics_ik_abi_version()` 检测缺少连续性字段的上一版IK动态库。
 
 C ABI 兼容性：旧4字段 `WheelLegKinematicsIKSolverConfig` 与旧 `default_ik_config/inverse_leg/inverse` 保持布局和行为；连续性使用追加的 `WheelLegKinematicsIKContinuityConfig` 与 `*_with_continuity` 函数。原生测试同时验证旧入口仍可成功求解，手工复验了上一提交的 Python 适配器加载新 DLL 仍正常。
+
+Day 6 轨迹回归：`tests/wheelleg_trajectory_test.cpp` 验证五次多项式100 mm/1 s参考表与解析导数、时长零/负、NaN/Inf、负/NaN时间、`t≥T` 钳位、峰值限幅、176点序列逐样本重复一致、IK/关节速度/回代失败原子性与零动态分配（采样10000次+执行1000次）。`tests/wheelleg_trajectory_test.py` 运行 `FL Wheel Lift and Return`：0–0.5 s站姿、0.5–1.5 s抬升、1.5–2.0 s保持、2.0–3.0 s放下、3.0–3.5 s恢复，输出 `results/wheelleg_trajectory.csv`、`wheelleg_trajectory_report.json`、`wheelleg_trajectory_positions.svg`、`wheelleg_trajectory_velocity_acceleration.svg`、`wheelleg_trajectory_joint_angles.svg`、`wheelleg_trajectory_joint_velocities.svg`。验收 IK 100%、最终约束误差 `<1e-9 m`、FK XZ `<0.1 mm`、关节位置/速度0违规、重复运行文件字节一致；并验证 Python/ctypes 的过快轨迹、超速与不可达 IK 失败不推进参考角。详见[轮腿末端轨迹规划](../docs/architecture/wheelleg_trajectory.md)。
 
 第二轮运动学审计回归覆盖：`forward_kinematics()` 对 `age_s=0.10 s` 接受、对 `0.100001 s/1.0 s/NaN/负数` 拒绝且不改输出；C ABI v2 的 `age_s/observation_timeout_s` 边界；`valid_robot_topology()` 拒绝交换 FL/FR 整组配置；每个异常用例从干净状态初始化，不再残留前一项的 Inf；Python 交叉验证在 C++ 或 MuJoCo 坐标/误差出现 NaN/Inf 时立即失败，并显式注入 NaN/Inf 参考坐标证明守卫有效。
 

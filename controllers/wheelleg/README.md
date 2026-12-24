@@ -27,7 +27,9 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 | [controller_c_api.cpp](controller_c_api.cpp) + [wheelleg_controller.h](../../include/kairtos/wheelleg_controller.h) | 统一接口的 C ABI，默认 12-DOF，可创建 12/16-DOF 句柄 |
 | [leg_geometry.hpp](leg_geometry.hpp) | 从 `mjcf_12dof` 逐腿提取的真实固定偏移、两处安装旋转与轮心偏移；由 `RobotConfig::leg_geometry` 持有 |
 | [kinematics.hpp](kinematics.hpp) / [kinematics.cpp](kinematics.cpp) | 12-DOF 单腿/整机正运动学：8 个髋/膝角 -> 四个轮心相对 `base_link` 的三维坐标 |
-| [kinematics_c_api.cpp](kinematics_c_api.cpp) + [wheelleg_kinematics.h](../../include/kairtos/wheelleg_kinematics.h) | 正运动学 C ABI（默认几何、单腿、整机），不分配动态内存 |
+| [kinematics_c_api.cpp](kinematics_c_api.cpp) + [wheelleg_kinematics.h](../../include/kairtos/wheelleg_kinematics.h) | FK/微分/IK 与轨迹 C ABI（默认几何、单腿、整机、周期执行），不分配动态内存 |
+| [trajectory.hpp](trajectory.hpp) / [trajectory.cpp](trajectory.cpp) | Day 6 五次多项式纯采样与带状态周期执行器：外部时间驱动、IK→限位/限速→FK回代、成功才提交参考角 |
+| [wheelleg_trajectory.h](../../include/kairtos/wheelleg_trajectory.h) | 轨迹 C ABI v1：配置/段/采样/执行状态/结果与 `sample/step` 入口 |
 | [velocity.hpp](velocity.hpp) / [velocity.cpp](velocity.cpp) / [velocity_c_api.cpp](velocity_c_api.cpp) | **v0.1 原始实现未改写**，保留作为数值对照；旧 `wheelleg_velocity.h` 仍可调用 |
 | [velocity.mk](velocity.mk) | 把旧/新对象编译进同一个动态库、原生架构测试和 Python 回归入口 |
 
@@ -67,6 +69,12 @@ C ABI 保持既有 v2 兼容，仅新增 `wheelleg_kinematics_leg_jacobian/wheel
 
 状态码包括 `ok/invalid_argument/invalid_config/invalid_state/stale_state/target_too_far/unreachable/joint_limit/not_converged/numeric_error/discontinuous_solution`；支持最大迭代硬上限、NaN/Inf 拒绝、完全伸直正阻尼处理。新增独立最终输出连续性门限 `max_solution_delta_rad`（默认 0.05 rad/每关节）和 `branch_switch_allowed`（默认 false）：接近伸直奇异时若只能跳到另一分支，返回 `discontinuous_solution`，不输出突跳；独立全局回代可显式允许切换。自由轴在解析初值前由参考姿态 FK 填充，占位值不参与种子。C ABI 以**追加** `WheelLegKinematicsIKContinuityConfig`、`default_ik_continuity_config/inverse_leg_with_continuity/inverse_with_continuity/ik_abi_version` 提供连续性，旧4字段 `IKSolverConfig` 与旧 `inverse_leg/inverse` 原样保留；Python 新适配器使用扩展函数，并在进入 ctypes 前严格校验整数类型/范围（`max_iterations 1..10000`、mask `0..6`，拒绝浮点/大整数回绕）。随机 1000 组 ×4 腿 FK→IK→FK 回代 4000/4000 成功、最大误差 `9.97e-4 mm`、0 越限；10000 次 IK 零堆分配。FR 跨伸直严格模式接受189步后 `discontinuous_solution`，允许切换时251/251成功且最大跳变0.121047 rad；FL 连续抬轮100×1 mm最大误差 `3.944e-8 mm`、Y自然漂移 `0.1625 mm`、无分支切换。详见[轮腿逆运动学与连续抬轮](../../docs/architecture/wheelleg_ik.md)。
 
+### 末端轨迹规划（Day 6）
+
+`sample_trajectory()` 在外部传入的相对时间上对每段五次多项式 `s(u)=10u³−15u⁴+6u⁵` 求位置、速度、加速度；`t≥T` 返回终点且速度/加速度为零。默认配置限制峰值线速度 `0.25 m/s`、峰值线加速度 `1 m/s²`、关节角速度 `12 rad/s` 与 XZ FK 回代误差 `0.1 mm`；过快轨迹以 `limit_exceeded` 明确拒绝，不自动重规划时间。`execute_trajectory_step()` 顺序执行“采样→IK→关节位置限位→相邻成功样本 Δq/Δt 关节速度检查→独立 FK 回代”，全部通过才更新 `TrajectoryExecutionState` 的参考角和 `has_previous`；失败帧不写参考角/结果，并保留 IK 具体诊断 `last_ik_status`。`max_solution_delta_rad` 只做 IK 连续性，不能代替关节速度检查。
+
+Python `TrajectoryAdapter`/`TrajectoryState` 通过追加的轨迹 C ABI v1 调用同一 C++ 核心。`FL Wheel Lift and Return` 实验覆盖 0–0.5 s 站立、0.5–1.5 s 抬升、1.5–2.0 s 保持、2.0–3.0 s 放下、3.0–3.5 s 恢复，共 176 点：IK `176/176` 成功、最终约束位置误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、髋/膝最大速度 `0.5443/1.2625 rad/s`、0 关节越限/超速、0 膝分支切换、重复执行176点完全一致。核心采样10000次与执行1000次零堆分配。推导、接口、状态码、异常原子性与结果见[轮腿末端轨迹规划](../../docs/architecture/wheelleg_trajectory.md)。
+
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 
 ## 速度控制律与错误处理
@@ -91,7 +99,7 @@ Linux/WSL 项目根目录：
 make wheelleg-controller-lib       # build/libwheelleg_velocity.so，含旧/新 C ABI
 make wheelleg-controller-test      # 旧基线原生测试 + 新架构原生测试 + Python 回归
 make wheelleg-kinematics-lib       # build/libwheelleg_kinematics.so
-make wheelleg-kinematics-test      # 正运动学原生测试 + 1000 组 MuJoCo 交叉验证
+make wheelleg-kinematics-test      # FK/IK/轨迹原生与 MuJoCo 交叉验证 + 176 点轨迹实验
 make wheelleg-experiment           # 12-DOF + 统一控制器固定 10 组实验
 python3 -m hal.sim.wheelleg        # 默认 12-DOF / unified 后端
 ```

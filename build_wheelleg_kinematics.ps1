@@ -35,11 +35,14 @@ $Inputs = @(
     'controllers\wheelleg\kinematics.cpp',
     'controllers\wheelleg\kinematics_c_api.cpp',
     'controllers\wheelleg\kinematics.hpp',
+    'controllers\wheelleg\trajectory.cpp',
+    'controllers\wheelleg\trajectory.hpp',
     'controllers\wheelleg\leg_geometry.hpp',
     'controllers\wheelleg\robot_config.hpp',
     'controllers\wheelleg\robot_topology.hpp',
     'controllers\wheelleg\robot_state.hpp',
     'include\kairtos\wheelleg_kinematics.h',
+    'include\kairtos\wheelleg_trajectory.h',
     'build_wheelleg_kinematics.ps1'
 )
 foreach ($InputPath in $Inputs) {
@@ -72,6 +75,7 @@ $CompilerArguments = @(
     '-DWHEEL_LEG_KINEMATICS_BUILD_DLL', '-Wl,--exclude-all-symbols',
     'controllers\wheelleg\kinematics.cpp',
     'controllers\wheelleg\kinematics_c_api.cpp',
+    'controllers\wheelleg\trajectory.cpp',
     '-lm', '-o', $Library
 )
 & $Compiler.Source @CompilerArguments

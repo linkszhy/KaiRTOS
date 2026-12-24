@@ -114,6 +114,8 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 | [unified_controller.py](unified_controller.py) | 新统一 C ABI 适配：原始观测、状态估计、动作、诊断与句柄生命周期 |
 | [kinematics.py](kinematics.py) | FK/微分/逆运动学 C ABI 适配：轮心坐标 `(4,3)`、雅可比 `(4,3,2)`、轮心速度 `(4,3)`，以及单腿/整机 IK 与 `KinematicsSolveError` 状态 |
 | [ik_experiments.py](ik_experiments.py) | FL 轮心 X 固定、Z 每步 +1 mm 共 100 mm 的离线 IK 连续抬轮实验，写 CSV/JSON/SVG 关节曲线 |
+| [trajectory.py](trajectory.py) | 轨迹 C ABI v1 适配：五次多项式采样、显式 `TrajectoryState`、带状态周期执行器与 `TrajectoryError` |
+| [trajectory_experiments.py](trajectory_experiments.py) | 50 Hz FL Wheel Lift and Return：176 点、五阶段、CSV/JSON 与四组 SVG 曲线 |
 | [simulation.py](simulation.py) | 500 Hz 物理循环、50 Hz 控制、延迟历史、CSV 与查看器；把延迟帧年龄送入控制器 |
 | [experiments.py](experiments.py) | 固定 10 组 12-DOF 基线、严格延迟验收、CSV/JSON 汇总 |
 | [visual_tests.py](visual_tests.py) | 在 MuJoCo 窗口里逐组播放 10 组真实实验并显示 HUD |
@@ -135,6 +137,8 @@ make wheelleg-check     # 构建库 + C++ 旧/新原生测试 + Python 真实仿
 同一目标还验证 `J` 与轮心相对速度：原生中心有限差分 1000 组 × 4 腿最大元素误差 `1.731e-10 m/rad`；MuJoCo `mj_jacGeom` 取轮碰撞圆柱中心位置雅可比并按腿的髋/膝 DOF 列与 `R_base^T` 旋转，4000 个矩阵/24000 个元素最大误差 `7.216e-16 m/rad`；`mj_objectVelocity` 的 4000 个轮心相对速度最大误差 `1.998e-15 m/s`。详细定义、C ABI v2 兼容扩展与报告见[轮腿微分运动学与几何雅可比](../../../docs/architecture/wheelleg_jacobian.md)。
 
 IK 由同一目标的扩展和 `tests/wheelleg_ik_lift_test.py` 验证：1000 组随机合法角度 ⇒ FK 目标 ⇒ 单腿 IK（4000 次）全部成功、最大回代误差 `9.997e-4 mm`、关节越限 0；FL 连续抬轮 100 步（每步 1 mm）最大受约束误差 `3.944e-8 mm`、X 误差 `1.131e-9 mm`、Y 自由漂移 `0.1625 mm`、最大单步髋/膝变化 `0.2126°/0.4823°`、无膝分支切换。FR 跨伸直姿态回归验证最终输出连续性门限：默认严格模式接受189步后返回 `discontinuous_solution`，显式 `branch_switch_allowed=true` 时251/251成功并测量到0.121047 rad跳变；Python参数严格检查，自由Y占位值不再影响求解结果。详见[轮腿逆运动学与连续抬轮](../../../docs/architecture/wheelleg_ik.md)，报告为 `results/wheelleg_ik_report.json` 与 `results/wheelleg_ik_lift_report.json`。
+
+Day 6 轨迹由 `tests/wheelleg_trajectory_test.py` 验证：`TrajectoryAdapter` 通过追加的轨迹 C ABI v1 调 C++ 五次多项式与周期执行器；`FL Wheel Lift and Return` 在 base_link 系、50 Hz 下运行 0–3.5 s 共176点（含初始），仅 FL 动、X/Z约束、Y自由、其他三腿默认。IK 176/176 成功、最终约束位置误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、最大髋/膝角速度 `0.5443/1.2625 rad/s`、0位置/速度违规、0膝分支切换；CSV/JSON/四组 SVG 在 `results/wheelleg_trajectory*`，重复运行完全一致。详见[轮腿末端轨迹规划](../../../docs/architecture/wheelleg_trajectory.md)。
 
 真实仿真固定条件为 `2 ms` 物理步长、`50 Hz` 控制、4 s/组。观测延迟验收不仅要求实际最大年龄达到按物理步长量化的设定值，还要求达到该延迟后的每个控制周期年龄都与期望一致；`tests/wheelleg_acceptance_test.py` 会注入“始终使用最新帧”故障确认能拒绝。`run_headless()` 会把最后一步后的最终状态纳入峰值倾角、最低高度和倾倒判定。结果和验收门槛见 [Phase-1 基线实验](../../../docs/experiments/wheelleg_phase1.md)。
 

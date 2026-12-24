@@ -3,9 +3,11 @@
 WHEEL_LEG_KINEMATICS_DIR := controllers/wheelleg
 WHEEL_LEG_KINEMATICS_OBJECTS := \
 	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.o \
-	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics_c_api.o
+	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics_c_api.o \
+	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.o
 WHEEL_LEG_KINEMATICS_LIB := $(B)/libwheelleg_kinematics.so
 WHEEL_LEG_KINEMATICS_TEST := $(B)/wheelleg_kinematics_test
+WHEEL_LEG_TRAJECTORY_TEST := $(B)/wheelleg_trajectory_test
 WHEEL_LEG_KINEMATICS_CXXFLAGS := \
 	$(CPPFLAGS) $(CXXFLAGS) $(WARN) -std=c++17 -fPIC \
 	-DWHEEL_LEG_KINEMATICS_BUILD_DLL
@@ -33,7 +35,17 @@ $(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.o: \
 $(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics_c_api.o: \
 		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics_c_api.cpp \
 		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.hpp \
-		include/kairtos/wheelleg_kinematics.h
+		$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.hpp \
+		include/kairtos/wheelleg_kinematics.h \
+		include/kairtos/wheelleg_trajectory.h
+	@mkdir -p $(@D)
+	$(CXX) $(WHEEL_LEG_KINEMATICS_CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.o: \
+		$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.cpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/robot_topology.hpp
 	@mkdir -p $(@D)
 	$(CXX) $(WHEEL_LEG_KINEMATICS_CXXFLAGS) -MMD -MP -c $< -o $@
 
@@ -52,9 +64,21 @@ $(WHEEL_LEG_KINEMATICS_TEST): tests/wheelleg_kinematics_test.cpp \
 		tests/wheelleg_kinematics_test.cpp $(WHEEL_LEG_KINEMATICS_OBJECTS) \
 		-lm -o $@
 
-wheelleg-kinematics-test: $(WHEEL_LEG_KINEMATICS_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
+# 轨迹原生测试：五次多项式参考表、参数/限幅、176点实验、失败原子性、零分配。
+$(WHEEL_LEG_TRAJECTORY_TEST): tests/wheelleg_trajectory_test.cpp \
+		$(WHEEL_LEG_KINEMATICS_OBJECTS) \
+		$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.hpp \
+		include/kairtos/wheelleg_trajectory.h
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(WARN) -std=c++17 \
+		tests/wheelleg_trajectory_test.cpp $(WHEEL_LEG_KINEMATICS_OBJECTS) \
+		-lm -o $@
+
+wheelleg-kinematics-test: $(WHEEL_LEG_KINEMATICS_TEST) $(WHEEL_LEG_TRAJECTORY_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
 	./$(WHEEL_LEG_KINEMATICS_TEST)
+	./$(WHEEL_LEG_TRAJECTORY_TEST)
 	$(PYTHON) tests/wheelleg_kinematics_test.py
 	$(PYTHON) tests/wheelleg_ik_lift_test.py
+	$(PYTHON) tests/wheelleg_trajectory_test.py
 
 -include $(WHEEL_LEG_KINEMATICS_OBJECTS:.o=.d)
