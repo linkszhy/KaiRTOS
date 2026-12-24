@@ -6,13 +6,16 @@
 
 namespace {
 
+using kairtos::wheelleg::DifferentialKinematicsResult;
 using kairtos::wheelleg::KinematicsResult;
 using kairtos::wheelleg::LegGeometry;
+using kairtos::wheelleg::LegJacobian;
 using kairtos::wheelleg::Quaternion;
 using kairtos::wheelleg::RobotConfig;
 using kairtos::wheelleg::RobotState;
 using kairtos::wheelleg::Vec3;
 using kairtos::wheelleg::WheelPosition;
+using kairtos::wheelleg::WheelVelocity;
 
 /// @brief 把 C ABI 单腿几何复制为 C++ LegGeometry。
 /// @param source 调用者传入的 C 几何结构体。
@@ -187,6 +190,117 @@ int wheelleg_kinematics_forward(
     for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
         from_cpp_position(
             cpp_result.wheel_positions[leg], converted.wheel_positions[leg]);
+    }
+    *result = converted;
+    return 0;
+}
+
+/// @brief C ABI 单腿几何雅可比入口，输出行 x/y/z、列 [髋,膝] 的 3×2 矩阵。
+/// @param geometry 单腿真实三维几何指针。
+/// @param hip_angle_rad 髋俯仰角，单位 rad。
+/// @param knee_angle_rad 膝关节角，单位 rad。
+/// @param jacobian 成功时写入雅可比（m/rad）；失败时保持不变。
+/// @return 0 成功；空指针、非法几何/角度或非有限结果返回 1。
+int wheelleg_kinematics_leg_jacobian(
+    const WheelLegKinematicsLegGeometry* geometry,
+    double hip_angle_rad,
+    double knee_angle_rad,
+    WheelLegKinematicsLegJacobian* jacobian
+) {
+    if (geometry == nullptr || jacobian == nullptr) {
+        return 1;
+    }
+    const LegGeometry cpp_geometry = to_cpp_geometry(*geometry);
+    LegJacobian cpp_jacobian{};
+    if (!kairtos::wheelleg::compute_leg_jacobian(
+            cpp_geometry, hip_angle_rad, knee_angle_rad, cpp_jacobian)) {
+        return 1;
+    }
+    WheelLegKinematicsLegJacobian converted{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 2; ++column) {
+            converted.data[row][column] = cpp_jacobian.data[row][column];
+        }
+    }
+    *jacobian = converted;
+    return 0;
+}
+
+/// @brief C ABI 轮心相对速度入口，执行 v = J·qdot。
+/// @param jacobian 单腿 3×2 几何雅可比指针。
+/// @param hip_velocity_rad_s 髋俯仰角速度，单位 rad/s。
+/// @param knee_velocity_rad_s 膝关节角速度，单位 rad/s。
+/// @param velocity 成功时写入机体系相对线速度（m/s）；失败时保持不变。
+/// @return 0 成功；空指针、非有限输入/结果返回 1。
+int wheelleg_kinematics_wheel_velocity(
+    const WheelLegKinematicsLegJacobian* jacobian,
+    double hip_velocity_rad_s,
+    double knee_velocity_rad_s,
+    WheelLegKinematicsWheelVelocity* velocity
+) {
+    if (jacobian == nullptr || velocity == nullptr) {
+        return 1;
+    }
+    LegJacobian cpp_jacobian{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 2; ++column) {
+            cpp_jacobian.data[row][column] = jacobian->data[row][column];
+        }
+    }
+    WheelVelocity cpp_velocity{};
+    if (!kairtos::wheelleg::compute_wheel_velocity(
+            cpp_jacobian, hip_velocity_rad_s, knee_velocity_rad_s, cpp_velocity)) {
+        return 1;
+    }
+    *velocity = WheelLegKinematicsWheelVelocity{
+        cpp_velocity.x, cpp_velocity.y, cpp_velocity.z};
+    return 0;
+}
+
+/// @brief C ABI 12-DOF 整机微分运动学入口，返回四腿雅可比与四轮心相对速度。
+/// @param config C ABI 拓扑、超时与四腿真实几何。
+/// @param state 含关节位置/速度、有效标志与年龄的微分状态。
+/// @param result 成功时写入完整雅可比与速度；失败时保持不变。
+/// @return 0 成功；空指针、非法/过期状态、16-DOF 或非有限结果返回 1。
+int wheelleg_kinematics_differential(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsDifferentialState* state,
+    WheelLegKinematicsDifferentialResult* result
+) {
+    if (config == nullptr || state == nullptr || result == nullptr) {
+        return 1;
+    }
+    RobotConfig cpp_config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    cpp_config.joint_count = config->joint_count;
+    cpp_config.hip_abduction_actuated = config->hip_abduction_actuated != 0U;
+    cpp_config.observation_timeout_s = config->observation_timeout_s;
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        cpp_config.leg_geometry[leg] = to_cpp_geometry(config->legs[leg]);
+    }
+    RobotState cpp_state{};
+    cpp_state.joint_count = state->joint_count;
+    cpp_state.valid = state->valid != 0U;
+    cpp_state.age_s = state->age_s;
+    for (std::size_t i = 0; i < kairtos::wheelleg::kMaxJointCount; ++i) {
+        cpp_state.joint_positions_rad[i] = state->joint_positions_rad[i];
+        cpp_state.joint_velocities_rad_s[i] = state->joint_velocities_rad_s[i];
+    }
+    DifferentialKinematicsResult cpp_result{};
+    if (!kairtos::wheelleg::differential_kinematics(
+            cpp_state, cpp_config, cpp_result)) {
+        return 1;
+    }
+    WheelLegKinematicsDifferentialResult converted{};
+    for (std::size_t leg = 0; leg < kairtos::wheelleg::kLegCount; ++leg) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 2; ++column) {
+                converted.jacobians[leg].data[row][column] =
+                    cpp_result.jacobians[leg].data[row][column];
+            }
+        }
+        converted.wheel_velocities[leg].x = cpp_result.wheel_velocities[leg].x;
+        converted.wheel_velocities[leg].y = cpp_result.wheel_velocities[leg].y;
+        converted.wheel_velocities[leg].z = cpp_result.wheel_velocities[leg].z;
     }
     *result = converted;
     return 0;

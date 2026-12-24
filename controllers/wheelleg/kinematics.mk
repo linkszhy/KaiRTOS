@@ -41,7 +41,7 @@ $(WHEEL_LEG_KINEMATICS_LIB): $(WHEEL_LEG_KINEMATICS_OBJECTS)
 	@mkdir -p $(@D)
 	$(CXX) -shared $(LDFLAGS) $(WHEEL_LEG_KINEMATICS_EXPORT_LDFLAGS) $^ -lm -o $@
 
-# 原生测试覆盖几何、解析公式、默认站姿、非法输入、C ABI 与零堆分配。
+# 原生测试覆盖几何、解析公式、默认站姿、雅可比/中心差分、运动隔离、异常、C ABI 与零堆分配。
 $(WHEEL_LEG_KINEMATICS_TEST): tests/wheelleg_kinematics_test.cpp \
 		$(WHEEL_LEG_KINEMATICS_OBJECTS) \
 		$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.hpp \

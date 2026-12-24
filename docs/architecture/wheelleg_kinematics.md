@@ -1,6 +1,6 @@
 # 12-DOF 轮腿正运动学与坐标系规范
 
-[架构入口](README.md) · [统一控制接口](wheelleg_control_interface.md) · [12-DOF 模型说明](../../hal/sim/wheelleg/mjcf_12dof/README.md) · [C++ 几何描述](../../controllers/wheelleg/leg_geometry.hpp)
+[架构入口](README.md) · [统一控制接口](wheelleg_control_interface.md) · [微分运动学与几何雅可比](wheelleg_jacobian.md) · [C++ 几何描述](../../controllers/wheelleg/leg_geometry.hpp)
 
 今天建立的第一条运动学映射是：给定每条腿的髋俯仰角 `θ1`、膝角 `θ2` 共 8 个关节角 `q ∈ R^8`，用自己编写的 C++17 算法计算四个轮心相对 `base_link` 的三维坐标 `P ∈ R^(4×3)`。这是后续逆运动学、雅可比、腿部轨迹、姿态控制和主动越障的共同底座；今天没有进入动力学或 LQR。
 
@@ -78,6 +78,8 @@ T_B_Ci(θ) =
 - `forward_kinematics()` 要求 `state.valid=true`、`joint_count=12`、`sample_time_s/age_s` 有限、`age_s` 在 `[0, config.observation_timeout_s]`；默认阈值 0.10 s，`100 ms` 接受，`100.001 ms` 与 `1 s` 拒绝，失败不写结果；
 - C ABI 已升为 **v2**：`WheelLegKinematicsConfig` 增加 `observation_timeout_s`，`WheelLegKinematicsState` 增加 `age_s`，默认配置由 `wheelleg_kinematics_default_config()` 一并填入 0.10 s。`wheelleg_kinematics_forward()` 在 C ABI 内同样执行时效检查；`wheelleg_kinematics_forward_leg()` 保持离线无时效语义。
 
+Day 4 在同一 v2 上**向后兼容地新增**雅可比/轮心速度结构体与 `wheelleg_kinematics_leg_jacobian`、`wheelleg_kinematics_wheel_velocity`、`wheelleg_kinematics_differential`，既有 v2 结构布局与函数不变。接口、推导和验证见[轮腿微分运动学与几何雅可比](wheelleg_jacobian.md)。
+
 ## 5. MuJoCo 独立交叉验证
 
 [wheelleg_kinematics_test.py](../../tests/wheelleg_kinematics_test.py) 对 1000 组随机合法髋/膝角（髋 `[-2.58,2.58] rad`、膝 `[-2.65,2.65] rad`，固定随机种子 `20261223`）执行：
@@ -93,8 +95,8 @@ T_B_Ci(θ) =
 |---|---:|---:|
 | 随机组合 | 1000 | 1000 |
 | 验证位置 | 4000 | 4000 |
-| 最大位置误差 | `7.98e-13 mm` | `< 0.1 mm` |
-| RMS 位置误差 | `1.91e-13 mm` | 记录 |
+| 最大位置误差 | `7.581e-13 mm` | `< 0.1 mm` |
+| RMS 位置误差 | `1.934e-13 mm` | 记录 |
 | 默认站姿误差（四舍五入参考表） | `5.96e-4 mm` | `< 0.1 mm` |
 | 非法输入/过期状态拒绝 | 100%（100 ms 接受、100.001 ms/1 s 拒绝） | 100% |
 | NaN/Inf 注入误差守卫 | 注入参考坐标 NaN/Inf 均失败 | 必须失败 |

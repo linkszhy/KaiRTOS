@@ -8,17 +8,22 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <new>
+#include <random>
 #include <utility>
 
 namespace {
 
+using kairtos::wheelleg::DifferentialKinematicsResult;
 using kairtos::wheelleg::KinematicsResult;
 using kairtos::wheelleg::LegGeometry;
+using kairtos::wheelleg::LegJacobian;
 using kairtos::wheelleg::RobotConfig;
 using kairtos::wheelleg::RobotState;
 using kairtos::wheelleg::WheelPosition;
+using kairtos::wheelleg::WheelVelocity;
 
 int failures = 0;
 bool count_allocations = false;
@@ -99,6 +104,53 @@ bool same_c_result(
     return true;
 }
 
+/// @brief 构造含唯一标记值的微分运动学结果哨兵，用于验证失败不改输出。
+/// @return 所有雅可比元素与轮心速度被填入非零有限标记值的结果。
+DifferentialKinematicsResult sentinel_differential_result() {
+    DifferentialKinematicsResult result{};
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 2; ++column) {
+                result.jacobians[leg].data[row][column] =
+                    100.0 + 10.0 * static_cast<double>(leg) +
+                    static_cast<double>(row) + 0.1 * static_cast<double>(column);
+            }
+        }
+        result.wheel_velocities[leg] = {
+            1000.0 + static_cast<double>(leg),
+            -2000.0 - static_cast<double>(leg),
+            3000.0 + static_cast<double>(leg),
+        };
+    }
+    return result;
+}
+
+/// @brief 比较两个微分运动学结果所有字段是否完全相等。
+/// @param left 实际输出。
+/// @param right 预期哨兵。
+/// @return 所有雅可比元素与轮心速度 xyz 都精确相等返回 true。
+bool same_differential_result(
+    const DifferentialKinematicsResult& left,
+    const DifferentialKinematicsResult& right
+) {
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 2; ++column) {
+                if (left.jacobians[leg].data[row][column] !=
+                    right.jacobians[leg].data[row][column]) {
+                    return false;
+                }
+            }
+        }
+        if (left.wheel_velocities[leg].x != right.wheel_velocities[leg].x ||
+            left.wheel_velocities[leg].y != right.wheel_velocities[leg].y ||
+            left.wheel_velocities[leg].z != right.wheel_velocities[leg].z) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /// @brief 验证四条腿的非对称几何都被保存在 RobotConfig 中。
 void test_geometry_contract() {
     const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
@@ -137,6 +189,256 @@ void test_planar_two_link_equation() {
     check(close(position.x, expected_x), "planar x = -L1 sin(q1) - L2 sin(q1+q2)");
     check(close(position.y, 0.0), "planar y stays zero");
     check(close(position.z, expected_z), "planar z = -L1 cos(q1) - L2 cos(q1+q2)");
+}
+
+/// @brief 对比理想二连杆雅可比解析公式，并确认默认站姿四腿输出有限。
+void test_jacobian_analytic_and_default() {
+    LegGeometry geometry{};
+    geometry.hip_to_knee = {0.0, 0.0, -0.25};
+    geometry.knee_to_wheel = {0.0, 0.0, -0.20};
+    const double q1 = 0.3;
+    const double q2 = -0.4;
+    LegJacobian jacobian{};
+    check(kairtos::wheelleg::compute_leg_jacobian(
+              geometry, q1, q2, jacobian),
+          "ideal two-link Jacobian must solve");
+    const double c1 = std::cos(q1);
+    const double c12 = std::cos(q1 + q2);
+    const double s1 = std::sin(q1);
+    const double s12 = std::sin(q1 + q2);
+    check(close(jacobian.data[0][0], -0.25 * c1 - 0.20 * c12),
+          "ideal dx/dtheta_hip");
+    check(close(jacobian.data[0][1], -0.20 * c12),
+          "ideal dx/dtheta_knee");
+    check(close(jacobian.data[1][0], 0.0) && close(jacobian.data[1][1], 0.0),
+          "ideal Jacobian y row is zero");
+    check(close(jacobian.data[2][0], 0.25 * s1 + 0.20 * s12),
+          "ideal dz/dtheta_hip");
+    check(close(jacobian.data[2][1], 0.20 * s12),
+          "ideal dz/dtheta_knee");
+
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const RobotState state = make_default_state(config);
+    DifferentialKinematicsResult result{};
+    check(kairtos::wheelleg::differential_kinematics(state, config, result),
+          "default stance differential kinematics must solve");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 2; ++column) {
+                check(std::isfinite(result.jacobians[leg].data[row][column]),
+                      "default stance Jacobian must be finite");
+            }
+        }
+        check(result.wheel_velocities[leg].x == 0.0 &&
+              result.wheel_velocities[leg].y == 0.0 &&
+              result.wheel_velocities[leg].z == 0.0,
+              "default stance with static joints has zero relative wheel velocity");
+    }
+}
+
+/// @brief 对 1000 组随机四腿关节角用 epsilon=1e-6 中心差分核对解析雅可比。
+void test_central_difference() {
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    std::mt19937_64 generator(20261224ULL);
+    std::uniform_real_distribution<double> hip_distribution(-2.58, 2.58);
+    std::uniform_real_distribution<double> knee_distribution(-2.65, 2.65);
+    const double epsilon = 1e-6;
+    double max_error = 0.0;
+    for (std::size_t case_index = 0; case_index < 1000; ++case_index) {
+        for (std::size_t leg = 0; leg < 4; ++leg) {
+            const double hip = hip_distribution(generator);
+            const double knee = knee_distribution(generator);
+            const LegGeometry& geometry = config.leg_geometry[leg];
+            LegJacobian jacobian{};
+            check(kairtos::wheelleg::compute_leg_jacobian(
+                      geometry, hip, knee, jacobian),
+                  "random-angle Jacobian must solve");
+            for (std::size_t column = 0; column < 2; ++column) {
+                const double delta_hip = column == 0 ? epsilon : 0.0;
+                const double delta_knee = column == 1 ? epsilon : 0.0;
+                WheelPosition plus{};
+                WheelPosition minus{};
+                check(kairtos::wheelleg::forward_leg_kinematics(
+                          geometry, hip + delta_hip, knee + delta_knee, plus) &&
+                      kairtos::wheelleg::forward_leg_kinematics(
+                          geometry, hip - delta_hip, knee - delta_knee, minus),
+                      "central-difference FK must solve");
+                const double numeric_x = (plus.x - minus.x) / (2.0 * epsilon);
+                const double numeric_y = (plus.y - minus.y) / (2.0 * epsilon);
+                const double numeric_z = (plus.z - minus.z) / (2.0 * epsilon);
+                const double error_x =
+                    std::abs(jacobian.data[0][column] - numeric_x);
+                const double error_y =
+                    std::abs(jacobian.data[1][column] - numeric_y);
+                const double error_z =
+                    std::abs(jacobian.data[2][column] - numeric_z);
+                if (error_x > max_error) {
+                    max_error = error_x;
+                }
+                if (error_y > max_error) {
+                    max_error = error_y;
+                }
+                if (error_z > max_error) {
+                    max_error = error_z;
+                }
+            }
+        }
+    }
+    check(max_error < 1e-7,
+          "central finite-difference max element error must be < 1e-7 m/rad");
+    std::printf(
+        "PASS Jacobian central difference / 1000 random angle sets / 4000 legs / "
+        "max=%.3e m/rad (<1e-7)\n", max_error
+    );
+}
+
+/// @brief 验证关节静止、仅轮自转、仅髋运动以及 v=J*qdot 的关系。
+void test_velocity_relations() {
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    RobotState state = make_default_state(config);
+    DifferentialKinematicsResult result{};
+    check(kairtos::wheelleg::differential_kinematics(state, config, result),
+          "static-joint differential kinematics must solve");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(result.wheel_velocities[leg].x == 0.0 &&
+              result.wheel_velocities[leg].y == 0.0 &&
+              result.wheel_velocities[leg].z == 0.0,
+              "static joints produce zero wheel-center relative velocity");
+    }
+
+    // 仅四个驱动轮自转：轮心位于轮轴上，绕轴自转不产生相对 base_link 的平移。
+    state = make_default_state(config);
+    for (std::size_t wheel = 0; wheel < 4; ++wheel) {
+        state.joint_positions_rad[8 + wheel] = 0.3 + 0.2 * static_cast<double>(wheel);
+        state.joint_velocities_rad_s[8 + wheel] = 2.0 + static_cast<double>(wheel);
+    }
+    check(kairtos::wheelleg::differential_kinematics(state, config, result),
+          "wheel-only spin differential kinematics must solve");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        check(result.wheel_velocities[leg].x == 0.0 &&
+              result.wheel_velocities[leg].y == 0.0 &&
+              result.wheel_velocities[leg].z == 0.0,
+              "wheel-only self rotation produces zero wheel-center relative velocity");
+    }
+
+    // 仅 FL 髋关节运动：v 必须等于 J 的第一列，其余腿速度为零。
+    state = make_default_state(config);
+    state.joint_velocities_rad_s[0] = 0.73;
+    check(kairtos::wheelleg::differential_kinematics(state, config, result),
+          "FL-hip-only differential kinematics must solve");
+    const WheelVelocity& expected = result.wheel_velocities[0];
+    check(close(expected.x, 0.73 * result.jacobians[0].data[0][0]),
+          "FL hip-only vx equals Jacobian column 0 row x");
+    check(close(expected.y, 0.73 * result.jacobians[0].data[1][0]),
+          "FL hip-only vy equals Jacobian column 0 row y");
+    check(close(expected.z, 0.73 * result.jacobians[0].data[2][0]),
+          "FL hip-only vz equals Jacobian column 0 row z");
+    for (std::size_t leg = 1; leg < 4; ++leg) {
+        check(result.wheel_velocities[leg].x == 0.0 &&
+              result.wheel_velocities[leg].y == 0.0 &&
+              result.wheel_velocities[leg].z == 0.0,
+              "non-moving legs have zero wheel-center velocity");
+    }
+
+    WheelVelocity velocity{};
+    check(kairtos::wheelleg::compute_wheel_velocity(
+              result.jacobians[0], 0.73, 0.0, velocity),
+          "compute_wheel_velocity hip-only must solve");
+    check(close(velocity.x, expected.x) && close(velocity.y, expected.y) &&
+          close(velocity.z, expected.z),
+          "compute_wheel_velocity agrees with differential_kinematics");
+}
+
+/// @brief 验证奇异姿态、非法几何/角速度、过期状态和 16-DOF 拒绝及输出保护。
+void test_jacobian_rejections() {
+    LegGeometry ideal{};
+    ideal.hip_to_knee = {0.0, 0.0, -0.25};
+    ideal.knee_to_wheel = {0.0, 0.0, -0.20};
+    LegJacobian singular{};
+    check(kairtos::wheelleg::compute_leg_jacobian(ideal, 0.4, 0.0, singular),
+          "singular ideal posture still returns a Jacobian");
+    bool finite = true;
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 2; ++column) {
+            finite = finite && std::isfinite(singular.data[row][column]);
+        }
+    }
+    const double cross_x = singular.data[1][0] * singular.data[2][1] -
+        singular.data[2][0] * singular.data[1][1];
+    const double cross_y = singular.data[2][0] * singular.data[0][1] -
+        singular.data[0][0] * singular.data[2][1];
+    const double cross_z = singular.data[0][0] * singular.data[1][1] -
+        singular.data[1][0] * singular.data[0][1];
+    check(finite, "singular Jacobian must contain no NaN/Inf");
+    check(std::sqrt(cross_x * cross_x + cross_y * cross_y + cross_z * cross_z) < 1e-12,
+          "fully extended ideal leg Jacobian is rank-deficient");
+    WheelVelocity singular_velocity{};
+    check(kairtos::wheelleg::compute_wheel_velocity(
+              singular, 0.4, -0.7, singular_velocity),
+          "rank-deficient Jacobian is allowed for velocity mapping");
+
+    LegGeometry bad_geometry = ideal;
+    bad_geometry.knee_rotation = {0.0, 0.0, 0.0, 0.0};
+    LegJacobian guarded_jacobian{};
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 2; ++column) {
+            guarded_jacobian.data[row][column] = 123.0 + row + 0.1 * column;
+        }
+    }
+    const LegJacobian jacobian_sentinel = guarded_jacobian;
+    check(!kairtos::wheelleg::compute_leg_jacobian(
+              bad_geometry, 0.2, -0.4, guarded_jacobian),
+          "invalid geometry must reject Jacobian");
+    check(std::memcmp(&guarded_jacobian, &jacobian_sentinel,
+                      sizeof(LegJacobian)) == 0,
+          "failed Jacobian leaves output unchanged");
+    check(!kairtos::wheelleg::compute_leg_jacobian(
+              ideal, std::numeric_limits<double>::quiet_NaN(), 0.0,
+              guarded_jacobian),
+          "NaN Jacobian angle rejected");
+
+    WheelVelocity velocity{11.0, 22.0, 33.0};
+    const WheelVelocity velocity_sentinel = velocity;
+    check(!kairtos::wheelleg::compute_wheel_velocity(
+              singular, std::numeric_limits<double>::quiet_NaN(), 0.0, velocity),
+          "NaN hip velocity rejected");
+    check(velocity.x == velocity_sentinel.x && velocity.y == velocity_sentinel.y &&
+          velocity.z == velocity_sentinel.z,
+          "invalid velocity leaves output unchanged");
+    LegJacobian bad_jacobian = singular;
+    bad_jacobian.data[1][1] = std::numeric_limits<double>::infinity();
+    check(!kairtos::wheelleg::compute_wheel_velocity(
+              bad_jacobian, 0.1, 0.2, velocity),
+          "Inf Jacobian element rejected for velocity mapping");
+
+    const RobotConfig config = kairtos::wheelleg::make_wheelleg_12dof_config();
+    DifferentialKinematicsResult guarded = sentinel_differential_result();
+    const DifferentialKinematicsResult sentinel = guarded;
+    RobotState state = make_default_state(config);
+    state.joint_velocities_rad_s[3] = std::numeric_limits<double>::quiet_NaN();
+    check(!kairtos::wheelleg::differential_kinematics(state, config, guarded),
+          "NaN leg angular velocity rejected");
+    check(same_differential_result(guarded, sentinel),
+          "NaN velocity failure keeps differential result unchanged");
+    state = make_default_state(config);
+    state.age_s = 0.100001;
+    check(!kairtos::wheelleg::differential_kinematics(state, config, guarded),
+          "expired differential state rejected");
+    check(same_differential_result(guarded, sentinel),
+          "expired-state failure keeps differential result unchanged");
+    state = make_default_state(config);
+    state.joint_velocities_rad_s[10] = std::numeric_limits<double>::infinity();
+    check(!kairtos::wheelleg::differential_kinematics(state, config, guarded),
+          "non-finite wheel-joint state velocity rejected");
+
+    const RobotConfig config16 = kairtos::wheelleg::make_wheelleg_16dof_config();
+    RobotState state16{};
+    state16.valid = true;
+    state16.joint_count = 16;
+    check(!kairtos::wheelleg::differential_kinematics(state16, config16, guarded),
+          "16-DOF differential kinematics rejected");
+    check(same_differential_result(guarded, sentinel),
+          "16-DOF failure keeps differential result unchanged");
 }
 
 /// @brief 验证默认站姿四轮坐标与题目给出的 MuJoCo 参考值一致。
@@ -357,6 +659,102 @@ void test_c_abi() {
     check(wheelleg_kinematics_forward(&c_config, &age_state, &guarded) != 0,
           "C ABI rejects NaN age");
     check(same_c_result(guarded, age_sentinel), "C ABI stale failure keeps result unchanged");
+
+    WheelLegKinematicsLegJacobian c_jacobian{};
+    check(wheelleg_kinematics_leg_jacobian(
+              &c_config.legs[0], 0.550, -1.125, &c_jacobian) == 0,
+          "C ABI single-leg Jacobian");
+    LegJacobian cpp_jacobian{};
+    check(kairtos::wheelleg::compute_leg_jacobian(
+              robot.leg_geometry[0], 0.550, -1.125, cpp_jacobian),
+          "C++ single-leg Jacobian reference");
+    for (std::size_t row = 0; row < 3; ++row) {
+        for (std::size_t column = 0; column < 2; ++column) {
+            check(close(c_jacobian.data[row][column],
+                        cpp_jacobian.data[row][column]),
+                  "C ABI Jacobian equals C++");
+        }
+    }
+    WheelLegKinematicsWheelVelocity c_velocity{};
+    check(wheelleg_kinematics_wheel_velocity(
+              &c_jacobian, 0.31, -0.27, &c_velocity) == 0,
+          "C ABI wheel velocity");
+    WheelVelocity cpp_velocity{};
+    check(kairtos::wheelleg::compute_wheel_velocity(
+              cpp_jacobian, 0.31, -0.27, cpp_velocity),
+          "C++ wheel velocity reference");
+    check(close(c_velocity.x, cpp_velocity.x) &&
+          close(c_velocity.y, cpp_velocity.y) &&
+          close(c_velocity.z, cpp_velocity.z),
+          "C ABI wheel velocity equals C++");
+    check(wheelleg_kinematics_leg_jacobian(
+              &c_config.legs[0], 0.55, -1.125, nullptr) != 0 &&
+          wheelleg_kinematics_wheel_velocity(
+              &c_jacobian, 0.31, -0.27, nullptr) != 0,
+          "C ABI Jacobian/velocity null output rejected");
+
+    WheelLegKinematicsDifferentialState differential_state{};
+    differential_state.joint_count = 12;
+    differential_state.valid = 1;
+    differential_state.age_s = 0.0;
+    for (std::size_t i = 0; i < 12; ++i) {
+        differential_state.joint_positions_rad[i] = c_state.joint_positions_rad[i];
+        differential_state.joint_velocities_rad_s[i] = 0.0;
+    }
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        differential_state.joint_velocities_rad_s[2 * leg] = 0.11 + 0.03 * leg;
+        differential_state.joint_velocities_rad_s[2 * leg + 1] = -0.17 - 0.02 * leg;
+    }
+    WheelLegKinematicsDifferentialResult differential_result{};
+    check(wheelleg_kinematics_differential(
+              &c_config, &differential_state, &differential_result) == 0,
+          "C ABI differential kinematics");
+    RobotState cpp_state = make_default_state(robot);
+    for (std::size_t i = 0; i < 12; ++i) {
+        cpp_state.joint_velocities_rad_s[i] =
+            differential_state.joint_velocities_rad_s[i];
+    }
+    DifferentialKinematicsResult cpp_differential{};
+    check(kairtos::wheelleg::differential_kinematics(
+              cpp_state, robot, cpp_differential),
+          "C++ differential kinematics reference");
+    for (std::size_t leg = 0; leg < 4; ++leg) {
+        for (std::size_t row = 0; row < 3; ++row) {
+            for (std::size_t column = 0; column < 2; ++column) {
+                check(close(differential_result.jacobians[leg].data[row][column],
+                            cpp_differential.jacobians[leg].data[row][column]),
+                      "C ABI differential Jacobian equals C++");
+            }
+        }
+        check(close(differential_result.wheel_velocities[leg].x,
+                    cpp_differential.wheel_velocities[leg].x) &&
+              close(differential_result.wheel_velocities[leg].y,
+                    cpp_differential.wheel_velocities[leg].y) &&
+              close(differential_result.wheel_velocities[leg].z,
+                    cpp_differential.wheel_velocities[leg].z),
+              "C ABI differential wheel velocity equals C++");
+    }
+    const WheelLegKinematicsDifferentialResult differential_sentinel =
+        differential_result;
+    differential_state.joint_velocities_rad_s[0] =
+        std::numeric_limits<double>::quiet_NaN();
+    check(wheelleg_kinematics_differential(
+              &c_config, &differential_state, &differential_result) != 0,
+          "C ABI rejects NaN leg velocity");
+    check(std::memcmp(&differential_result, &differential_sentinel,
+                      sizeof(differential_result)) == 0,
+          "C ABI differential failure keeps result unchanged");
+    differential_state.joint_velocities_rad_s[0] = 0.0;
+    differential_state.age_s = 0.100001;
+    check(wheelleg_kinematics_differential(
+              &c_config, &differential_state, &differential_result) != 0,
+          "C ABI rejects expired differential state");
+    check(std::memcmp(&differential_result, &differential_sentinel,
+                      sizeof(differential_result)) == 0,
+          "C ABI expired differential failure keeps result unchanged");
+    check(wheelleg_kinematics_differential(
+              nullptr, &differential_state, &differential_result) != 0,
+          "C ABI differential null config rejected");
 }
 
 /// @brief 统计实时正运动学调用期间的全局 new 次数，确认栈上计算无堆分配。
@@ -389,6 +787,41 @@ void test_zero_allocation() {
     }
     count_allocations = false;
     check(allocation_count == 0, "C ABI forward kinematics allocated heap memory");
+
+    RobotState moving_state = state;
+    for (std::size_t i = 0; i < 8; ++i) {
+        moving_state.joint_velocities_rad_s[i] = 0.1 * static_cast<double>(i + 1);
+    }
+    DifferentialKinematicsResult differential_result{};
+    allocation_count = 0;
+    count_allocations = true;
+    for (int i = 0; i < 10000; ++i) {
+        const bool solved = kairtos::wheelleg::differential_kinematics(
+            moving_state, config, differential_result);
+        (void)solved;
+    }
+    count_allocations = false;
+    check(allocation_count == 0, "differential_kinematics allocated heap memory");
+
+    WheelLegKinematicsDifferentialState c_differential_state{};
+    c_differential_state.joint_count = 12;
+    c_differential_state.valid = 1;
+    for (std::size_t i = 0; i < 12; ++i) {
+        c_differential_state.joint_positions_rad[i] =
+            c_state.joint_positions_rad[i];
+        c_differential_state.joint_velocities_rad_s[i] =
+            moving_state.joint_velocities_rad_s[i];
+    }
+    WheelLegKinematicsDifferentialResult c_differential_result{};
+    allocation_count = 0;
+    count_allocations = true;
+    for (int i = 0; i < 1000; ++i) {
+        wheelleg_kinematics_differential(
+            &c_config, &c_differential_state, &c_differential_result);
+    }
+    count_allocations = false;
+    check(allocation_count == 0,
+          "C ABI differential kinematics allocated heap memory");
 }
 
 }  // namespace
@@ -426,6 +859,10 @@ void operator delete(void* pointer, std::size_t ignored_size) noexcept {
 int main() {
     test_geometry_contract();
     test_planar_two_link_equation();
+    test_jacobian_analytic_and_default();
+    test_central_difference();
+    test_velocity_relations();
+    test_jacobian_rejections();
     test_default_stance_reference();
     test_invalid_inputs();
     test_c_abi();
@@ -436,7 +873,8 @@ int main() {
     }
     std::printf(
         "PASS wheelleg kinematics / 12-DOF geometry, planar equation, default stance, "
-        "invalid inputs, C ABI, zero allocation\n"
+        "geometric Jacobians, central differences, velocity isolation, invalid inputs, "
+        "C ABI v2 additive differential API, zero allocation\n"
     );
     return 0;
 }

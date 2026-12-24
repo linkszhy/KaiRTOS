@@ -70,6 +70,30 @@ typedef struct WheelLegKinematicsResult {
     WheelLegKinematicsWheelPosition wheel_positions[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 轮心坐标。 */
 } WheelLegKinematicsResult;
 
+typedef struct WheelLegKinematicsLegJacobian {
+    double data[3][2]; /**< data[坐标轴 x/y/z][关节列 髋/膝]，单位 m/rad。 */
+} WheelLegKinematicsLegJacobian;
+
+typedef struct WheelLegKinematicsWheelVelocity {
+    double x; /**< 相对 base_link 的机体系 x 向速度，单位 m/s。 */
+    double y; /**< 相对 base_link 的机体系 y 向速度，单位 m/s。 */
+    double z; /**< 相对 base_link 的机体系 z 向速度，单位 m/s。 */
+} WheelLegKinematicsWheelVelocity;
+
+/* 新增类型而不是修改既有 WheelLegKinematicsState，保持 v2 现有结构体布局兼容。 */
+typedef struct WheelLegKinematicsDifferentialState {
+    uint32_t joint_count;             /**< 主动关节数；必须为 12。 */
+    uint32_t valid;                   /**< 状态有效标志；0 无效，非 0 有效。 */
+    double age_s;                     /**< 状态年龄，单位 s；须位于 [0, observation_timeout_s]。 */
+    double joint_positions_rad[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角，前 8 项为四腿髋/膝。 */
+    double joint_velocities_rad_s[WHEEL_LEG_KINEMATICS_MAX_JOINTS]; /**< 主动关节角速度，前 8 项为四腿髋/膝。 */
+} WheelLegKinematicsDifferentialState;
+
+typedef struct WheelLegKinematicsDifferentialResult {
+    WheelLegKinematicsLegJacobian jacobians[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< FL、FR、RL、RR 的 3×2 几何雅可比。 */
+    WheelLegKinematicsWheelVelocity wheel_velocities[WHEEL_LEG_KINEMATICS_LEG_COUNT]; /**< 四轮心相对 base_link 的速度。 */
+} WheelLegKinematicsDifferentialResult;
+
 /* 返回正运动学 C ABI 版本；当前为 2（v2 起整机入口校验状态年龄与配置超时）。 */
 WHEEL_LEG_KINEMATICS_API uint32_t wheelleg_kinematics_abi_version(void);
 
@@ -101,6 +125,39 @@ WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_forward(
     const WheelLegKinematicsConfig* config,
     const WheelLegKinematicsState* state,
     WheelLegKinematicsResult* result
+);
+
+/*
+ * 计算单腿 3×2 几何雅可比；几何/角度非法时返回非零且不写 jacobian。
+ * 输出行顺序 x/y/z、列顺序 [髋, 膝]，单位 m/rad；y 向安装偏角保留。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_leg_jacobian(
+    const WheelLegKinematicsLegGeometry* geometry,
+    double hip_angle_rad,
+    double knee_angle_rad,
+    WheelLegKinematicsLegJacobian* jacobian
+);
+
+/*
+ * 计算轮心相对 base_link 的速度 v = J·qdot；非法输入返回非零且不写 velocity。
+ * 允许降秩雅可比；不使用机身速度，也不包含驱动轮绕自身轴的自转。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_wheel_velocity(
+    const WheelLegKinematicsLegJacobian* jacobian,
+    double hip_velocity_rad_s,
+    double knee_velocity_rad_s,
+    WheelLegKinematicsWheelVelocity* velocity
+);
+
+/*
+ * 12-DOF 整机微分运动学 C ABI 扩展入口；只接受 12-DOF 有效未超时状态。
+ * 输出四腿几何雅可比与四轮心相对 base_link 速度；失败返回非零且不写 result。
+ * 这是 v2 接口的向后兼容新增；既有函数和结构体布局保持不变。
+ */
+WHEEL_LEG_KINEMATICS_API int wheelleg_kinematics_differential(
+    const WheelLegKinematicsConfig* config,
+    const WheelLegKinematicsDifferentialState* state,
+    WheelLegKinematicsDifferentialResult* result
 );
 
 #ifdef __cplusplus

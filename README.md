@@ -63,7 +63,9 @@ make compare    # 比较 0、40、80 ms 三组观测延迟
 
 仿真是独立于小车 C 闭环的 Python HAL 层：物理步长沿用模型 `2 ms`，控制器 `50 Hz`。默认控制路径为 [统一 C++ 接口](docs/architecture/wheelleg_control_interface.md)：`RobotObservation -> WheelLegStateEstimator -> RobotState`，再与 `MotionCommand` 和集中了质量/惯量/关节/执行器/控制参数的 `RobotConfig` 一起送入 `Controller::update -> RobotAction`。当前迁移的速度控制器继续做默认站姿、轮速前馈、车身速度反馈、两级限幅和诊断；v0.1 原始实现与旧 C ABI 保留作同输入比较，旧 Python 参考控制器也可用 `--controller reference` 选择。`--delay-ms` 保持“最新不晚于目标时刻”的延迟语义，`--csv` 逐周期记录真值状态、选中观测、目标和诊断。
 
-正运动学由 [kinematics.cpp](controllers/wheelleg/kinematics.cpp) 独立计算 8 个髋/膝角到四个轮心相对 `base_link` 的坐标；真实逐腿几何见 [leg_geometry.hpp](controllers/wheelleg/leg_geometry.hpp)，坐标系/公式/验证结果见[轮腿正运动学与坐标系规范](docs/architecture/wheelleg_kinematics.md)。1000 组随机关节角、4000 个轮心与 MuJoCo `mj_forward()` 的最大误差约 `7.98e-13 mm`，且实时计算零堆分配。
+正运动学由 [kinematics.cpp](controllers/wheelleg/kinematics.cpp) 独立计算 8 个髋/膝角到四个轮心相对 `base_link` 的坐标；真实逐腿几何见 [leg_geometry.hpp](controllers/wheelleg/leg_geometry.hpp)，坐标系/公式/验证结果见[轮腿正运动学与坐标系规范](docs/architecture/wheelleg_kinematics.md)。1000 组随机关节角、4000 个轮心与 MuJoCo `mj_forward()` 的最大误差约 `7.581e-13 mm`，且实时计算零堆分配。
+
+微分运动学在同一三维链上计算 3×2 几何雅可比 `J` 与轮心相对 base_link 的线速度 `v=J·qdot`；不含机身运动或轮自转。原生中心有限差分最大元素误差 `1.731e-10 m/rad`，1000 组 MuJoCo `mj_jacGeom` 的 24000 个元素最大误差 `7.216e-16 m/rad`，`mj_objectVelocity` 的轮心速度最大误差 `1.998e-15 m/s`。推导、C ABI v2 兼容扩展与结果见[轮腿微分运动学与几何雅可比](docs/architecture/wheelleg_jacobian.md)。
 
 **Windows 一键启动**：首次运行会自动创建项目内的 `.venv` 并安装依赖，之后直接打开查看器。
 

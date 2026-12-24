@@ -1,4 +1,4 @@
-"""用真实 MuJoCo mj_forward 对 C++ 12-DOF 正运动学进行 1000 组交叉验证。"""
+"""用真实 MuJoCo mj_forward/mj_jacGeom 对 C++ 12-DOF FK 与微分运动学做 1000 组交叉验证。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT))
 try:
     import mujoco
     import numpy as np
+    from hal.sim.wheelleg.constants import WHEEL_JOINT_NAMES
     from hal.sim.wheelleg.kinematics import KinematicsAdapter
     from hal.sim.wheelleg.model import WheelLegModel
 except ImportError as exc:  # pragma: no cover - optional dependency path
@@ -30,6 +31,8 @@ except ImportError as exc:  # pragma: no cover - optional dependency path
 SEED = 20261223
 RANDOM_CONFIGURATIONS = 1000
 MAX_ERROR_MM = 0.1
+MAX_JACOBIAN_ERROR = 1e-8
+MAX_VELOCITY_ERROR_MPS = 1e-7
 DEFAULT_ANGLES_RAD = np.array([0.550, -1.125] * 4, dtype=np.float64)
 DEFAULT_REFERENCE_M = np.array(
     [
@@ -53,13 +56,13 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def _wheel_visual_centers(model: WheelLegModel) -> np.ndarray:
-    """读取四个轮碰撞圆柱几何中心相对 base_link 的机体系坐标。
+def _wheel_geometry_ids(model: WheelLegModel) -> list[int]:
+    """查找四个轮碰撞圆柱 geom 的 MuJoCo id。
 
     参数：
-        model: 已执行 mj_forward 的真实 MuJoCo 12-DOF 模型。
+        model: 真实 12-DOF MuJoCo 模型。
     返回：
-        shape=(4,3) 的机体系轮心坐标，单位 m，顺序 FL、FR、RL、RR。
+        顺序 FL、FR、RL、RR 的碰撞圆柱 geom id 列表。
     """
     geom_ids = []
     leg_names = ("fl", "fr", "rl", "rr")
@@ -75,11 +78,89 @@ def _wheel_visual_centers(model: WheelLegModel) -> np.ndarray:
         if len(matches) != 1:
             raise AssertionError(f"{leg} wheel collision cylinder count={len(matches)}")
         geom_ids.append(matches[0])
+    return geom_ids
+
+
+def _wheel_visual_centers(model: WheelLegModel) -> np.ndarray:
+    """读取四个轮碰撞圆柱几何中心相对 base_link 的机体系坐标。
+
+    参数：
+        model: 已执行 mj_forward 的真实 MuJoCo 12-DOF 模型。
+    返回：
+        shape=(4,3) 的机体系轮心坐标，单位 m，顺序 FL、FR、RL、RR。
+    """
+    geom_ids = _wheel_geometry_ids(model)
     world = np.asarray(model.data.geom_xpos[geom_ids], dtype=np.float64)
     base_world = np.asarray(model.data.xpos[model._base_body_id], dtype=np.float64)
     rotation = np.asarray(model.data.xmat[model._base_body_id], dtype=np.float64).reshape(3, 3)
     # 行向量版本：p_body^T = R^T (p_world - p_base)  =>  p_body = Δp @ R。
     return (world - base_world) @ rotation
+
+
+def _leg_jacobian_dof_columns(model: WheelLegModel) -> list[tuple[int, int]]:
+    """取得每条腿髋俯仰与膝自由度在 MuJoCo qvel/Jacobian 中的列号。
+
+    参数：
+        model: 真实 12-DOF MuJoCo 模型。
+    返回：
+        FL、FR、RL、RR 的 (髋 dof 列, 膝 dof 列) 列表；自由基占前 6 列。
+    """
+    columns = []
+    for leg in ("fl", "fr", "rl", "rr"):
+        columns.append(tuple(
+            int(model.model.jnt_dofadr[model._joint_ids[f"{leg}_{part}_joint"]])
+            for part in ("hip_pitch", "knee")
+        ))
+    return columns
+
+
+def _mujoco_jacobians(
+    model: WheelLegModel,
+    geom_ids: list[int],
+    dof_columns: list[tuple[int, int]],
+) -> np.ndarray:
+    """用 MuJoCo mj_jacGeom 取轮心世界雅可比，选腿 DOF 列并旋转到机体系。
+
+    参数：
+        model: 已 mj_forward 的真实 12-DOF MuJoCo 模型。
+        geom_ids: FL、FR、RL、RR 的轮碰撞圆柱 geom id。
+        dof_columns: 每腿对应的 (髋 dof 列, 膝 dof 列)。
+    返回：
+        shape=(4,3,2) 的机体系几何雅可比，单位 m/rad。
+    """
+    nv = model.model.nv
+    jacobian_world = np.zeros((3, nv), dtype=np.float64)
+    angular_world = np.zeros((3, nv), dtype=np.float64)
+    rotation = np.asarray(model.data.xmat[model._base_body_id], dtype=np.float64).reshape(3, 3)
+    result = np.zeros((4, 3, 2), dtype=np.float64)
+    for leg, geom_id in enumerate(geom_ids):
+        mujoco.mj_jacGeom(model.model, model.data, jacobian_world, angular_world, geom_id)
+        columns = list(dof_columns[leg])
+        # v_body = R_base^T v_world，因此机体系雅可比 = R_base^T J_world_selected。
+        result[leg] = rotation.T @ jacobian_world[:, columns]
+    return result
+
+
+def _mujoco_wheel_relative_velocities(
+    model: WheelLegModel, geom_ids: list[int]
+) -> np.ndarray:
+    """用 MuJoCo mj_objectVelocity 取轮碰撞圆柱中心的机体系线速度。
+
+    参数：
+        model: 已写入零底座速度、随机关节速度并执行 mj_forward 的模型。
+        geom_ids: FL、FR、RL、RR 的轮碰撞圆柱 geom id。
+    返回：
+        shape=(4,3) 的轮心相对 base_link 速度，单位 m/s；底座 qvel 为零。
+    """
+    rotation = np.asarray(model.data.xmat[model._base_body_id], dtype=np.float64).reshape(3, 3)
+    result = np.zeros((4, 3), dtype=np.float64)
+    for leg, geom_id in enumerate(geom_ids):
+        velocity = np.zeros(6, dtype=np.float64)
+        mujoco.mj_objectVelocity(
+            model.model, model.data, mujoco.mjtObj.mjOBJ_GEOM, geom_id, velocity, 0
+        )
+        result[leg] = rotation.T @ velocity[3:6]
+    return result
 
 
 def _position_errors_mm(
@@ -110,12 +191,69 @@ def _position_errors_mm(
     return errors_mm
 
 
+def _jacobian_errors(
+    cpp_jacobians: np.ndarray,
+    mujoco_jacobians: np.ndarray,
+    case_index: int,
+) -> np.ndarray:
+    """检查 C++/MuJoCo 雅可比形状与有限性，返回逐元素绝对误差。
+
+    参数：
+        cpp_jacobians: C++ 输出的 shape=(4,3,2) 几何雅可比，单位 m/rad。
+        mujoco_jacobians: MuJoCo 机体系雅可比，shape=(4,3,2)，单位 m/rad。
+        case_index: 当前随机配置编号，用于失败诊断。
+    返回：
+        shape=(4,3,2) 的绝对误差，单位 m/rad；含 NaN/Inf 时抛出 AssertionError。
+    """
+    cpp = np.asarray(cpp_jacobians, dtype=np.float64)
+    mujoco = np.asarray(mujoco_jacobians, dtype=np.float64)
+    check(cpp.shape == (4, 3, 2) and mujoco.shape == (4, 3, 2),
+          f"Jacobian shape error at case {case_index}")
+    check(np.isfinite(cpp).all(), f"non-finite C++ Jacobian at case {case_index}")
+    check(np.isfinite(mujoco).all(),
+          f"non-finite MuJoCo Jacobian at case {case_index}")
+    errors = np.abs(cpp - mujoco)
+    check(np.isfinite(errors).all(),
+          f"non-finite Jacobian error at case {case_index}")
+    return errors
+
+
+def _velocity_errors(
+    cpp_velocities: np.ndarray,
+    mujoco_velocities: np.ndarray,
+    case_index: int,
+) -> np.ndarray:
+    """检查 C++/MuJoCo 轮心相对速度形状与有限性，返回逐分量绝对误差。
+
+    参数：
+        cpp_velocities: C++ 输出的 shape=(4,3) 相对速度，单位 m/s。
+        mujoco_velocities: MuJoCo 机体系轮心速度，shape=(4,3)，单位 m/s。
+        case_index: 当前随机配置编号，用于失败诊断。
+    返回：
+        shape=(4,3) 的绝对误差，单位 m/s；含 NaN/Inf 时抛出 AssertionError。
+    """
+    cpp = np.asarray(cpp_velocities, dtype=np.float64)
+    mujoco = np.asarray(mujoco_velocities, dtype=np.float64)
+    check(cpp.shape == (4, 3) and mujoco.shape == (4, 3),
+          f"wheel velocity shape error at case {case_index}")
+    check(np.isfinite(cpp).all(),
+          f"non-finite C++ wheel velocity at case {case_index}")
+    check(np.isfinite(mujoco).all(),
+          f"non-finite MuJoCo wheel velocity at case {case_index}")
+    errors = np.abs(cpp - mujoco)
+    check(np.isfinite(errors).all(),
+          f"non-finite wheel velocity error at case {case_index}")
+    return errors
+
+
 def _set_pose_and_angles(
     model: WheelLegModel,
     angles_rad: np.ndarray,
     base_position_m: np.ndarray,
     base_quaternion_wxyz: np.ndarray,
     wheel_positions_rad: np.ndarray,
+    leg_velocities_rad_s: np.ndarray | None = None,
+    wheel_velocities_rad_s: np.ndarray | None = None,
 ) -> None:
     """写入任意浮动基姿态、8 个腿角与 4 个轮角后执行 MuJoCo mj_forward。
 
@@ -125,6 +263,8 @@ def _set_pose_and_angles(
         base_position_m: 浮动基世界系位置 xyz，单位 m。
         base_quaternion_wxyz: 浮动基世界系姿态四元数 wxyz。
         wheel_positions_rad: 四个轮的任意转动角，用来确认轮心位置不受自转影响。
+        leg_velocities_rad_s: 可选 8 个髋/膝角速度，单位 rad/s。
+        wheel_velocities_rad_s: 可选 4 个轮自转角速度，单位 rad/s。
     """
     data = model.data
     data.qpos[0:3] = base_position_m
@@ -134,6 +274,14 @@ def _set_pose_and_angles(
         data.qpos[address] = float(angle)
     data.qpos[model._wheel_qpos_adr] = wheel_positions_rad
     data.qvel[:] = 0.0
+    if leg_velocities_rad_s is not None:
+        for name, velocity in zip(model.leg_joint_names, leg_velocities_rad_s):
+            address = int(model.model.jnt_dofadr[model._joint_ids[name]])
+            data.qvel[address] = float(velocity)
+    if wheel_velocities_rad_s is not None:
+        for name, velocity in zip(WHEEL_JOINT_NAMES, wheel_velocities_rad_s):
+            address = int(model.model.jnt_dofadr[model._joint_ids[name]])
+            data.qvel[address] = float(velocity)
     mujoco.mj_forward(model.model, data)
 
 
@@ -154,18 +302,23 @@ def test_default_stance():
 
 
 def test_random_mujoco_cross_validation():
-    """1000 组合法随机关节角 × 4 轮 = 4000 个位置，与 MuJoCo 独立比较。"""
+    """1000 组随机姿态同时验证 4000 个轮心坐标、4000 个雅可比与轮心速度。"""
     rng = np.random.default_rng(SEED)
     adapter = KinematicsAdapter()
     model = WheelLegModel()
+    geom_ids = _wheel_geometry_ids(model)
+    dof_columns = _leg_jacobian_dof_columns(model)
     lower = np.array([-2.58, -2.65] * 4, dtype=np.float64)
     upper = np.array([2.58, 2.65] * 4, dtype=np.float64)
     squared_error_sum_mm2 = 0.0
     max_error_mm = 0.0
+    max_jacobian_error = 0.0
+    max_velocity_error = 0.0
     max_case = -1
     worst_leg = -1
     for case_index in range(RANDOM_CONFIGURATIONS):
         angles = rng.uniform(lower, upper)
+        leg_velocities = rng.uniform(-2.0, 2.0, size=8)
         base_position = rng.uniform(-1.0, 1.0, size=3)
         axis = rng.normal(size=3)
         axis /= np.linalg.norm(axis)
@@ -175,32 +328,87 @@ def test_random_mujoco_cross_validation():
             math.sin(angle / 2.0) * axis,
         ))
         wheel_angles = rng.uniform(-5.0, 5.0, size=4)
+        wheel_velocities = rng.uniform(-6.0, 6.0, size=4)
         _set_pose_and_angles(
-            model, angles, base_position, quaternion, wheel_angles
+            model, angles, base_position, quaternion, wheel_angles,
+            leg_velocities, wheel_velocities,
         )
         mujoco_positions = _wheel_visual_centers(model)
         cpp_positions = adapter.forward(angles)
         errors_mm = _position_errors_mm(cpp_positions, mujoco_positions, case_index)
+        cpp_jacobians, cpp_velocities = adapter.differential_kinematics(
+            angles, leg_velocities
+        )
+        mujoco_jacobians = _mujoco_jacobians(model, geom_ids, dof_columns)
+        jacobian_errors = _jacobian_errors(
+            cpp_jacobians, mujoco_jacobians, case_index
+        )
+        mujoco_velocities = _mujoco_wheel_relative_velocities(model, geom_ids)
+        velocity_errors = _velocity_errors(
+            cpp_velocities, mujoco_velocities, case_index
+        )
         local_worst = int(np.argmax(errors_mm))
         if float(errors_mm[local_worst]) > max_error_mm:
             max_error_mm = float(errors_mm[local_worst])
             max_case = case_index
             worst_leg = local_worst
         squared_error_sum_mm2 += float(np.sum(errors_mm ** 2))
+        max_jacobian_error = max(max_jacobian_error, float(np.max(jacobian_errors)))
+        max_velocity_error = max(max_velocity_error, float(np.max(velocity_errors)))
     rms_error_mm = math.sqrt(
         squared_error_sum_mm2 / (RANDOM_CONFIGURATIONS * 4)
     )
     check(math.isfinite(max_error_mm), "final maximum error must be finite")
     check(math.isfinite(rms_error_mm) and rms_error_mm >= 0.0,
           "final RMS error must be finite and non-negative")
+    check(math.isfinite(max_jacobian_error), "final Jacobian error must be finite")
+    check(math.isfinite(max_velocity_error), "final velocity error must be finite")
     check(max_error_mm < MAX_ERROR_MM,
           f"最大误差 {max_error_mm:.9f} mm 超过 {MAX_ERROR_MM} mm")
+    check(max_jacobian_error < MAX_JACOBIAN_ERROR,
+          f"最大雅可比元素误差 {max_jacobian_error:.3e} m/rad 超过 {MAX_JACOBIAN_ERROR}")
+    check(max_velocity_error < MAX_VELOCITY_ERROR_MPS,
+          f"最大轮心速度误差 {max_velocity_error:.3e} m/s 超过 {MAX_VELOCITY_ERROR_MPS}")
     print(
-        f"PASS MuJoCo cross-validation / {RANDOM_CONFIGURATIONS} configurations / "
+        f"PASS FK MuJoCo cross-validation / {RANDOM_CONFIGURATIONS} configurations / "
         f"{RANDOM_CONFIGURATIONS*4} wheel positions / max={max_error_mm:.3e} mm "
         f"(case={max_case}, leg={worst_leg}) / rms={rms_error_mm:.3e} mm"
     )
-    return max_error_mm, rms_error_mm
+    print(
+        f"PASS Jacobian mj_jacGeom / {RANDOM_CONFIGURATIONS*4} matrices / "
+        f"{RANDOM_CONFIGURATIONS*4*6} elements / "
+        f"max={max_jacobian_error:.3e} m/rad (<{MAX_JACOBIAN_ERROR:.0e})"
+    )
+    print(
+        f"PASS wheel relative velocity / {RANDOM_CONFIGURATIONS*4} vectors / "
+        f"max={max_velocity_error:.3e} m/s (<{MAX_VELOCITY_ERROR_MPS:.0e})"
+    )
+    return max_error_mm, rms_error_mm, max_jacobian_error, max_velocity_error
+
+
+def test_adapter_derivative_methods():
+    """验证 Python 适配层单腿雅可比、速度映射与整机微分运动学结果一致。"""
+    adapter = KinematicsAdapter()
+    leg_velocities = np.array([0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 0.9, -1.0])
+    jacobians, velocities = adapter.differential_kinematics(
+        DEFAULT_ANGLES_RAD, leg_velocities
+    )
+    check(jacobians.shape == (4, 3, 2), "adapter Jacobian output shape")
+    check(velocities.shape == (4, 3), "adapter velocity output shape")
+    for leg in range(4):
+        jacobian = adapter.leg_jacobian(
+            leg, float(DEFAULT_ANGLES_RAD[2 * leg]),
+            float(DEFAULT_ANGLES_RAD[2 * leg + 1]),
+        )
+        check(np.array_equal(jacobian, jacobians[leg]),
+              f"adapter single-leg Jacobian differs at leg {leg}")
+        velocity = adapter.wheel_velocity_from_jacobian(
+            jacobian, float(leg_velocities[2 * leg]),
+            float(leg_velocities[2 * leg + 1]),
+        )
+        check(np.allclose(velocity, velocities[leg], rtol=0.0, atol=1e-15),
+              f"adapter J*qdot differs at leg {leg}")
+    print("PASS Python adapter / single-leg Jacobian and J*qdot equal integral differential result")
 
 
 def test_invalid_kinematics_inputs():
@@ -223,6 +431,19 @@ def test_invalid_kinematics_inputs():
         pass
     else:
         raise AssertionError("非法腿编号应被拒绝")
+    for bad_jacobian in (np.zeros((3, 3)), np.full((3, 2), np.nan)):
+        try:
+            adapter.wheel_velocity_from_jacobian(bad_jacobian, 0.1, 0.2)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("非法雅可比形状/数值应被拒绝")
+    try:
+        adapter.leg_jacobian(4, 0.0, 0.0)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("非法雅可比腿编号应被拒绝")
     check(np.array_equal(
         adapter.forward(DEFAULT_ANGLES_RAD, state_age_s=0.10),
         adapter.forward(DEFAULT_ANGLES_RAD),
@@ -234,6 +455,26 @@ def test_invalid_kinematics_inputs():
             pass
         else:
             raise AssertionError(f"过期/非法状态年龄应被拒绝：{stale_age!r} s")
+    for bad_velocities in (
+        np.zeros(7, dtype=np.float64),
+        np.full(8, np.nan, dtype=np.float64),
+        np.r_[np.zeros(7), np.inf],
+    ):
+        try:
+            adapter.differential_kinematics(DEFAULT_ANGLES_RAD, bad_velocities)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("非法关节角速度应被拒绝")
+    for stale_age in (0.100001, 1.0, math.nan):
+        try:
+            adapter.differential_kinematics(
+                DEFAULT_ANGLES_RAD, np.zeros(8), state_age_s=stale_age
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"微分运动学应拒绝过期年龄：{stale_age!r} s")
 
     zeros = np.zeros((4, 3), dtype=np.float64)
     for bad_reference in (math.nan, math.inf):
@@ -245,16 +486,41 @@ def test_invalid_kinematics_inputs():
             pass
         else:
             raise AssertionError("非有限参考坐标必须使交叉验证失败，不能假通过")
+    zeros_jacobian = np.zeros((4, 3, 2), dtype=np.float64)
+    zeros_velocity = np.zeros((4, 3), dtype=np.float64)
+    for bad_reference in (math.nan, math.inf):
+        injected_jacobian = zeros_jacobian.copy()
+        injected_jacobian[1, 2, 0] = bad_reference
+        try:
+            _jacobian_errors(zeros_jacobian, injected_jacobian, 0)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("非有限参考雅可比必须使交叉验证失败")
+        injected_velocity = zeros_velocity.copy()
+        injected_velocity[1, 2] = bad_reference
+        try:
+            _velocity_errors(zeros_velocity, injected_velocity, 0)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("非有限参考轮心速度必须使交叉验证失败")
     print(
-        "PASS kinematics invalid inputs / wrong length, NaN, Inf, expired age; "
-        "non-finite error guard rejects injected NaN/Inf"
+        "PASS kinematics/Jacobian invalid inputs / wrong shapes, NaN, Inf, expired age; "
+        "non-finite error guards reject injected NaN/Inf for positions, Jacobians and velocities"
     )
 
 
 def main():
-    """运行默认站姿、1000 组随机交叉验证、非法输入并写测试报告。"""
+    """运行默认站姿、1000 组 FK/Jacobian/速度交叉验证、非法输入并写两份报告。"""
     default_result, default_error = test_default_stance()
-    max_error_mm, rms_error_mm = test_random_mujoco_cross_validation()
+    (
+        max_error_mm,
+        rms_error_mm,
+        max_jacobian_error,
+        max_velocity_error,
+    ) = test_random_mujoco_cross_validation()
+    test_adapter_derivative_methods()
     test_invalid_kinematics_inputs()
     report = {
         "schema": 1,
@@ -267,6 +533,7 @@ def main():
         "rms_position_error_mm": rms_error_mm,
         "state_age_guard": "0.10 s accepted; 0.100001/1.0/NaN/Inf/-0.001 rejected",
         "nonfinite_error_guard": "injected NaN/Inf reference rejected",
+        "geometric_jacobian_report": "results/wheelleg_jacobian_report.json",
         "default_stance_wheel_positions_m": default_result.tolist(),
         "mujoco_version": mujoco.__version__,
         "numpy_version": np.__version__,
@@ -279,7 +546,33 @@ def main():
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     print(f"report={report_path}")
-    print("PASS wheelleg 12-DOF forward kinematics against MuJoCo")
+    jacobian_report = {
+        "schema": 1,
+        "seed": SEED,
+        "random_configurations": RANDOM_CONFIGURATIONS,
+        "jacobians_checked": RANDOM_CONFIGURATIONS * 4,
+        "matrix_elements_checked": RANDOM_CONFIGURATIONS * 4 * 6,
+        "wheel_velocities_checked": RANDOM_CONFIGURATIONS * 4,
+        "jacobian_tolerance_m_per_rad": MAX_JACOBIAN_ERROR,
+        "wheel_velocity_tolerance_mps": MAX_VELOCITY_ERROR_MPS,
+        "max_jacobian_element_error_m_per_rad": max_jacobian_error,
+        "max_wheel_velocity_error_mps": max_velocity_error,
+        "fk_max_position_error_mm": max_error_mm,
+        "mujoco_methods": ["mj_forward", "mj_jacGeom", "mj_objectVelocity"],
+        "mujoco_version": mujoco.__version__,
+        "numpy_version": np.__version__,
+        "passed": (
+            max_jacobian_error < MAX_JACOBIAN_ERROR
+            and max_velocity_error < MAX_VELOCITY_ERROR_MPS
+        ),
+    }
+    jacobian_report_path = results_dir / "wheelleg_jacobian_report.json"
+    jacobian_report_path.write_text(
+        json.dumps(jacobian_report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"jacobian_report={jacobian_report_path}")
+    print("PASS wheelleg 12-DOF forward and differential kinematics against MuJoCo")
 
 
 if __name__ == "__main__":
