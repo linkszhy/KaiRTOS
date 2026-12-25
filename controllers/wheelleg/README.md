@@ -30,6 +30,8 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 | [kinematics_c_api.cpp](kinematics_c_api.cpp) + [wheelleg_kinematics.h](../../include/kairtos/wheelleg_kinematics.h) | FK/微分/IK 与轨迹 C ABI（默认几何、单腿、整机、周期执行），不分配动态内存 |
 | [trajectory.hpp](trajectory.hpp) / [trajectory.cpp](trajectory.cpp) | Day 6 五次多项式纯采样与带状态周期执行器：外部时间驱动、IK→限位/限速→FK回代、成功才提交参考角 |
 | [wheelleg_trajectory.h](../../include/kairtos/wheelleg_trajectory.h) | 轨迹 C ABI v2：双时间/双标志执行状态、首帧姿态一致性、原始 mask/0-1标志严格校验与 `sample/step` 入口 |
+| [joint_tracking.hpp](joint_tracking.hpp) / [joint_tracking.cpp](joint_tracking.cpp) | Day 7 C++ 关节跟踪状态机：参考/位置/速度/变化率/误差保护/急停，复用 RobotConfig/State/Action/TrajectoryStepResult，不叠加位置 PD |
+| [joint_tracking_c_api.cpp](joint_tracking_c_api.cpp) + [wheelleg_joint_tracking.h](../../include/kairtos/wheelleg_joint_tracking.h) | 关节跟踪 C ABI v1：原始观测→共享状态估计→跟踪→安全保持动作/诊断，原始0/1标志严格校验 |
 | [velocity.hpp](velocity.hpp) / [velocity.cpp](velocity.cpp) / [velocity_c_api.cpp](velocity_c_api.cpp) | **v0.1 原始实现未改写**，保留作为数值对照；旧 `wheelleg_velocity.h` 仍可调用 |
 | [velocity.mk](velocity.mk) | 把旧/新对象编译进同一个动态库、原生架构测试和 Python 回归入口 |
 
@@ -77,6 +79,14 @@ C ABI 保持既有 v2 兼容，仅新增 `wheelleg_kinematics_leg_jacobian/wheel
 
 Python `TrajectoryAdapter`/`TrajectoryState` 通过追加的轨迹 C ABI v2 调用同一 C++ 核心。`FL Wheel Lift and Return` 实验覆盖 0–0.5 s 站立、0.5–1.5 s 抬升、1.5–2.0 s 保持、2.0–3.0 s 放下、3.0–3.5 s 恢复，共 176 点：IK `176/176` 成功、最终约束位置误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、髋/膝最大速度 `0.5443/1.2625 rad/s`、0 关节越限/超速、0 膝分支切换、重复执行176点完全一致。核心采样10000次与执行1000次零堆分配。推导、接口、状态码、异常原子性与结果见[轮腿末端轨迹规划](../../docs/architecture/wheelleg_trajectory.md)。
 
+### 关节轨迹跟踪与真实动力学（Day 7）
+
+`JointTrackingController::update()` 复用统一 `RobotState`、`RobotConfig`、`RobotAction` 和 `TrajectoryStepResult`：校验 12-DOF/观测年龄/有限性，映射单腿轨迹目标与角速度，计算 `e_q=q_ref−q_actual`、`e_qdot=qdot_ref−qdot_actual`，检查机械位置限位、腿/轮目标速度、指令变化率与连续误差；腿成功输出位置目标、4轮保留速度目标。C++ 不重复计算位置 PD；MuJoCo 腿执行器继续使用原 Kp=50/Kd=1.5、轮Kd=1.0、17 N·m，控制周期20 ms/物理0.002 s×10。
+
+降级行为：配置/状态/观测过期不修改调用者 action；IK/轨迹失败、非法参考、限位/速度/变化率异常写“当前位置保持、轮速0”动作并返回明确 `JointTrackingStatus`；跟踪误差连续超阈值或急停会锁存安全保持直到 `reset()`。C ABI v1 接受原始 `WheelLegControllerObservation`、参考和配置，内部复用 `WheelLegStateEstimator`；`observation.valid/reference.valid/emergency_stop_requested` 只允许0/1。
+
+真实 MuJoCo 三项实验（原增益/限幅不变）：静态站立251周期（关节RMSE0.05818 rad、最大误差0.10167 rad、最大腿力矩5.093 N·m、四轮全接地）；固定机身抬轮176周期（IK/跟踪176/176成功、FL持续离地101/176周期、最大关节误差0.07988 rad、最大XZ轮心误差11.90 mm、机身倾角约0.001°）；自由机身抬轮176周期（跟踪ok、倾角22.17°、FL未持续离地1/176周期、右后轮离地83周期，捕获 `goal_not_achieved`）。603周期指令位置/速度越限0、非有限输出0、力矩饱和0；重复运行产物字节一致。原生跟踪update10000次零动态分配。详见[轮腿关节轨迹跟踪与真实动力学验证](../../docs/architecture/wheelleg_joint_tracking.md)。
+
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 
 ## 速度控制律与错误处理
@@ -101,7 +111,7 @@ Linux/WSL 项目根目录：
 make wheelleg-controller-lib       # build/libwheelleg_velocity.so，含旧/新 C ABI
 make wheelleg-controller-test      # 旧基线原生测试 + 新架构原生测试 + Python 回归
 make wheelleg-kinematics-lib       # build/libwheelleg_kinematics.so
-make wheelleg-kinematics-test      # FK/IK/轨迹原生与 MuJoCo 交叉验证 + 176 点轨迹实验
+make wheelleg-kinematics-test      # FK/IK/轨迹/关节跟踪原生+MuJoCo交叉验证+三项真实动力学实验
 make wheelleg-experiment           # 12-DOF + 统一控制器固定 10 组实验
 python3 -m hal.sim.wheelleg        # 默认 12-DOF / unified 后端
 ```

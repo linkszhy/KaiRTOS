@@ -4,10 +4,13 @@ WHEEL_LEG_KINEMATICS_DIR := controllers/wheelleg
 WHEEL_LEG_KINEMATICS_OBJECTS := \
 	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics.o \
 	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/kinematics_c_api.o \
-	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.o
+	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.o \
+	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.o \
+	$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking_c_api.o
 WHEEL_LEG_KINEMATICS_LIB := $(B)/libwheelleg_kinematics.so
 WHEEL_LEG_KINEMATICS_TEST := $(B)/wheelleg_kinematics_test
 WHEEL_LEG_TRAJECTORY_TEST := $(B)/wheelleg_trajectory_test
+WHEEL_LEG_JOINT_TRACKING_TEST := $(B)/wheelleg_joint_tracking_test
 WHEEL_LEG_KINEMATICS_CXXFLAGS := \
 	$(CPPFLAGS) $(CXXFLAGS) $(WARN) -std=c++17 -fPIC \
 	-DWHEEL_LEG_KINEMATICS_BUILD_DLL
@@ -49,6 +52,23 @@ $(B)/$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.o: \
 	@mkdir -p $(@D)
 	$(CXX) $(WHEEL_LEG_KINEMATICS_CXXFLAGS) -MMD -MP -c $< -o $@
 
+$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.o: \
+		$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.cpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/trajectory.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/robot_topology.hpp
+	@mkdir -p $(@D)
+	$(CXX) $(WHEEL_LEG_KINEMATICS_CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(B)/$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking_c_api.o: \
+		$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking_c_api.cpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.hpp \
+		$(WHEEL_LEG_KINEMATICS_DIR)/state_estimator.hpp \
+		include/kairtos/wheelleg_joint_tracking.h \
+		include/kairtos/wheelleg_controller.h
+	@mkdir -p $(@D)
+	$(CXX) $(WHEEL_LEG_KINEMATICS_CXXFLAGS) -MMD -MP -c $< -o $@
+
 $(WHEEL_LEG_KINEMATICS_LIB): $(WHEEL_LEG_KINEMATICS_OBJECTS)
 	@mkdir -p $(@D)
 	$(CXX) -shared $(LDFLAGS) $(WHEEL_LEG_KINEMATICS_EXPORT_LDFLAGS) $^ -lm -o $@
@@ -74,11 +94,23 @@ $(WHEEL_LEG_TRAJECTORY_TEST): tests/wheelleg_trajectory_test.cpp \
 		tests/wheelleg_trajectory_test.cpp $(WHEEL_LEG_KINEMATICS_OBJECTS) \
 		-lm -o $@
 
-wheelleg-kinematics-test: $(WHEEL_LEG_KINEMATICS_TEST) $(WHEEL_LEG_TRAJECTORY_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
+# Day7 关节跟踪原生测试：参考/限位/误差/速度/保护/急停/IK失败/C ABI/零分配。
+$(WHEEL_LEG_JOINT_TRACKING_TEST): tests/wheelleg_joint_tracking_test.cpp \
+		$(WHEEL_LEG_KINEMATICS_OBJECTS) \
+		$(WHEEL_LEG_KINEMATICS_DIR)/joint_tracking.hpp \
+		include/kairtos/wheelleg_joint_tracking.h
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(WARN) -std=c++17 \
+		tests/wheelleg_joint_tracking_test.cpp $(WHEEL_LEG_KINEMATICS_OBJECTS) \
+		-lm -o $@
+
+wheelleg-kinematics-test: $(WHEEL_LEG_KINEMATICS_TEST) $(WHEEL_LEG_TRAJECTORY_TEST) $(WHEEL_LEG_JOINT_TRACKING_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
 	./$(WHEEL_LEG_KINEMATICS_TEST)
 	./$(WHEEL_LEG_TRAJECTORY_TEST)
+	./$(WHEEL_LEG_JOINT_TRACKING_TEST)
 	$(PYTHON) tests/wheelleg_kinematics_test.py
 	$(PYTHON) tests/wheelleg_ik_lift_test.py
 	$(PYTHON) tests/wheelleg_trajectory_test.py
+	$(PYTHON) tests/wheelleg_joint_tracking_test.py
 
 -include $(WHEEL_LEG_KINEMATICS_OBJECTS:.o=.d)

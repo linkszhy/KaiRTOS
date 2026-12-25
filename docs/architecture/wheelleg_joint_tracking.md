@@ -1,0 +1,454 @@
+# 轮腿关节轨迹跟踪与真实动力学验证（Day 7）
+
+## 1. 工程目标与边界
+
+Day 6 已验证“时间 → 轮心目标 → IK → 关节角”的几何执行链；Day 7 让这条轨迹在 MuJoCo 的重力、惯量、地面接触和电机力矩限制下真实运行。
+
+```text
+物理仿真 mj_step（500 Hz） → RobotObservation → RobotState
+末端轨迹规划 → IK → 目标关节角度/角速度 ─┐
+                                      ├→ 关节轨迹跟踪模块 → RobotAction → MuJoCo set_action → mj_step
+RobotState（实际 q/qdot/tau）──────────┘
+      └→ 跟踪误差、力矩、接触、机身姿态等实验数据分析
+```
+
+当天橙色核心：**关节轨迹跟踪模块**和**跟踪误差/实验数据分析**。已有轨迹、IK、RobotConfig/State/Action 和 MuJoCo 执行器继续复用。
+
+### 1.1 不重复叠加位置 PD
+
+仓库 12-DOF MuJoCo 腿部执行器已经是位置 PD：
+
+```text
+τ = Kp (qd − q) − Kd q̇
+Kp = 50.0, Kd = 1.5
+```
+
+车轮执行器使用速度阻尼 `Kd = 1.0`，12 个执行器统一 `forcerange = [-17, 17] N·m`，腿软件速度上限 `12 rad/s`，控制频率 50 Hz。Day 7 **不改 Kp/Kd、不改力矩上限、不放宽速度上限**。
+
+C++ `JointTrackingController` 不计算也不输出腿部额外 PD 力矩；它只管理目标参考、检查位置/速度/变化率、计算误差、生成位置/速度目标并执行保护降级。MuJoCo 的低层 position actuator 负责位置跟踪。`RobotAction.position_rad[0..7]` 是腿目标角，`RobotAction.velocity_rad_s[8..11]` 是 4 个轮目标速度；腿的 `velocity_rad_s` 保持 0（只在诊断中比较目标速度）。
+
+## 2. C++ 接口
+
+文件：[joint_tracking.hpp](../../controllers/wheelleg/joint_tracking.hpp)、[joint_tracking.cpp](../../controllers/wheelleg/joint_tracking.cpp)。
+
+### 2.1 数据类型
+
+| 类型 | 职责 |
+|---|---|
+| `JointTrackingConfig` | 目标速度限幅、指令变化率限幅、持续误差阈值/周期数、急停请求 |
+| `JointReference` | 12 活动槽参考：前 8 槽腿位置/速度；轮目标速度在 8..11；`valid=false` 表示上游 IK/轨迹失败 |
+| `JointTrackingDiagnostics` | 每周期 8 腿位置误差/12 主动关节速度误差、最大误差、参考/轮速、指令变化率、保护/急停锁存 |
+| `JointTrackingStatus` | 成功、配置/状态/时效、参考无效、位置/速度/变化率异常、跟踪误差保护、急停等明确状态 |
+| `JointTrackingController` | 周期执行、参考历史、诊断、误差计数、保护/急停锁存、reset |
+
+控制器内部所有数组固定容量，不保存 MuJoCo/观测数据副本；复用 `RobotConfig`、`RobotState`、`RobotAction`、`TrajectoryStepResult`，避免重复定义本体参数和观测。
+
+### 2.2 默认配置
+
+| 字段 | 默认值 | 说明 |
+|---|---:|---|
+| `max_joint_speed_rad_s` | `12.0` | 腿部参考角速度上限，与 RobotConfig 关节限速取较小值 |
+| `max_wheel_speed_rad_s` | `13.0` | 4 轮目标速度上限，与轮配置限速取较小值 |
+| `max_command_rate_rad_s` | `3.0` | 腿目标位置变化率 `|q_ref,k−q_ref,k−1|/control_period` 上限 |
+| `max_tracking_position_error_rad` | `0.35` | 任一条腿位置误差连续超阈值的保护阈值 |
+| `max_tracking_velocity_error_rad_s` | `20.0` | 任一活动关节速度误差连续超阈值的保护阈值 |
+| `max_tracking_error_cycles` | `10` | 连续超阈值 10 周期（50 Hz 下 0.2 s）锁存保护 |
+| `emergency_stop_requested` | `false` | 急停请求；true 时锁存安全保持直到 reset |
+
+### 2.3 每周期处理顺序
+
+`JointTrackingController::update(state, reference, robot_config, tracking_config, action) noexcept`：
+
+1. 校验 12-DOF `RobotConfig` 拓扑：前 8 槽 position 模式且有限位，后 4 槽 velocity 模式；控制周期/观测超时/扭矩/速度限值合法；
+2. 校验 `JointTrackingConfig` 有限正阈值与保护周期数；
+3. 校验 `RobotState.valid=true`、12-DOF、采样时刻/年龄、四元数/机身量、关节位置/速度/力矩全部有限；年龄必须在 `±1e-9` 容差内非负；
+4. 观测年龄 `age_s > observation_timeout_s` 返回 `stale_observation`；
+5. 参考 `joint_count=12`、`valid=true`、全部活动位置/速度有限；
+6. 读取实际关节位置与速度，计算：
+
+```text
+e_q  = q_ref  − q_actual       （8 个腿部位置关节）
+e_qd = qd_ref − qd_actual      （12 个主动关节）
+```
+
+7. 检查腿部目标角在机械限位内；检查腿参考速度 ≤ min(tracking.max_joint_speed, joint.max_velocity)，轮目标速度 ≤ min(tracking.max_wheel_speed, joint.max_velocity)；
+8. 检查指令变化率：`|q_ref − previous_command| / control_period_s ≤ max_command_rate_rad_s`。首个周期相对当前实际位置比较，之后相对上一有效指令；
+9. 检查持续误差：位置或速度误差超阈值累计 `consecutive_tracking_error_cycles`，达到保护周期数后锁存 `tracking_error_exceeded`；
+10. 成功生成 `RobotAction`：腿 `position_rad` = 参考角，轮 `velocity_rad_s` = 参考轮速；更新上一有效腿部指令、诊断。
+
+### 2.4 状态码与降级行为
+
+| 数值 | `JointTrackingStatus` | 行为 |
+|---:|---|---|
+| 0 | `ok` | 写正常 `RobotAction`，更新指令历史/诊断 |
+| 1 | `invalid_config` | 不写 action（保持调用者上一动作） |
+| 2 | `invalid_state` | 不写 action |
+| 3 | `stale_observation` | 不写 action |
+| 4 | `invalid_reference` | 写当前位置保持动作（腿实际位置，轮速0），返回错误 |
+| 5 | `reference_unavailable` | 上游轨迹/IK失败：写当前位置保持动作 |
+| 6 | `joint_target_out_of_range` | 写当前位置保持动作 |
+| 7 | `joint_velocity_limit_exceeded` | 写当前位置保持动作 |
+| 8 | `wheel_velocity_limit_exceeded` | 写当前位置保持动作 |
+| 9 | `command_rate_exceeded` | 写当前位置保持动作 |
+| 10 | `tracking_error_exceeded` | 写当前位置保持动作并锁存，直到 `reset()` |
+| 11 | `emergency_stop` | 写当前位置保持动作并锁存，直到 `reset()` |
+| 12 | `numeric_error` | 写当前位置保持动作 |
+| 13 | `invalid_argument` | C ABI 空句柄/空必需指针，不写 action |
+
+“当前位置保持”动作：
+
+- 8 个腿 `position_rad = clamp(actual_q, joint.lower, joint.upper)`，让原位置伺服抱住当前姿态；
+- 4 个轮 `velocity_rad_s = 0`；
+- 它同时成为新的上一有效指令，所以后续恢复目标仍需通过变化率检查，不会借失败积累位移额度。
+
+`reset()` 清空上一有效指令、误差连续计数、保护/急停锁存和诊断。`request_emergency_stop()` 可独立设置急停锁存；C ABI 用 `emergency_stop_requested` 字段等价实现。
+
+### 2.5 复用 TrajectoryStepResult
+
+```cpp
+bool make_joint_reference_from_trajectory_step(
+    const RobotConfig& config, std::uint32_t leg_index,
+    const TrajectoryStepResult& step, JointReference& reference) noexcept;
+```
+
+- 仅当 `step.status` 为 `ok/finished` 且 `step.ik.status==ok` 时参考有效；
+- 将 `step.ik.hip_angle_rad/knee_angle_rad` 写入该腿 2 个位置槽；
+- 将 `step.hip_velocity_rad_s/knee_velocity_rad_s` 写入该腿 2 个速度槽；
+- 其余 3 条腿保持 `RobotConfig.default_joint_positions_rad`，轮速目标0；
+- `step.status` 为 IK/轨迹失败时 `reference.valid=false`，跟踪器返回 `reference_unavailable` 并输出当前位置保持动作。
+
+`update_from_trajectory_step(state, leg_index, step, config, tracking, action)` 直接复用此映射。
+
+## 3. C ABI 与 Python 适配
+
+### 3.1 C ABI v1
+
+追加 [wheelleg_joint_tracking.h](../../include/kairtos/wheelleg_joint_tracking.h)，与 FK/IK/轨迹对象一起编入 `libwheelleg_kinematics.so/.dll`：
+
+```c
+uint32_t wheelleg_joint_tracking_abi_version(void); /* == 1 */
+int wheelleg_joint_tracking_default_config(WheelLegJointTrackingConfig*);
+WheelLegJointTrackingController* wheelleg_joint_tracking_create(void);
+void wheelleg_joint_tracking_destroy(WheelLegJointTrackingController*);
+int wheelleg_joint_tracking_reset(WheelLegJointTrackingController*);
+int wheelleg_joint_tracking_update_observation(
+    WheelLegJointTrackingController*, const WheelLegControllerObservation*,
+    double now_s, const WheelLegJointTrackingReference*,
+    const WheelLegJointTrackingConfig*, WheelLegControllerAction*,
+    WheelLegJointTrackingDiagnostics*);
+```
+
+- 复用已有 `WheelLegControllerObservation` / `WheelLegControllerAction` 的 16 槽内存布局（活动数 12），不新增重复观测结构；
+- `update_observation` 内部使用统一 `WheelLegStateEstimator`：原始观测→`RobotState`（含四元数投影、年龄）/合法性检查→跟踪器；
+- 原始 `observation.valid`、`reference.valid`、`emergency_stop_requested` 在转 bool 前严格检查只允许0/1；2/大整数返回明确错误；
+- `create` 只分配一个固定状态对象；`reset` 清历史/锁存；`destroy` 释放。
+
+### 3.2 Python 适配
+
+[joint_tracking.py](../../hal/sim/wheelleg/joint_tracking.py)：
+
+- `JointTrackingAdapter(library_path=None)`：加载运动学库、检查 ABI/符号、创建 C ABI 句柄；
+- `make_reference(position_rad, velocity_rad_s, valid=True)`：构造12主动槽参考；支持12或16长度输入；
+- `reference_from_trajectory_result(result, leg_index, wheel_velocities_rad_s, valid=True)`：从 `TrajectoryAdapter.step()` 的字典构造单腿参考；
+- `update(observation, reference, now_s=None, config=None)`：把 `WheelLegObservation` 映射到统一 C 观测（旧16稳定库布局→12主动槽，固定髋外展槽 → 0 占位），返回 `status/status_name/action_written/action/diagnostics`；
+- `action.position_rad[:8]` 再按 `ACTIVE_16DOF_REFERENCE_INDICES` 写回旧12腿位置槽，固定髋外展槽保持0；轮目标写 `velocity_rad_s[8..11]`，索引不错位；
+- `reset()`、`close()`、上下文析构释放句柄；`config` 严格校验有限正阈值、正整数周期数、bool/0/1急停标志；
+- 非零状态不抛异常（便于实验记录失败），由 `action_written` 明确是否写了安全保持动作；只有Python输入配置非法抛 `ValueError`。
+
+## 4. 真实动力学执行链路
+
+[tracking_experiments.py](../../hal/sim/wheelleg/tracking_experiments.py) 只用真实现有接口：
+
+```text
+model.observe() → tracking.update(observation, JointReference)
+              → model.set_action(leg_targets_old12, wheel_targets4)
+              → model.step() × (#physics steps per control period)
+```
+
+### 4.1 控制周期与物理周期
+
+- 控制周期 `Tc = 0.02 s`（50 Hz）；
+- MuJoCo `model.opt.timestep = 0.002 s`（从模型读取）；
+- 每个控制周期后执行 `0.02 / 0.002 = 10` 个 `mj_step`，保证控制时间与仿真时间严格对齐；最后一个采样点不再额外推进，因此静态实验 t=0…5.0 s 共251点，抬轮实验 t=0…3.5 s 共176点；
+- 实验循环不写 `qpos/qvel`；只在构造函数 `reset()` 设置初始条件，之后施加动作全部经 `set_action()`，由 MuJoCo 的重力/接触/力矩物理推进。初始目标与初始默认站姿一致，第一个控制周期满足 Day 6 首帧一致性。
+
+### 4.2 关节布局
+
+12-DOF 活动关节顺序：`FL_hip_pitch, FL_knee, FR_hip_pitch, FR_knee, RL_hip_pitch, RL_knee, RR_hip_pitch, RR_knee, FL_wheel, FR_wheel, RL_wheel, RR_wheel`。
+
+MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, …)`；固定髋外展位无执行器。Python 必须：
+
+```text
+旧腿槽索引: 0  1  2  3  4  5  6  7  8  9 10 11
+           abd hip knee abd hip knee abd hip knee abd hip knee
+活动腿槽:      FL      FR      RL      RR
+```
+
+四个固定髋外展槽填0占位；8 个活动腿槽按 `ACTIVE_16DOF_REFERENCE_INDICES[:8]` 填入 C++ action 的 active order；4 轮速度独立填 `velocity_rad_s[8:12]`。测试验证无索引错位。
+
+### 4.3 固定机身实验的物理夹具
+
+固定机身实验临时复制原始 scene XML，在 `</mujoco>` 前插入：
+
+```xml
+<equality>
+  <weld body1="world" body2="base_link" relpose="0 0 0.42 1 0 0 0"
+        solref="0.002 1" solimp="0.99 0.9999 0.0001"/>
+</equality>
+```
+
+这只固定 `base_link` 在 0.42 m 默认站立姿态，不改模型网格、执行器 Kp/Kd、力矩范围、控制周期或重力/地面接触。原始场景文件不改；临时文件在 `WheelLegModel` 加载后删除。自由机身实验用原场景（无 weld）。
+
+### 4.4 进程内存隔离
+
+一个带网格的 WheelLegModel 编译后工作集约0.9 GB；同进程反复创建大型模型会在 Windows 上出现高内存压力和 thrash。实验运行器将三个实验各放独立 Python 子进程，每个进程只创建一个模型并退出，输出逐周期 JSON 供父进程合并 CSV/JSON/SVG。物理参数、随机性、确定性不变；重复运行报告/产物逐字节一致。
+
+## 5. 三项动力学实验
+
+### 5.1 Experiment 7.1：静态站立
+
+- t=0…5.0 s，251 控制周期；髋目标 `0.550 rad`，膝目标 `-1.125 rad`，轮速目标 `0 rad/s`；
+- 重力开启（`0 0 -9.81`），地面接触开启，四轮接地；
+- 在原始位置伺服 Kp=50/Kd=1.5、原17 N·m力矩上限下观察重力稳态偏差/机身高度/力矩。
+
+### 5.2 Experiment 7.2：固定机身单腿抬升
+
+- 固定浮动基（weld），避免机身倾斜干扰单腿跟踪评价；
+- 复用 Day 6 `FL Wheel Lift and Return` 时序：0–0.5 s 站姿保持、0.5–1.5 s 抬升100 mm、1.5–2.0 s 保持、2.0–3.0 s 下降、3.0–3.5 s 恢复，共176周期；
+- 只 FL 轨迹动，X/Z约束、Y自由，其余三腿默认；`ik.position_tolerance_m=1e-10` 仍沿用 Day 6 高精度设置；
+- 目标由轨迹规划→IK得到，目标关节角/角速度送 C++ 跟踪器，动作再送 MuJoCo。
+
+### 5.3 Experiment 7.3：自由机身单腿抬升
+
+- 解除 weld，恢复完整浮动基物理；重复上面完全相同的时间/目标/初始状态；
+- 观察是否倾倒、机身倾角、其他三腿支撑/接触、轮滑移代理、执行器力矩饱和、FL 轮心是否真正离地；
+- 如果失败，报告保存 `outcome/failure_reason` 而不是掩盖；本实验仍完成控制链路验收，为 Day 8+ 机身高度/姿态/重心控制提供需求。
+
+## 6. 实测结果（原始增益/力矩限制不变）
+
+以下数据来自 `results/wheelleg_tracking_report.json`（`results/` 为生成目录，不提交）。这些文件由 `hal/sim/wheelleg/tracking_experiments.py` 生成。
+
+### 6.1 实验模型与时间基准
+
+| 项目 | 实测配置 |
+|---|---:|
+| 腿执行器模式 / Kp / Kd | position / 50 / 1.5 |
+| 轮执行器模式 / Kd | velocity / 1.0 |
+| 每个执行器 forcerange | ±17 N·m |
+| 腿软件速度上限 | 12 rad/s |
+| MuJoCo 物理步长 | 0.002 s |
+| 控制周期 | 0.02 s |
+| 每控制周期物理步数 | 10 |
+| 重力 / 地面接触 | 开 / 开 |
+
+### 6.2 静态站立（251 周期）
+
+| 指标 | 实测 |
+|---|---:|
+| 跟踪状态 | 251/251 `ok` |
+| 关节位置 RMSE（8腿） | `0.0581845 rad` |
+| 最大关节跟踪误差 | `0.1016651 rad` |
+| 稳态窗口（最后1 s）RMSE | `0.0582763 rad` |
+| 稳态最大绝对平均误差 | `0.0867353 rad` |
+| 最大轮心跟踪误差（4轮3D） | `24.7111 mm` |
+| FL 轮心 XZ 误差 | `24.1916 mm` |
+| 最大机身倾角 | `0.544129°` |
+| 初始/最终机身高度 | `0.420000 / 0.417660 m` |
+| 最小机身高度 | `0.416138 m` |
+| 最大腿/轮执行器力矩 | `5.09338 / 0.46422 N·m` |
+| 力矩饱和采样数 / 比例 | `0 / 0` |
+| 轮接触 | 251/251 周期四轮全接地 |
+| 最大接触轮角速度（代理） | `0.44534 rad/s` |
+
+### 6.3 固定机身抬轮（176 周期）
+
+| 指标 | 实测 |
+|---|---:|
+| 轨迹/IK成功 | 176/176；176/176 跟踪 `ok` |
+| 关节位置 RMSE（8腿） | `0.0409593 rad` |
+| 最大关节跟踪误差 | `0.0798785 rad` |
+| 稳态窗口（最后1 s）RMSE | `0.0410948 rad` |
+| 稳态最大绝对平均误差 | `0.0679843 rad` |
+| 最大轮心跟踪误差（4轮3D） | `13.9610 mm` |
+| FL 轮心全3D / XZ误差 | `11.9033 / 11.9028 mm` |
+| 最大机身倾角 | `0.000973°`（weld固定） |
+| 初始/最终机身高度 | `0.420000 / 0.4199997 m` |
+| 最大腿/轮执行器力矩 | `3.40055 / 0.37323 N·m` |
+| 力矩饱和采样数 / 比例 | `0 / 0` |
+| FL 离地样本数 / 最长连续 | `101 / 101`（占176周期约57%） |
+| FL接触 / 其他三轮接触 | FL 75/176；FR/RL/RR各176/176 |
+| 接触掩码分布 | `15`(四轮) 75周期；`14`(FL离地) 101周期 |
+| 最大接触轮角速度（代理） | `0.35364 rad/s` |
+
+结论：固定机身下 FL 真实持续离地101周期，三轮保持接触，轨迹/跟踪无保护触发；轮心最大动态误差约11.9 mm，比 Day 6 纯几何0.1 mm门槛大，这是重力/PD动态滞后/关节伺服误差的真实结果，不修改增益来修饰。
+
+### 6.4 自由机身抬轮（176 周期）
+
+| 指标 | 实测 |
+|---|---:|
+| 轨迹/IK成功 | 176/176；176/176 跟踪 `ok`（未触发保护） |
+| 关节位置 RMSE（8腿） | `0.0821022 rad` |
+| 最大关节跟踪误差 | `0.2333380 rad`（仍低于0.35阈值） |
+| 稳态窗口（最后1 s）RMSE | `0.0780967 rad` |
+| 稳态最大绝对平均误差 | `0.1065406 rad` |
+| 最大轮心跟踪误差（4轮3D） | `51.7157 mm` |
+| FL 轮心全3D / XZ误差 | `51.7157 / 51.7155 mm` |
+| 最大机身倾角 | `22.1690°` |
+| 初始/最终/最小机身高度 | `0.420000 / 0.418109 / 0.410889 m` |
+| 最大腿/轮执行器力矩 | `10.8826 / 0.82081 N·m` |
+| 力矩饱和采样数 / 比例 | `0 / 0` |
+| 接触轮数 | 满4轮 `92` 周期；三支撑 `84` 周期（`14` 1周期、`7` 83周期） |
+| FL 离地样本数 / 最长连续 | `1 / 1`（未达到持续离地判据20周期） |
+| FR/RL/RR 离地样本 | `0 / 0 / 83` |
+| FL/FR/RL/RR 接触样本 | `175 / 176 / 176 / 93` |
+| 最大接触轮角速度（代理） | `0.82097 rad/s` |
+| 结果 | **`goal_not_achieved`**：控制链路全部成功、未倾倒（倾角22.17°<30°，最低0.4109 m>0.20 m）；但机身倾斜导致卸载转移到右后轮，FL实际没有持续离地，RR离地83周期 |
+
+自由机身实验的结论是真实且有工程价值的：在不动控制器增益/力矩上限的前提下，单腿抬轮会造成明显机身姿态变化并转移支撑；虽然控制器/IK全程成功，不能宣称“成功抬起FL”。它明确表明 Day 8 需要机身高度/姿态控制、重心调整/多腿协同，而不是简单照搬固定基座单腿轨迹。
+
+### 6.5 整体验收
+
+| 验收项 | 实测 |
+|---|---:|
+| C++ 跟踪模块 | 完成，原生测试通过 |
+| 动力学执行链路 | Trajectory→IK→Tracking→set_action→mj_step→Observation 真实闭环 |
+| 关节指令位置越限 | 0 次（全部603周期+保持动作） |
+| 关节指令速度越限 | 0 次；最大指令变化率 `1.262525 rad/s`（限速12） |
+| 非有限输出 | 0 次 |
+| 控制周期 | 20 ms；物理0.002 s×10 |
+| 核心动态内存分配 | 跟踪update 10000次全局 new=0；完整周期核心无分配 |
+| 静态站立 | 251周期全部完成并记录完整稳定性指标 |
+| 固定机身抬轮 | 176周期完成，FL持续离地101周期，量化关节/轮心误差 |
+| 自由机身抬轮 | 176周期完成；未倾倒但FL未持续离地→捕获 `goal_not_achieved` 原因与数据 |
+| 实验重复性 | 相同初始条件重跑：报告与CSV/SVG全部字节一致（SHA-256） |
+| 历史测试 | `run_wheelleg_simulation_tests.ps1 -Headless` 全量通过，见最终交付记录 |
+
+## 7. 科研数据采集
+
+### 7.1 输出
+
+`results/`（生成产物不提交）：
+
+- `wheelleg_tracking.csv`：603个控制周期（静态251 + 固定抬轮176 + 自由抬轮176）每周期一行，字段用平铺向量列便于直接用 NumPy/Pandas/CSV读取；
+- `wheelleg_tracking_report.json`：三实验指标、模型元数据、验收、字段来源；
+- `wheelleg_tracking_positions.svg`：三实验 FL 轮心目标 Z vs FK实际 Z；
+- `wheelleg_tracking_errors.svg`：三实验最大8腿误差 + FL hip/knee误差；
+- `wheelleg_tracking_torques.svg`：三实验 FL hip/knee力矩；
+- `wheelleg_tracking_base_attitude.svg`：三实验机身倾角与高度。
+
+### 7.2 每周期字段与单位
+
+CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}_<i>`。`i=0..7` 顺序 `FL_hip,FL_knee,FR_hip,FR_knee,RL_hip,RL_knee,RR_hip,RR_knee`；轮 `i=0..3` 为 FL/FR/RL/RR。
+
+| 任务要求字段 | CSV列（示例） | 单位/说明 |
+|---|---|---|
+| `time_s` | `time_s` | s，t=0…实验结束，50 Hz |
+| `target_joint_position` | `target_joint_position_0..7` | rad，8腿参考目标 |
+| `actual_joint_position` | `actual_joint_position_0..7` | rad，仿真编码器等价实际q |
+| `joint_position_error` | `joint_position_error_0..7` | rad，`q_ref−q_actual` |
+| `joint_velocity` | `joint_velocity_0..7` | rad/s，实际腿角速度 |
+| `joint_torque` | `joint_torque_0..7` | N·m，MuJoCo `actuator_force` |
+| `wheel_velocity` | `wheel_velocity_0..3` | rad/s，实际轮速 |
+| `target_wheel_position` | `target_wheel_position_{x,y,z}_0..3` | m，base_link系目标轮心 |
+| `actual_wheel_position` | `actual_wheel_position_{x,y,z}_0..3` | m，FK(actual joint angles)相对base_link |
+| `base_height` | `base_height` | m，base_link世界z（仿真真值） |
+| `roll` / `pitch` | `roll` / `pitch` | rad（仿真真值） |
+| `wheel_contact_mask` | `wheel_contact_mask` | bit0..3 FL/FR/RL/RR（仿真真值） |
+| `torque_saturation` | `torque_saturation` | 0/1，任一活动关节触达实际forcerange（仿真真值代理） |
+
+附加字段：`experiment/sample/phase/trajectory_status/tracking_status/action_written/ik_iterations`、`target_joint_velocity_0..7`、`wheel_torque_0..3`、`motor_saturated_mask`（12主动槽）、`joint_velocity_error_rad_s`未单列但 `max_velocity_error_rad_s`有输出、`base_tilt_rad`、`max_position_error_rad`、`max_velocity_error_rad_s`、`max_reference_velocity_rad_s`、`max_command_rate_rad_s`、`max_command_step_rad`、指令违规/非有限计数、轮心误差和FL XZ误差。
+
+### 7.3 仿真真值与未来实物可测观测的明确区分
+
+报告 `data_provenance` 和 `field_catalog` 原样给出以下分类：
+
+**未来硬件可通过控制器/编码器/电机电流或力矩传感器得到：**
+
+- `time_s`、`target_joint_position*`、`target_joint_velocity*`、`target_wheel_velocity*`、`target_wheel_position*`（轨迹/IK目标）
+- `actual_joint_position*`、`joint_velocity*`、`joint_position_error*`（编码器等价+控制器）
+- `wheel_velocity*`（轮编码器）
+- `actual_wheel_position*`（编码器 q + 已知几何 FK，相对 base_link；不是世界绝对位置）
+- 状态/保护字段
+
+**实物可通过电机电流/力矩估计/驱动器饱和标志近似得到（本仿真取 MuJoCo actuator_force）：**
+
+- `joint_torque*`、`wheel_torque*`、`torque_saturation`、`motor_saturated_mask`
+
+**纯仿真真值，当前硬件没有直接传感器可直接测得（必须先估计/由外部视觉或IMU等获得）：**
+
+- `base_height`、`roll`、`pitch`、`base_tilt_rad`（本实验由 MuJoCo qpos 四元数真值给出；未来控制器需要状态估计）
+- `wheel_contact_mask`（MuJoCo接触真值；实物需接触/电流/视觉等估计）
+
+注意：`joint_torque`/`torque_saturation` 在 CSV 中保留任务要求字段名，但报告明确标为仿真执行器量/未来电流或力矩传感代理，不能当作现成硬件直接测量结果；`actual_wheel_position` 的原型是编码器+几何派生，不是外部实测精度。
+
+### 7.4 指标定义
+
+- `joint_position_rmse_rad`：全实验所有周期、8个腿关节的 `mean(e_q²)` 平方根（rad）；
+- `max_joint_tracking_error_rad`：全实验所有周期/8腿 `max |e_q|`（rad）；
+- `steady_state_rmse_rad`：最后一个 1 s 窗口的关节位置 RMSE；
+- `steady_state_max_abs_mean_error_rad`：最后 1 s 每关节时间平均误差绝对值的最大值；
+- `max_wheel_center_tracking_error_mm`：每周期四轮 `‖actual_wheel_position − target_wheel_position‖₂` 的最大值（3D，mm）；
+- `max_fl_constrained_wheel_error_mm`：FL XZ 两轴误差范数最大值（对应 Day 6 自由Y约束）；
+- `max_base_tilt_rad/deg`：`acos(clamp(1−2(qx²+qy²),−1,1))` 最大机身z轴世界倾角；
+- `max_joint_torque_nm` / `max_wheel_torque_nm`：所有周期的腿/轮 `abs(actuator_force)` 最大值；
+- `torque_saturation_sample_ratio`：任一活动关节达到实际 forcerange ±17 N·m 的周期数/总周期数；
+- `torque_saturation_joint_cycle_ratio`：饱和活动关节-周期数/(总周期×12)；
+- `max_joint_command_rate_rad_s`：相邻有效/保持 command position 差/0.02s 的最大值；
+- `joint_command_position_violations`：指令腿目标超出hip±2.58/knee±2.65 rad的计数；
+- `joint_command_velocity_violations`：指令位置单周期变化速率>12 rad/s的计数；
+- `nonfinite_outputs`：动作位置/轮速/力矩任一非有限的周期计数；
+- 自由/固定抬轮“持续离地”判据：FL 离地最长连续样本≥20周期（0.4 s）；该判据明确写入报告 `failure_reason.required_sustained_airborne_run`，不修改仿真结果。
+
+## 8. 异常/保护回归
+
+原生 [wheelleg_joint_tracking_test.cpp](../../tests/wheelleg_joint_tracking_test.cpp) 和 Python [wheelleg_joint_tracking_test.py](../../tests/wheelleg_joint_tracking_test.py) 覆盖：
+
+| 异常 | 处理与验证 |
+|---|---|
+| NaN/Inf 输入 | 状态NaN/Inf→`invalid_state`；参考NaN→`invalid_reference`；配置非有限→`invalid_config`或Python `ValueError` |
+| 观测超时 | `stale_observation`，不写动作，保留上一有效动作 |
+| 关节目标越限 | `joint_target_out_of_range`，写当前位置保持动作 |
+| 目标变化速度过大 | `command_rate_exceeded`，写当前位置保持动作；目标相对上一有效指令/首帧相对实际位置检查 |
+| 腿/轮目标速度过大 | 分别`joint_velocity_limit_exceeded`/`wheel_velocity_limit_exceeded`，安全保持 |
+| 跟踪误差持续过大 | 位置或速度误差连续超阈值达`max_tracking_error_cycles`→`tracking_error_exceeded`并锁存，安全保持；原有2周期、3周期测试验证 |
+| IK/轨迹求解失败 | `TrajectoryStepResult.status!=ok`→参考无效→`reference_unavailable`，安全保持；原生测试覆盖 |
+| 急停请求 | 锁存`emergency_stop`，腿部保持实际位置、四轮0；直到`reset()` |
+| C ABI原始整数/标志 | `observation.valid/reference.valid/emergency_stop_requested`必须0/1，原始2拒绝；C ABI空指针返回13；错误/过期类不写动作 |
+| reset/恢复 | reset清空参考历史/计数/保护/急停，随后正常参考成功 |
+| 核心实时路径 | C++ update 10000次全局operator new=0；无动态分配，无阻塞，`noexcept`；C ABI handle仅create分配一次 |
+| 三项实验重复性 | 相同初始条件重跑603行数据及CSV/JSON/4 SVG SHA-256全部相同 |
+
+## 9. 构建与运行
+
+```bash
+make wheelleg-kinematics-lib
+make wheelleg-kinematics-test
+```
+
+`make wheelleg-kinematics-test` 现在运行：
+
+1. 原生 FK/IK/C ABI/零分配测试；
+2. 原生轨迹测试；
+3. 原生关节跟踪测试；
+4. Python FK/MuJoCo 交叉验证与 IK；
+5. Python轨迹实验；
+6. Python三项真实动力学实验（内部三个隔离子进程）；
+7. 重新生成 `results/wheelleg_tracking.*`。
+
+Windows：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build_wheelleg_kinematics.ps1 -Force
+.\.venv\Scripts\python.exe tests\wheelleg_joint_tracking_test.py
+powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1 -Headless
+```
+
+CI 仍 `make -j2 check`、`make compare`、`make wheelleg-experiment`、`make wheelleg-kinematics-test`。
+
+## 10. 限制与后续
+
+- 本日是真实 MuJoCo 动力学 **低层位置伺服下的上层跟踪/保护/数据采集**，不是学习控制器、不是硬件实测；
+- 自由机身抬轮未让 FL 持续离地是重要的真实结论：下一步需要机身高度/姿态控制（Day 8/9）、重心调整/多腿协同或轨迹重新规划，而不是调大Kp或力矩上限掩盖；
+- `wheel_center` 误差是相对 `base_link` 的FK派生；不能替代世界系视觉/外部测量；
+- `wheel_contact_mask`、机身高度/姿态是仿真真值；未来硬件部署前需要估计/传感方案；
+- `torque_saturation` 用MuJoCo实际forcerange，当前原17 N·m无饱和；若调整电机上限需重新验证。

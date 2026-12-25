@@ -146,6 +146,8 @@ Invoke-PythonSuite -Title '12-DOF 逆运动学：FK 回代、连续抬轮 100 mm
     -Arguments @('tests\wheelleg_ik_lift_test.py')
 Invoke-PythonSuite -Title 'Day 6 末端轨迹：五次多项式、176 点 FL Lift & Return 与约束回归' `
     -Arguments @('tests\wheelleg_trajectory_test.py')
+Invoke-PythonSuite -Title 'Day 7 关节跟踪与真实动力学：静态站立、固定/自由机身抬轮' `
+    -Arguments @('tests\wheelleg_joint_tracking_test.py')
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `
     -Arguments @(
         '-m', 'hal.sim.wheelleg.experiments',

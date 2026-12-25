@@ -1,0 +1,118 @@
+#ifndef KAIRTOS_WHEEL_LEG_JOINT_TRACKING_H
+#define KAIRTOS_WHEEL_LEG_JOINT_TRACKING_H
+
+#include <stdint.h>
+
+#include "kairtos/wheelleg_controller.h"
+
+/*
+ * Day 7 关节轨迹跟踪 C ABI v1。
+ * 与既有运动学/轨迹符号编入 libwheelleg_kinematics；复用统一控制器的
+ * WheelLegControllerObservation 与 WheelLegControllerAction 内存布局。
+ * C++ 只做目标/约束/状态/误差/保护管理，不叠加腿位置 PD；实际腿位置伺服
+ * 仍由 MuJoCo 现有 Kp/Kd 执行器完成。
+ */
+
+#if defined(_WIN32) && defined(WHEEL_LEG_KINEMATICS_BUILD_DLL)
+#define WHEEL_LEG_JOINT_TRACKING_API __declspec(dllexport)
+#else
+#define WHEEL_LEG_JOINT_TRACKING_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define WHEEL_LEG_JOINT_TRACKING_ABI_VERSION 1U
+
+#define WHEEL_LEG_JOINT_TRACKING_OK 0
+#define WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG 1
+#define WHEEL_LEG_JOINT_TRACKING_INVALID_STATE 2
+#define WHEEL_LEG_JOINT_TRACKING_STALE_OBSERVATION 3
+#define WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE 4
+#define WHEEL_LEG_JOINT_TRACKING_REFERENCE_UNAVAILABLE 5
+#define WHEEL_LEG_JOINT_TRACKING_JOINT_TARGET_OUT_OF_RANGE 6
+#define WHEEL_LEG_JOINT_TRACKING_JOINT_VELOCITY_LIMIT_EXCEEDED 7
+#define WHEEL_LEG_JOINT_TRACKING_WHEEL_VELOCITY_LIMIT_EXCEEDED 8
+#define WHEEL_LEG_JOINT_TRACKING_COMMAND_RATE_EXCEEDED 9
+#define WHEEL_LEG_JOINT_TRACKING_TRACKING_ERROR_EXCEEDED 10
+#define WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP 11
+#define WHEEL_LEG_JOINT_TRACKING_NUMERIC_ERROR 12
+#define WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT 13
+
+typedef struct WheelLegJointTrackingConfig {
+    double max_joint_speed_rad_s; /**< 腿部参考角速度上限，还与RobotConfig取较小值。 */
+    double max_wheel_speed_rad_s; /**< 轮速目标对称上限，还与RobotConfig取较小值。 */
+    double max_command_rate_rad_s; /**< 腿部目标位置相对上一有效指令的最大变化率，rad/s。 */
+    double max_tracking_position_error_rad; /**< 持续位置跟踪误差保护阈值，rad。 */
+    double max_tracking_velocity_error_rad_s; /**< 持续速度跟踪误差保护阈值，rad/s。 */
+    uint32_t max_tracking_error_cycles; /**< 连续超阈值周期数达到此值则保护；必须>=1。 */
+    uint32_t emergency_stop_requested; /**< 急停请求；仅允许0/1；1锁存并输出保持动作。 */
+} WheelLegJointTrackingConfig;
+
+typedef struct WheelLegJointTrackingReference {
+    uint32_t joint_count; /**< 必须为12（8腿+4轮的活动布局）。 */
+    uint32_t valid; /**< 仅允许0/1；0表示上游轨迹/IK失败，输出保持并返回REFERENCE_UNAVAILABLE。 */
+    double position_rad[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 前8槽腿目标角，轮槽忽略但必须有限。 */
+    double velocity_rad_s[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 前8槽腿目标角速度，8..11槽轮目标速度。 */
+} WheelLegJointTrackingReference;
+
+typedef struct WheelLegJointTrackingDiagnostics {
+    uint64_t update_count; /**< 调用update次数（含失败）。 */
+    int32_t last_status; /**< 最近一次WHEEL_LEG_JOINT_TRACKING_*状态。 */
+    uint32_t consecutive_tracking_error_cycles; /**< 当前连续超阈值周期数。 */
+    uint32_t tracking_error_latched; /**< 跟踪误差保护是否锁存（0/1）。 */
+    uint32_t emergency_stop_latched; /**< 急停是否锁存（0/1）。 */
+    double max_position_error_rad; /**< 8腿最大绝对位置误差。 */
+    double max_velocity_error_rad_s; /**< 12主动关节最大绝对速度误差。 */
+    double max_reference_velocity_rad_s; /**< 12主动关节参考速度最大绝对值。 */
+    double max_wheel_velocity_rad_s; /**< 4轮目标速度最大绝对值。 */
+    double max_command_rate_rad_s; /**< 8腿指令最大变化率。 */
+    double max_command_step_rad; /**< 8腿指令最大单周期变化。 */
+    double position_error_rad[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 位置误差；轮槽0。 */
+    double velocity_error_rad_s[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 12主动关节速度误差。 */
+} WheelLegJointTrackingDiagnostics;
+
+typedef struct WheelLegJointTrackingController WheelLegJointTrackingController;
+
+/* 返回跟踪C ABI版本，当前1。 */
+WHEEL_LEG_JOINT_TRACKING_API uint32_t wheelleg_joint_tracking_abi_version(void);
+
+/* 输出默认跟踪配置：腿12、轮13 rad/s，指令变化率3 rad/s，位置误差0.35 rad，
+ * 速度误差20 rad/s，连续10周期，急停0。 */
+WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_default_config(
+    WheelLegJointTrackingConfig* config
+);
+
+/* 创建/销毁不透明控制器；create 失败返回NULL，destroy NULL安全。 */
+WHEEL_LEG_JOINT_TRACKING_API WheelLegJointTrackingController*
+wheelleg_joint_tracking_create(void);
+WHEEL_LEG_JOINT_TRACKING_API void wheelleg_joint_tracking_destroy(
+    WheelLegJointTrackingController* controller
+);
+
+/* 清空参考历史、误差计数与保护/急停锁存；非零返回INVALID_ARGUMENT。 */
+WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_reset(
+    WheelLegJointTrackingController* controller
+);
+
+/*
+ * 原始观测入口：先用与统一控制器相同的 WheelLegStateEstimator 转RobotState，
+ * 再执行配置/时效/参考/误差/限速/变化率/保护检查。now_s 为当前控制时刻。
+ * 成功/参考或保护失败会写动作与诊断；配置/状态/观测过期失败动作保持不变。
+ */
+WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_update_observation(
+    WheelLegJointTrackingController* controller,
+    const WheelLegControllerObservation* observation,
+    double now_s,
+    const WheelLegJointTrackingReference* reference,
+    const WheelLegJointTrackingConfig* config,
+    WheelLegControllerAction* action,
+    WheelLegJointTrackingDiagnostics* diagnostics
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KAIRTOS_WHEEL_LEG_JOINT_TRACKING_H */

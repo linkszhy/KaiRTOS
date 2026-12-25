@@ -1,0 +1,1066 @@
+"""Day 7 动力学执行链路与三项真实 MuJoCo 实验。
+
+链路：Trajectory → IK → JointTrackingController（C++）→ MuJoCo low-level
+position/velocity actuators → mj_step → WheelLegObservation → RobotState → 跟踪。
+所有控制周期都只通过 WheelLegModel.set_action/step 推进真实物理，不直接改 qpos。
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+
+from .constants import (
+    ACTIVE_16DOF_REFERENCE_INDICES,
+    CONTROL_PERIOD_S,
+    DEFAULT_BASE_POSITION_M,
+    EFFORT_LIMIT_NM,
+    FALL_HEIGHT_M,
+    FALL_TILT_DEG,
+    LEG_POSITION_KD,
+    LEG_POSITION_KP,
+    SCENE_12DOF_XML,
+    WHEEL_VELOCITY_KD,
+)
+from .joint_tracking import (
+    DEFAULT_ACTIVE_LEG_POSITION_RAD,
+    JointTrackingAdapter,
+)
+from .kinematics import KinematicsAdapter
+from .model import WheelLegModel
+from .trajectory import TrajectoryAdapter, TrajectoryError, TrajectoryState
+from .trajectory_experiments import (
+    INITIAL_HIP_RAD,
+    INITIAL_KNEE_RAD,
+    LIFT_HEIGHT_M,
+    PHASES,
+    _nice_range,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+TRACKING_PERIOD_S = float(CONTROL_PERIOD_S)
+STATIC_DURATION_S = 5.0
+LIFT_DURATION_S = 3.5
+HIP_LIMIT_RAD = 2.58
+KNEE_LIMIT_RAD = 2.65
+JOINT_VELOCITY_LIMIT_RAD_S = 12.0
+STATIC_SAMPLES = int(round(STATIC_DURATION_S / TRACKING_PERIOD_S)) + 1
+LIFT_SAMPLES = int(round(LIFT_DURATION_S / TRACKING_PERIOD_S)) + 1
+
+
+def _make_fixed_base_model() -> WheelLegModel:
+    """在临时场景副本中加入强力world→base_link weld，仅用于固定机身抬轮实验。
+
+    返回：
+        12-DOF WheelLegModel；原始场景/执行器增益/力矩限幅不修改。
+    """
+    original = Path(SCENE_12DOF_XML).read_text(encoding="utf-8")
+    insert = (
+        '  <equality>\n'
+        '    <weld body1="world" body2="base_link" '
+        'relpose="0 0 0.42 1 0 0 0" solref="0.002 1" '
+        'solimp="0.99 0.9999 0.0001"/>\n'
+        '  </equality>\n'
+    )
+    fixed = original.replace("</mujoco>", insert + "</mujoco>")
+    temporary = Path(SCENE_12DOF_XML).with_name(
+        f"_tracking_fixed_scene_{os.getpid()}.xml"
+    )
+    temporary.write_text(fixed, encoding="utf-8")
+    try:
+        return WheelLegModel(scene_xml=temporary)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _active_leg_positions(observation) -> np.ndarray:
+    """从旧16槽观测取活动8个腿部位置。
+
+    参数：
+        observation: WheelLegObservation。
+    返回：
+        shape (8,) 的活动腿位置，单位 rad，顺序 FL/FR/RL/RR 各 hip,knee。
+    """
+    return np.array(
+        [observation.leg_joint_positions_rad[index]
+         for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]],
+        dtype=np.float64,
+    )
+
+
+def _active_leg_velocities(observation) -> np.ndarray:
+    """从旧16槽观测取活动8个腿部角速度。
+
+    参数：
+        observation: WheelLegObservation。
+    返回：
+        shape (8,) 的活动腿速度，单位 rad/s。
+    """
+    return np.array(
+        [observation.leg_joint_velocities_rad_s[index]
+         for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]],
+        dtype=np.float64,
+    )
+
+
+def _active_leg_torques(observation) -> np.ndarray:
+    """从旧16槽观测取活动8个腿部执行器实际力矩。
+
+    参数：
+        observation: WheelLegObservation。
+    返回：
+        shape (8,) 的腿部力矩，单位 N·m；这是 MuJoCo actuator_force。
+    """
+    return np.array(
+        [observation.joint_torques_nm[index]
+         for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]],
+        dtype=np.float64,
+    )
+
+
+def _active_wheel_torques(observation) -> np.ndarray:
+    """从旧16槽观测取4个轮执行器实际力矩。
+
+    参数：
+        observation: WheelLegObservation。
+    返回：
+        shape (4,) 的轮力矩，单位 N·m。
+    """
+    return np.array(
+        [observation.joint_torques_nm[index]
+         for index in ACTIVE_16DOF_REFERENCE_INDICES[8:]],
+        dtype=np.float64,
+    )
+
+
+def _active_saturation_mask(reference_mask: int) -> int:
+    """把旧16槽电机饱和位图转换为12主动槽位图。
+
+    参数：
+        reference_mask: observation.motor_saturated_mask（旧16位布局）。
+    返回：
+        bit i 对应活动关节i的12位饱和位图。
+    """
+    active = 0
+    for active_index, reference_index in enumerate(ACTIVE_16DOF_REFERENCE_INDICES):
+        if int(reference_mask) & (1 << reference_index):
+            active |= 1 << active_index
+    return active
+
+
+def _tilt_rad(observation) -> float:
+    """由MuJoCo机身四元数计算机身z轴相对世界z轴的倾角。
+
+    参数：
+        observation: WheelLegObservation。
+    返回：
+        倾角，单位 rad。
+    """
+    qw, qx, qy, qz = observation.base_quaternion_wxyz
+    del qw, qz
+    cosine = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
+    return float(math.acos(cosine))
+
+
+def _write_dashboard_svg(path: Path, title: str, panels: list[dict]) -> None:
+    """绘制每面板独立时间轴的多面板SVG曲线报告。
+
+    参数：
+        path: 输出SVG路径。
+        title: 总标题。
+        panels: 每项含 title、ylabel、times、series(label/color/values/dash)，可选 hlines。
+    """
+    width = 1180
+    panel_height = 235
+    top_margin = 58
+    bottom_margin = 38
+    left, right = 92, 34
+    plot_width = width - left - right
+    height = top_margin + panel_height * len(panels) + bottom_margin
+    elements = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+        f'viewBox="0 0 {width} {height}">',
+        '<rect width="100%" height="100%" fill="#ffffff"/>',
+        f'<text x="{width/2}" y="30" text-anchor="middle" '
+        f'font-family="sans-serif" font-size="21" fill="#111">{title}</text>',
+    ]
+    for panel_index, panel in enumerate(panels):
+        panel_top = top_margin + panel_index * panel_height
+        plot_height = panel_height - 72
+        times = np.asarray(panel["times"], dtype=np.float64)
+        x_min, x_max = float(np.min(times)), float(np.max(times))
+
+        def x_coord(value: float) -> float:
+            """把当前面板时间转换为SVG横坐标。
+
+            参数：
+                value: 时间，单位 s。
+            返回：
+                SVG像素横坐标。
+            """
+            return left + (value - x_min) / (x_max - x_min) * plot_width
+
+        values = []
+        for series in panel["series"]:
+            values.extend(float(value) for value in series["values"])
+        for hline in panel.get("hlines", []):
+            values.append(float(hline["value"]))
+        lower, upper, step = _nice_range(values, include_zero=True)
+
+        def y_coord(value: float) -> float:
+            """把当前面板数据值转换为SVG纵坐标。
+
+            参数：
+                value: 数据值。
+            返回：
+                SVG像素纵坐标。
+            """
+            return panel_top + 26 + (upper - value) / (upper - lower) * plot_height
+
+        elements.append(
+            f'<text x="{left}" y="{panel_top + 16}" font-family="sans-serif" '
+            f'font-size="15" fill="#111">{panel["title"]}</text>'
+        )
+        tick = lower
+        while tick <= upper + step * 1e-9:
+            y_pixel = y_coord(tick)
+            elements.append(
+                f'<line x1="{left}" y1="{y_pixel:.2f}" x2="{left + plot_width}" '
+                f'y2="{y_pixel:.2f}" stroke="#e2e8f0" stroke-width="1"/>'
+            )
+            elements.append(
+                f'<text x="{left - 9}" y="{y_pixel + 4:.2f}" text-anchor="end" '
+                f'font-family="sans-serif" font-size="12" fill="#334155">'
+                f'{tick:.4g}</text>'
+            )
+            tick += step
+        for time in np.linspace(x_min, x_max, 8):
+            x_pixel = x_coord(float(time))
+            elements.append(
+                f'<line x1="{x_pixel:.2f}" y1="{panel_top + 26}" '
+                f'x2="{x_pixel:.2f}" y2="{panel_top + 26 + plot_height}" '
+                'stroke="#eef2f7" stroke-width="1"/>'
+            )
+        for series in panel["series"]:
+            points = " ".join(
+                f'{x_coord(float(t)):.2f},{y_coord(float(v)):.2f}'
+                for t, v in zip(times, series["values"])
+            )
+            dash = f' stroke-dasharray="{series["dash"]}"' if series.get("dash") else ""
+            elements.append(
+                f'<polyline points="{points}" fill="none" stroke="{series["color"]}" '
+                f'stroke-width="2.2" stroke-linejoin="round"{dash}/>'
+            )
+        for hline in panel.get("hlines", []):
+            y_pixel = y_coord(float(hline["value"]))
+            elements.append(
+                f'<line x1="{left}" y1="{y_pixel:.2f}" x2="{left + plot_width}" '
+                f'y2="{y_pixel:.2f}" stroke="{hline["color"]}" stroke-width="1.4" '
+                'stroke-dasharray="6 5"/>'
+            )
+            elements.append(
+                f'<text x="{left + plot_width - 4}" y="{y_pixel - 5:.2f}" '
+                f'text-anchor="end" font-family="sans-serif" font-size="12" '
+                f'fill="{hline["color"]}">{hline["label"]}</text>'
+            )
+        legend_x = left + 15
+        legend_y = panel_top + 36
+        for series in panel["series"]:
+            dash = f' stroke-dasharray="{series["dash"]}"' if series.get("dash") else ""
+            elements.append(
+                f'<line x1="{legend_x}" y1="{legend_y}" x2="{legend_x + 22}" '
+                f'y2="{legend_y}" stroke="{series["color"]}" stroke-width="3"{dash}/>'
+            )
+            elements.append(
+                f'<text x="{legend_x + 27}" y="{legend_y + 4}" font-family="sans-serif" '
+                f'font-size="12" fill="#334155">{series["label"]}</text>'
+            )
+            legend_x += 30 + 7.1 * len(series["label"])
+        elements.append(
+            f'<text x="22" y="{panel_top + 26 + plot_height / 2}" text-anchor="middle" '
+            f'font-family="sans-serif" font-size="13" fill="#334155" '
+            f'transform="rotate(-90 22 {panel_top + 26 + plot_height / 2})">'
+            f'{panel["ylabel"]}</text>'
+        )
+        for time in np.linspace(x_min, x_max, 8):
+            elements.append(
+                f'<text x="{x_coord(float(time)):.2f}" '
+                f'y="{panel_top + 26 + plot_height + 19}" text-anchor="middle" '
+                f'font-family="sans-serif" font-size="11" fill="#334155">'
+                f'{time:.2f}</text>'
+            )
+    elements.append(
+        f'<text x="{left + plot_width / 2}" y="{height - 10}" text-anchor="middle" '
+        f'font-family="sans-serif" font-size="14" fill="#334155">Time (s)</text>'
+    )
+    elements.append("</svg>")
+    path.write_text("\n".join(elements) + "\n", encoding="utf-8")
+
+
+def _run_experiment(
+    name: str,
+    duration_s: float,
+    lift: bool,
+    fixed_base: bool,
+    model: WheelLegModel | None = None,
+) -> list[dict]:
+    """运行一个真实MuJoCo实验并返回逐控制周期科研数据行。
+
+    参数：
+        name: "static_stance"/"fixed_lift"/"free_lift"。
+        duration_s: 实验时长，单位 s（含 t=0 初值）。
+        lift: True 时用 Day6 轨迹/IK 驱动 FL，否则恒定站姿。
+        fixed_base: True 时使用临时world→base weld固定浮动基。
+        model: 可选已构建模型；通常None由本函数按fixed_base创建。
+    返回：
+        每个控制周期的平铺字典列表。
+    """
+    if model is None:
+        model = _make_fixed_base_model() if fixed_base else WheelLegModel()
+    if lift:
+        kinematic = KinematicsAdapter()
+        trajectory = TrajectoryAdapter(kinematics=kinematic)
+    else:
+        kinematic = KinematicsAdapter()
+        trajectory = None
+    tracker = JointTrackingAdapter()
+    physics_dt = float(model.physics_dt)
+    substeps_float = TRACKING_PERIOD_S / physics_dt
+    substeps = int(round(substeps_float))
+    if abs(substeps * physics_dt - TRACKING_PERIOD_S) > 1e-12:
+        raise RuntimeError(
+            f"physics dt {physics_dt} is not an integer divisor of control period"
+        )
+    samples = int(round(duration_s / TRACKING_PERIOD_S)) + 1
+    default_positions = np.array(DEFAULT_ACTIVE_LEG_POSITION_RAD, dtype=np.float64)
+    active_positions = np.zeros(12, dtype=np.float64)
+    active_positions[:8] = default_positions
+    active_velocities = np.zeros(12, dtype=np.float64)
+    default_reference = tracker.make_reference(active_positions, active_velocities)
+    default_wheel_positions = np.array(
+        [
+            kinematic.forward_leg(leg, default_positions[2 * leg],
+                                  default_positions[2 * leg + 1])
+            for leg in range(4)
+        ],
+        dtype=np.float64,
+    )
+    trajectory_state = TrajectoryState(INITIAL_HIP_RAD, INITIAL_KNEE_RAD)
+    lift_start = kinematic.forward_leg(0, INITIAL_HIP_RAD, INITIAL_KNEE_RAD)
+    trajectory_options = {
+        "free_axes_mask": 2,
+        "ik": {"position_tolerance_m": 1e-10},
+    }
+    previous_action_positions = None
+    last_action = None
+    rows: list[dict] = []
+    for sample in range(samples):
+        nominal_time = sample * TRACKING_PERIOD_S
+        observation = model.observe()
+        phase_name = "static_hold"
+        if lift:
+            selected = PHASES[-1]
+            for candidate in PHASES:
+                if nominal_time <= candidate[1] + candidate[2] + 1e-12:
+                    selected = candidate
+                    break
+            phase_name, phase_start, phase_duration, from_h, to_h = selected
+            local_time = max(0.0, nominal_time - phase_start)
+            start_point = np.array(lift_start, dtype=np.float64, copy=True)
+            start_point[2] += from_h
+            end_point = np.array(lift_start, dtype=np.float64, copy=True)
+            end_point[2] += to_h
+            segment = {
+                "start_m": start_point, "end_m": end_point,
+                "duration_s": phase_duration,
+            }
+            trajectory_result = None
+            try:
+                trajectory_result = trajectory.step(
+                    0, segment, local_time, float(observation.time_s),
+                    trajectory_state, config=trajectory_options,
+                )
+                reference = tracker.reference_from_trajectory_result(
+                    trajectory_result, leg_index=0
+                )
+                target_wheel_positions = default_wheel_positions.copy()
+                target_wheel_positions[0] = trajectory_result["desired_position_m"]
+            except TrajectoryError:
+                reference = tracker.make_reference(
+                    np.zeros(12), np.zeros(12), valid=False
+                )
+                target_wheel_positions = default_wheel_positions.copy()
+        else:
+            reference = default_reference
+            target_wheel_positions = default_wheel_positions.copy()
+            trajectory_result = None
+        result = tracker.update(
+            observation, reference, now_s=float(observation.time_s)
+        )
+        diagnostics = result["diagnostics"]
+        status_name = result["status_name"]
+        if result["action_written"]:
+            last_action = result["action"]
+        if last_action is None:
+            raise RuntimeError("tracker did not generate an initial action")
+        action = last_action
+        action_positions = np.asarray(action["position_rad"], dtype=np.float64)
+        action_velocities = np.asarray(action["velocity_rad_s"], dtype=np.float64)
+        action_torques = np.asarray(action["torque_nm"], dtype=np.float64)
+        nonfinite_output = int(not (
+            np.isfinite(action_positions[:8]).all() and
+            np.isfinite(action_velocities[8:12]).all() and
+            np.isfinite(action_torques).all()
+        ))
+        command_position_violations = 0
+        for leg in range(4):
+            hip = float(action_positions[2 * leg])
+            knee = float(action_positions[2 * leg + 1])
+            if abs(hip) > HIP_LIMIT_RAD + 1e-12 or abs(knee) > KNEE_LIMIT_RAD + 1e-12:
+                command_position_violations += 1
+        if previous_action_positions is None:
+            command_step = np.zeros(8, dtype=np.float64)
+        else:
+            command_step = np.abs(action_positions[:8] - previous_action_positions)
+        command_rate = command_step / TRACKING_PERIOD_S
+        command_velocity_violation = int(
+            np.any(command_rate > JOINT_VELOCITY_LIMIT_RAD_S + 1e-12)
+        )
+        previous_action_positions = action_positions[:8].copy()
+        actual_positions = _active_leg_positions(observation)
+        actual_velocities = _active_leg_velocities(observation)
+        actual_torques = _active_leg_torques(observation)
+        actual_wheel_velocities = np.asarray(
+            observation.wheel_velocities_rad_s, dtype=np.float64
+        ).copy()
+        actual_wheel_torques = _active_wheel_torques(observation)
+        active_saturated = _active_saturation_mask(
+            int(getattr(observation, "motor_saturated_mask", 0))
+        )
+        actual_wheel_positions = np.array(
+            [
+                kinematic.forward_leg(
+                    leg, actual_positions[2 * leg], actual_positions[2 * leg + 1]
+                )
+                for leg in range(4)
+            ],
+            dtype=np.float64,
+        )
+        wheel_errors_mm = np.linalg.norm(
+            actual_wheel_positions - target_wheel_positions, axis=1
+        ) * 1000.0
+        fl_xz_error_mm = float(
+            math.hypot(
+                actual_wheel_positions[0, 0] - target_wheel_positions[0, 0],
+                actual_wheel_positions[0, 2] - target_wheel_positions[0, 2],
+            ) * 1000.0
+        )
+        target_positions = np.array(
+            [reference.position_rad[index] for index in range(8)], dtype=np.float64
+        )
+        target_velocities = np.array(
+            [reference.velocity_rad_s[index] for index in range(8)], dtype=np.float64
+        )
+        wheel_targets = np.array(
+            [reference.velocity_rad_s[8 + index] for index in range(4)],
+            dtype=np.float64,
+        )
+        row: dict = {
+            "experiment": name,
+            "sample": sample,
+            "time_s": float(observation.time_s),
+            "phase": phase_name,
+            "tracking_status": status_name,
+            "action_written": int(bool(result["action_written"])),
+            "ik_iterations": int(
+                0 if trajectory_result is None else trajectory_result["ik_iterations"]
+            ),
+            "trajectory_status": (
+                "constant" if trajectory_result is None
+                else trajectory_result["status_name"]
+            ),
+            "base_height": float(observation.base_position_m[2]),
+            "roll": float(observation.roll_rad),
+            "pitch": float(observation.pitch_rad),
+            "base_tilt_rad": _tilt_rad(observation),
+            "wheel_contact_mask": int(observation.wheel_contact_mask),
+            "torque_saturation": int(active_saturated != 0),
+            "motor_saturated_mask": active_saturated,
+            "tracking_error_cycles": int(
+                diagnostics["consecutive_tracking_error_cycles"]
+            ),
+            "max_position_error_rad": float(diagnostics["max_position_error_rad"]),
+            "max_velocity_error_rad_s": float(
+                diagnostics["max_velocity_error_rad_s"]
+            ),
+            "max_reference_velocity_rad_s": float(
+                diagnostics["max_reference_velocity_rad_s"]
+            ),
+            "max_command_rate_rad_s": float(command_rate.max()),
+            "max_command_step_rad": float(command_step.max()),
+            "command_position_violation_count": int(command_position_violations),
+            "command_velocity_violation_count": int(command_velocity_violation),
+            "nonfinite_output_count": int(nonfinite_output),
+            "fl_constrained_wheel_error_mm": fl_xz_error_mm,
+            "max_wheel_center_error_mm": float(wheel_errors_mm.max()),
+        }
+        for index in range(8):
+            row[f"target_joint_position_{index}"] = float(target_positions[index])
+            row[f"actual_joint_position_{index}"] = float(actual_positions[index])
+            row[f"joint_position_error_{index}"] = float(
+                diagnostics["position_error_rad"][index]
+            )
+            row[f"joint_velocity_{index}"] = float(actual_velocities[index])
+            row[f"target_joint_velocity_{index}"] = float(target_velocities[index])
+            row[f"joint_torque_{index}"] = float(actual_torques[index])
+        for index in range(4):
+            row[f"wheel_velocity_{index}"] = float(actual_wheel_velocities[index])
+            row[f"target_wheel_velocity_{index}"] = float(wheel_targets[index])
+            row[f"wheel_torque_{index}"] = float(actual_wheel_torques[index])
+            row[f"wheel_center_error_mm_{index}"] = float(wheel_errors_mm[index])
+            for axis_index, axis in enumerate(("x", "y", "z")):
+                row[f"target_wheel_position_{axis}_{index}"] = float(
+                    target_wheel_positions[index, axis_index]
+                )
+                row[f"actual_wheel_position_{axis}_{index}"] = float(
+                    actual_wheel_positions[index, axis_index]
+                )
+        rows.append(row)
+        if result["action_written"]:
+            # 旧12腿位置槽位：固定髋外展0占位，8个活动腿按参考索引填充。
+            leg_targets = np.zeros(12, dtype=np.float64)
+            for active_index, reference_index in enumerate(
+                ACTIVE_16DOF_REFERENCE_INDICES[:8]
+            ):
+                leg_targets[reference_index] = float(action_positions[active_index])
+            model.set_action(
+                leg_targets, action_velocities[8:12].copy()
+            )
+        if sample < samples - 1:
+            for _ in range(substeps):
+                model.step()
+    return rows
+
+
+def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
+    """从逐周期数据行计算性能指标、接触/力矩饱和统计和失败原因。
+
+    参数：
+        rows: _run_experiment 返回的完整数据行。
+        duration_s: 本实验标称时长，用于稳态窗口定义。
+    返回：
+        该实验的结构化报告字典。
+    """
+    count = len(rows)
+    error_matrix = np.array(
+        [[row[f"joint_position_error_{index}"] for index in range(8)]
+         for row in rows],
+        dtype=np.float64,
+    )
+    times = np.array([row["time_s"] for row in rows], dtype=np.float64)
+    joint_rmse = float(np.sqrt(np.mean(error_matrix ** 2)))
+    steady_mask = times >= duration_s - 1.0 - 1e-9
+    steady_errors = error_matrix[steady_mask]
+    steady_rmse = float(np.sqrt(np.mean(steady_errors ** 2)))
+    steady_mean = np.mean(steady_errors, axis=0)
+    torque_matrix = np.array(
+        [[row[f"joint_torque_{index}"] for index in range(8)] for row in rows],
+        dtype=np.float64,
+    )
+    wheel_torque_matrix = np.array(
+        [[row[f"wheel_torque_{index}"] for index in range(4)] for row in rows],
+        dtype=np.float64,
+    )
+    tilt_values = np.array([row["base_tilt_rad"] for row in rows])
+    saturation_flags = np.array([row["torque_saturation"] for row in rows], dtype=bool)
+    saturated_slots = sum(
+        int(row["motor_saturated_mask"]).bit_count() for row in rows
+    )
+    contact_masks = np.array([row["wheel_contact_mask"] for row in rows], dtype=np.int64)
+    contact_counts = np.array([int(mask).bit_count() for mask in contact_masks])
+    contact_samples = [
+        int(sum(bool(int(mask) & (1 << wheel)) for mask in contact_masks))
+        for wheel in range(4)
+    ]
+    airborne_samples = [count - value for value in contact_samples]
+    fl_contacts = [bool(int(mask) & 1) for mask in contact_masks]
+    longest_fl_airborne_run = 0
+    current_airborne_run = 0
+    for is_contact in fl_contacts:
+        if is_contact:
+            current_airborne_run = 0
+        else:
+            current_airborne_run += 1
+            longest_fl_airborne_run = max(
+                longest_fl_airborne_run, current_airborne_run
+            )
+    contact_wheel_speed = 0.0
+    for row in rows:
+        mask = int(row["wheel_contact_mask"])
+        for wheel_index in range(4):
+            if mask & (1 << wheel_index):
+                contact_wheel_speed = max(
+                    contact_wheel_speed,
+                    abs(float(row[f"wheel_velocity_{wheel_index}"])),
+                )
+    first_failure = None
+    status_counts = Counter(row["tracking_status"] for row in rows)
+    for row in rows:
+        if row["tracking_status"] != "ok":
+            first_failure = {
+                "sample": int(row["sample"]), "time_s": float(row["time_s"]),
+                "status": row["tracking_status"],
+                "max_position_error_rad": float(row["max_position_error_rad"]),
+                "max_velocity_error_rad_s": float(row["max_velocity_error_rad_s"]),
+            }
+            break
+    max_tilt = float(tilt_values.max())
+    min_height = float(min(row["base_height"] for row in rows))
+    fell = bool(
+        max_tilt > math.radians(FALL_TILT_DEG) or min_height < FALL_HEIGHT_M
+    )
+    lift_required = rows[0]["experiment"] in ("fixed_lift", "free_lift")
+    sustained_airborne = bool(longest_fl_airborne_run >= 20)
+    if first_failure is not None:
+        outcome = "tracking_failure"
+        failure_reason = first_failure
+    elif fell:
+        outcome = "fell"
+        failure_reason = {
+            "reason": "base tilt or height crossed existing fall thresholds",
+            "max_tilt_deg": math.degrees(max_tilt),
+            "min_base_height_m": min_height,
+        }
+    elif lift_required and not sustained_airborne:
+        outcome = "goal_not_achieved"
+        failure_reason = {
+            "reason": (
+                "FL wheel did not achieve sustained airborne lift; body motion "
+                "transferred unloading to another wheel instead"
+            ),
+            "fl_wheel_airborne_samples": airborne_samples[0],
+            "fl_wheel_longest_airborne_run": longest_fl_airborne_run,
+            "required_sustained_airborne_run": 20,
+            "wheel_airborne_samples": airborne_samples,
+        }
+    else:
+        outcome = "completed"
+        failure_reason = None
+    return {
+        "sample_count": count,
+        "duration_s": float(duration_s),
+        "control_period_s": TRACKING_PERIOD_S,
+        "steady_state_window_s": [float(duration_s - 1.0), float(duration_s)],
+        "joint_position_rmse_rad": joint_rmse,
+        "max_joint_tracking_error_rad": float(np.max(np.abs(error_matrix))),
+        "steady_state_rmse_rad": steady_rmse,
+        "steady_state_max_abs_mean_error_rad": float(np.max(np.abs(steady_mean))),
+        "max_wheel_center_tracking_error_mm": float(
+            max(row["max_wheel_center_error_mm"] for row in rows)
+        ),
+        "max_fl_wheel_center_tracking_error_mm": float(
+            max(row["wheel_center_error_mm_0"] for row in rows)
+        ),
+        "max_fl_constrained_wheel_error_mm": float(
+            max(row["fl_constrained_wheel_error_mm"] for row in rows)
+        ),
+        "max_base_tilt_rad": max_tilt,
+        "max_base_tilt_deg": math.degrees(max_tilt),
+        "max_abs_roll_rad": float(max(abs(row["roll"]) for row in rows)),
+        "max_abs_pitch_rad": float(max(abs(row["pitch"]) for row in rows)),
+        "start_base_height_m": float(rows[0]["base_height"]),
+        "end_base_height_m": float(rows[-1]["base_height"]),
+        "min_base_height_m": min_height,
+        "max_base_height_m": float(max(row["base_height"] for row in rows)),
+        "max_joint_torque_nm": float(np.max(np.abs(torque_matrix))),
+        "max_wheel_torque_nm": float(np.max(np.abs(wheel_torque_matrix))),
+        "torque_saturation_samples": int(saturation_flags.sum()),
+        "torque_saturation_sample_ratio": float(np.mean(saturation_flags)),
+        "torque_saturation_joint_cycle_ratio": float(
+            saturated_slots / (count * 12)
+        ),
+        "max_joint_command_rate_rad_s": float(
+            max(row["max_command_rate_rad_s"] for row in rows)
+        ),
+        "max_joint_command_step_rad": float(
+            max(row["max_command_step_rad"] for row in rows)
+        ),
+        "max_reference_joint_speed_rad_s": float(
+            max(row["max_reference_velocity_rad_s"] for row in rows)
+        ),
+        "joint_command_position_violations": int(
+            sum(row["command_position_violation_count"] for row in rows)
+        ),
+        "joint_command_velocity_violations": int(
+            sum(row["command_velocity_violation_count"] for row in rows)
+        ),
+        "nonfinite_outputs": int(sum(row["nonfinite_output_count"] for row in rows)),
+        "ik_required": lift_required,
+        "ik_success_cycles": int(
+            sum(row["trajectory_status"] in ("ok", "finished") for row in rows)
+        ),
+        "tracking_status_counts": dict(sorted(status_counts.items())),
+        "tracking_ok_cycles": int(status_counts.get("ok", 0)),
+        "first_failure": first_failure,
+        "fl_wheel_contact_samples": int(
+            sum(bool(mask & 1) for mask in contact_masks)
+        ),
+        "fl_wheel_airborne_samples": int(
+            count - sum(bool(mask & 1) for mask in contact_masks)
+        ),
+        "fl_wheel_longest_airborne_run": int(longest_fl_airborne_run),
+        "fl_wheel_sustained_airborne": sustained_airborne,
+        "wheel_contact_samples": contact_samples,
+        "wheel_airborne_samples": airborne_samples,
+        "min_wheel_contact_count": int(contact_counts.min()),
+        "max_wheel_contact_count": int(contact_counts.max()),
+        "wheel_contact_mask_counts": dict(
+            sorted(Counter(str(int(mask)) for mask in contact_masks).items())
+        ),
+        "max_abs_contact_wheel_velocity_rad_s": contact_wheel_speed,
+        "any_wheel_airborne": bool(any(value > 0 for value in airborne_samples)),
+        "outcome": outcome,
+        "fell": fell,
+        "failure_reason": failure_reason,
+    }
+
+
+def run_tracking_experiments(
+    output_dir: Path | str | None = None,
+) -> dict:
+    """运行静态站立、固定机身抬轮、自由机身抬轮三项真实动力学实验并写产物。
+
+    参数：
+        output_dir: 可选输出目录；None 写 results/。
+    返回：
+        含实验指标、验收、数据来源和产物路径的总报告。
+    """
+    directory = Path(output_dir) if output_dir is not None else ROOT / "results"
+    directory.mkdir(parents=True, exist_ok=True)
+    # 每个实验使用独立子进程：单个带网格的 WheelLegModel 已占约0.9GB工作集，
+    # 同进程反复加载会逼近2GB限制并导致Windows thrash。子进程隔离让每个物理
+    # 实验从干净内存/干净初始条件运行，结果和单进程计算完全相同。
+    rows_by_name: dict[str, list[dict]] = {}
+    physics_dt = 0.0
+    gravity_on = False
+    experiment_specs = (
+        ("static_stance", STATIC_DURATION_S, False, False),
+        ("fixed_lift", LIFT_DURATION_S, True, True),
+        ("free_lift", LIFT_DURATION_S, True, False),
+    )
+    build_dir = ROOT / "build"
+    build_dir.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="wheelleg_tracking_", dir=str(build_dir)
+    ) as temp_name:
+        temp_dir = Path(temp_name)
+        for name, _duration_s, _lift, _fixed_base in experiment_specs:
+            completed = subprocess.run(
+                [sys.executable, "-m", "hal.sim.wheelleg.tracking_experiments",
+                 "--worker", name, str(temp_dir)],
+                cwd=str(ROOT), text=True, capture_output=True, check=False,
+            )
+            if completed.returncode != 0:
+                raise RuntimeError(
+                    f"tracking worker {name} failed ({completed.returncode}): "
+                    f"{completed.stdout}\n{completed.stderr}"
+                )
+            rows_by_name[name] = json.loads(
+                (temp_dir / f"{name}_rows.json").read_text(encoding="utf-8")
+            )
+            metadata = json.loads(
+                (temp_dir / f"{name}_meta.json").read_text(encoding="utf-8")
+            )
+            if name == "static_stance":
+                physics_dt = float(metadata["physics_dt_s"])
+                gravity_on = bool(metadata["gravity_on"])
+    experiments = {
+        name: _summarize_experiment(
+            rows, STATIC_DURATION_S if name == "static_stance" else LIFT_DURATION_S
+        )
+        for name, rows in rows_by_name.items()
+    }
+    all_rows = [
+        row for name in ("static_stance", "fixed_lift", "free_lift")
+        for row in rows_by_name[name]
+    ]
+    csv_path = directory / "wheelleg_tracking.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(all_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(all_rows)
+    times_by_name = {
+        name: [float(row["time_s"]) for row in rows]
+        for name, rows in rows_by_name.items()
+    }
+    positions_path = directory / "wheelleg_tracking_positions.svg"
+    _write_dashboard_svg(
+        positions_path,
+        "Wheel-leg dynamics: FL wheel center target vs FK actual (relative height)",
+        [
+            {
+                "title": f"{name}: FL wheel center Z",
+                "ylabel": "mm",
+                "times": times_by_name[name],
+                "series": [
+                    {
+                        "label": "target Z", "color": "#1d4ed8",
+                        "values": [
+                            (row["target_wheel_position_z_0"] -
+                             rows_by_name[name][0]["target_wheel_position_z_0"]) * 1000.0
+                            for row in rows_by_name[name]
+                        ],
+                    },
+                    {
+                        "label": "actual FK Z", "color": "#dc2626", "dash": "6 5",
+                        "values": [
+                            (row["actual_wheel_position_z_0"] -
+                             rows_by_name[name][0]["actual_wheel_position_z_0"]) * 1000.0
+                            for row in rows_by_name[name]
+                        ],
+                    },
+                ],
+            }
+            for name in ("static_stance", "fixed_lift", "free_lift")
+        ],
+    )
+    errors_path = directory / "wheelleg_tracking_errors.svg"
+    _write_dashboard_svg(
+        errors_path,
+        "Wheel-leg dynamics: joint position tracking errors",
+        [
+            {
+                "title": f"{name}: max and FL joint errors",
+                "ylabel": "rad",
+                "times": times_by_name[name],
+                "series": [
+                    {
+                        "label": "max |e_q| (8 legs)", "color": "#111827",
+                        "values": [row["max_position_error_rad"]
+                                   for row in rows_by_name[name]],
+                    },
+                    {
+                        "label": "FL hip e_q", "color": "#1d4ed8",
+                        "values": [row["joint_position_error_0"]
+                                   for row in rows_by_name[name]],
+                    },
+                    {
+                        "label": "FL knee e_q", "color": "#dc2626", "dash": "6 5",
+                        "values": [row["joint_position_error_1"]
+                                   for row in rows_by_name[name]],
+                    },
+                ],
+            }
+            for name in ("static_stance", "fixed_lift", "free_lift")
+        ],
+    )
+    torques_path = directory / "wheelleg_tracking_torques.svg"
+    _write_dashboard_svg(
+        torques_path,
+        "Wheel-leg dynamics: FL hip/knee actuator torque",
+        [
+            {
+                "title": f"{name}: FL leg torques",
+                "ylabel": "N·m",
+                "times": times_by_name[name],
+                "series": [
+                    {
+                        "label": "FL hip torque", "color": "#1d4ed8",
+                        "values": [row["joint_torque_0"]
+                                   for row in rows_by_name[name]],
+                    },
+                    {
+                        "label": "FL knee torque", "color": "#dc2626", "dash": "6 5",
+                        "values": [row["joint_torque_1"]
+                                   for row in rows_by_name[name]],
+                    },
+                ],
+            }
+            for name in ("static_stance", "fixed_lift", "free_lift")
+        ],
+    )
+    attitude_path = directory / "wheelleg_tracking_base_attitude.svg"
+    attitude_panels = []
+    for name in ("static_stance", "fixed_lift", "free_lift"):
+        attitude_panels.append({
+            "title": f"{name}: body tilt (deg)",
+            "ylabel": "deg",
+            "times": times_by_name[name],
+            "series": [{
+                "label": "tilt", "color": "#7c3aed",
+                "values": [math.degrees(row["base_tilt_rad"])
+                           for row in rows_by_name[name]],
+            }],
+        })
+        attitude_panels.append({
+            "title": f"{name}: base height",
+            "ylabel": "m",
+            "times": times_by_name[name],
+            "series": [{
+                "label": "base z", "color": "#047857",
+                "values": [row["base_height"]
+                           for row in rows_by_name[name]],
+            }],
+        })
+    _write_dashboard_svg(
+        attitude_path,
+        "Wheel-leg dynamics: base tilt and height (simulation truth)",
+        attitude_panels,
+    )
+    total_position_violations = sum(
+        item["joint_command_position_violations"] for item in experiments.values()
+    )
+    total_speed_violations = sum(
+        item["joint_command_velocity_violations"] for item in experiments.values()
+    )
+    total_nonfinite = sum(item["nonfinite_outputs"] for item in experiments.values())
+    model_metadata = {
+        "profile": "12dof",
+        "physics_dt_s": physics_dt,
+        "control_period_s": TRACKING_PERIOD_S,
+        "physics_steps_per_control": int(round(TRACKING_PERIOD_S / physics_dt)),
+        "leg_actuator_mode": "position",
+        "wheel_actuator_mode": "velocity",
+        "leg_kp": LEG_POSITION_KP,
+        "leg_kd": LEG_POSITION_KD,
+        "wheel_kd": WHEEL_VELOCITY_KD,
+        "max_torque_nm": EFFORT_LIMIT_NM,
+        "max_joint_speed_rad_s": JOINT_VELOCITY_LIMIT_RAD_S,
+        "gravity_on": gravity_on,
+        "ground_contact_on": True,
+        "fixed_base_mechanism": (
+            "temporary strong MuJoCo equality weld world->base_link at "
+            "relpose z=0.42, solref='0.002 1', solimp='0.99 0.9999 0.0001'"
+        ),
+    }
+    data_provenance = {
+        "future_hardware_controller_observable_or_encoder_derived": [
+            "time_s", "target_joint_position", "actual_joint_position",
+            "joint_position_error", "joint_velocity", "target_joint_velocity",
+            "wheel_velocity", "target_wheel_velocity", "target_wheel_position",
+            "actual_wheel_position", "wheel_center_error_mm",
+            "fl_constrained_wheel_error_mm", "tracking_status",
+        ],
+        "future_hardware_can_estimate_from_motor_current_or_torque_sensor": [
+            "joint_torque", "wheel_torque", "torque_saturation",
+            "motor_saturated_mask",
+        ],
+        "simulation_truth_only_not_directly_measurable": [
+            "base_height", "roll", "pitch", "base_tilt_rad", "wheel_contact_mask",
+        ],
+        "notes": (
+            "actual_joint_position/velocity are simulated encoder equivalents; "
+            "actual_wheel_position is FK from actual joint angles relative to base_link; "
+            "joint_torque here is MuJoCo actuator_force; base attitude/contact are sim truth."
+        ),
+    }
+    acceptance = {
+        "joint_command_position_violations": total_position_violations,
+        "joint_command_velocity_violations": total_speed_violations,
+        "nonfinite_outputs": total_nonfinite,
+        "control_period_s": TRACKING_PERIOD_S,
+        "core_dynamic_allocation": 0,
+        "static_stance_completed": experiments["static_stance"]["outcome"] == "completed",
+        "fixed_body_lift_completed": experiments["fixed_lift"]["outcome"] == "completed",
+        "free_body_lift_completed_or_failure_captured": (
+            experiments["free_lift"]["outcome"] == "completed" or
+            experiments["free_lift"]["failure_reason"] is not None
+        ),
+        "history_regression": (
+            "external: run_wheelleg_simulation_tests.ps1 -Headless / make check"
+        ),
+    }
+    report = {
+        "schema": 1,
+        "experiments": experiments,
+        "experiment_order": ["static_stance", "fixed_lift", "free_lift"],
+        "model": model_metadata,
+        "acceptance": acceptance,
+        "data_provenance": data_provenance,
+        "field_catalog": {
+            "time_s": "s", "target_joint_position_i": "rad (i=0..7)",
+            "actual_joint_position_i": "rad (i=0..7)",
+            "joint_position_error_i": "rad (i=0..7)",
+            "joint_velocity_i": "rad/s actual leg (i=0..7)",
+            "target_joint_velocity_i": "rad/s reference leg (i=0..7)",
+            "joint_torque_i": "N·m simulated actuator force (i=0..7)",
+            "wheel_velocity_i": "rad/s actual (i=0..3)",
+            "target_wheel_velocity_i": "rad/s target (i=0..3)",
+            "target_wheel_position_{x,y,z}_i": "m base_link-relative i=0..3",
+            "actual_wheel_position_{x,y,z}_i": "m FK(base_link) i=0..3",
+            "base_height": "m sim truth base_link z",
+            "roll": "rad sim truth", "pitch": "rad sim truth",
+            "base_tilt_rad": "rad sim truth z-axis tilt",
+            "wheel_contact_mask": "bit0..3 FL/FR/RL/RR sim truth",
+            "torque_saturation": "0/1 sim truth actuator limit proxy",
+        },
+        "artifacts": {
+            "csv": "results/wheelleg_tracking.csv",
+            "report": "results/wheelleg_tracking_report.json",
+            "positions_svg": "results/wheelleg_tracking_positions.svg",
+            "errors_svg": "results/wheelleg_tracking_errors.svg",
+            "torques_svg": "results/wheelleg_tracking_torques.svg",
+            "base_attitude_svg": "results/wheelleg_tracking_base_attitude.svg",
+        },
+        "passed": bool(
+            total_position_violations == 0 and total_speed_violations == 0 and
+            total_nonfinite == 0 and
+            acceptance["static_stance_completed"] and
+            acceptance["fixed_body_lift_completed"] and
+            acceptance["free_body_lift_completed_or_failure_captured"]
+        ),
+    }
+    report_path = directory / "wheelleg_tracking_report.json"
+    report_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def main() -> int:
+    """运行三项真实动力学实验并打印报告。
+
+    返回：
+        通过返回0，否则返回1。
+    """
+    if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
+        name = sys.argv[2]
+        directory = Path(sys.argv[3])
+        specs = {
+            "static_stance": (STATIC_DURATION_S, False, False),
+            "fixed_lift": (LIFT_DURATION_S, True, True),
+            "free_lift": (LIFT_DURATION_S, True, False),
+        }
+        if name not in specs:
+            raise ValueError(f"unknown tracking worker experiment: {name}")
+        duration_s, lift, fixed_base = specs[name]
+        model = _make_fixed_base_model() if fixed_base else WheelLegModel()
+        metadata = {
+            "physics_dt_s": float(model.physics_dt),
+            "gravity_on": bool(np.linalg.norm(model.model.opt.gravity) > 0.0),
+        }
+        rows = _run_experiment(name, duration_s, lift, fixed_base, model)
+        (directory / f"{name}_rows.json").write_text(
+            json.dumps(rows, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        (directory / f"{name}_meta.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        return 0
+    report = run_tracking_experiments()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
