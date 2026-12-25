@@ -63,7 +63,8 @@ bool valid_tracking_parameters(const JointTrackingConfig& tracking) noexcept {
         tracking.max_tracking_position_error_rad > 0.0 &&
         finite(tracking.max_tracking_velocity_error_rad_s) &&
         tracking.max_tracking_velocity_error_rad_s > 0.0 &&
-        tracking.max_tracking_error_cycles >= 1U;
+        tracking.max_tracking_error_cycles >= 1U &&
+        tracking.max_reference_loss_cycles >= 1U;
 }
 
 /// @brief 检查 RobotState 有效标志、12-DOF长度、全部数值有限且年龄非负。
@@ -138,6 +139,8 @@ const char* joint_tracking_status_name(JointTrackingStatus status) noexcept {
         case JointTrackingStatus::emergency_stop: return "emergency_stop";
         case JointTrackingStatus::numeric_error: return "numeric_error";
         case JointTrackingStatus::invalid_argument: return "invalid_argument";
+        case JointTrackingStatus::persistent_reference_loss:
+            return "persistent_reference_loss";
     }
     return "unknown";
 }
@@ -186,10 +189,14 @@ bool make_joint_reference_from_trajectory_step(
 void JointTrackingController::reset() noexcept {
     diagnostics_ = JointTrackingDiagnostics{};
     last_command_position_rad_.fill(0.0);
+    held_position_rad_.fill(0.0);
     consecutive_error_cycles_ = 0U;
+    consecutive_reference_loss_cycles_ = 0U;
     has_last_command_ = false;
+    has_held_target_ = false;
     tracking_error_latched_ = false;
     emergency_stop_latched_ = false;
+    reference_loss_latched_ = false;
 }
 
 /// @brief 锁存急停请求；只由 reset 清除。
@@ -207,8 +214,49 @@ const JointTrackingDiagnostics& JointTrackingController::diagnostics() const noe
     return diagnostics_;
 }
 
-/// @brief 生成腿部当前位置保持、4轮速度0的降级动作并记为新指令历史。
-/// @param state 已校验有效的当前状态。
+/// @brief 从有效实际位置锁存一次保持目标；已有锁存目标时保持原值不跟随重力漂移。
+/// @param state 已校验有效且未过期的当前状态。
+/// @param config 已校验的12-DOF配置。
+void JointTrackingController::latch_hold_target(
+    const RobotState& state,
+    const RobotConfig& config
+) noexcept {
+    if (has_held_target_) {
+        return;
+    }
+    for (std::size_t i = 0; i < config.joint_count; ++i) {
+        const JointConfig& joint = config.joints[i];
+        if (joint.control_mode == ActuatorMode::position) {
+            held_position_rad_[i] = std::clamp(
+                state.joint_positions_rad[i], joint.lower_rad, joint.upper_rad);
+        }
+    }
+    has_held_target_ = true;
+}
+
+/// @brief 无可信当前观测时锁存上一有效指令或默认站姿作为一次保持目标。
+/// @param config 已校验的12-DOF配置。
+void JointTrackingController::latch_fallback_hold_target(
+    const RobotConfig& config
+) noexcept {
+    if (has_held_target_) {
+        return;
+    }
+    for (std::size_t i = 0; i < config.joint_count; ++i) {
+        const JointConfig& joint = config.joints[i];
+        if (joint.control_mode == ActuatorMode::position) {
+            const double candidate = has_last_command_
+                ? last_command_position_rad_[i]
+                : config.default_joint_positions_rad[i];
+            held_position_rad_[i] = std::clamp(
+                candidate, joint.lower_rad, joint.upper_rad);
+        }
+    }
+    has_held_target_ = true;
+}
+
+/// @brief 用一次性锁存的保持目标生成腿部位置保持、4轮速度0动作。
+/// @param state 当前状态，仅用于动作sequence。
 /// @param config 已校验的12-DOF配置。
 /// @param action 写入的保持动作。
 void JointTrackingController::write_hold_command(
@@ -222,16 +270,57 @@ void JointTrackingController::write_hold_command(
     for (std::size_t i = 0; i < config.joint_count; ++i) {
         const JointConfig& joint = config.joints[i];
         if (joint.control_mode == ActuatorMode::position) {
-            const double held = std::clamp(
-                state.joint_positions_rad[i], joint.lower_rad, joint.upper_rad);
-            hold.position_rad[i] = held;
-            last_command_position_rad_[i] = held;
+            hold.position_rad[i] = held_position_rad_[i];
+            last_command_position_rad_[i] = held_position_rad_[i];
         } else if (joint.control_mode == ActuatorMode::velocity) {
             hold.velocity_rad_s[i] = 0.0;
         }
     }
     has_last_command_ = true;
     action = hold;
+}
+
+/// @brief 锁存/复用保持目标，写保持动作，设置action_written与一致诊断后返回状态。
+/// @param diag 本周期局部诊断。
+/// @param state 已校验有效的当前状态。
+/// @param config 已校验的12-DOF配置。
+/// @param action 写入安全保持动作。
+/// @param status 明确失败状态。
+/// @return 原样返回status。
+JointTrackingStatus JointTrackingController::hold_and_return(
+    JointTrackingDiagnostics& diag,
+    const RobotState& state,
+    const RobotConfig& config,
+    RobotAction& action,
+    JointTrackingStatus status
+) noexcept {
+    latch_hold_target(state, config);
+    write_hold_command(state, config, action);
+    diag.hold_target_latched = has_held_target_;
+    diag.action_written = true;
+    diag.last_status = status;
+    diagnostics_ = diag;
+    return status;
+}
+
+/// @brief 记录C ABI解析前拒绝的输入，递增计数并统一诊断状态，不写动作。
+/// @param status C ABI返回的明确状态。
+/// @return 原样返回status。
+JointTrackingStatus JointTrackingController::record_rejected_update(
+    JointTrackingStatus status
+) noexcept {
+    JointTrackingDiagnostics diag{};
+    diag.update_count = diagnostics_.update_count + 1U;
+    diag.last_status = status;
+    diag.consecutive_tracking_error_cycles = consecutive_error_cycles_;
+    diag.tracking_error_latched = tracking_error_latched_;
+    diag.emergency_stop_latched = emergency_stop_latched_;
+    diag.reference_loss_latched = reference_loss_latched_;
+    diag.consecutive_reference_loss_cycles = consecutive_reference_loss_cycles_;
+    diag.hold_target_latched = has_held_target_;
+    diag.action_written = false;
+    diagnostics_ = diag;
+    return status;
 }
 
 /// @brief 执行一个控制周期的状态/参考校验、误差计算、保护和动作生成。
@@ -254,6 +343,10 @@ JointTrackingStatus JointTrackingController::update(
     diag.consecutive_tracking_error_cycles = consecutive_error_cycles_;
     diag.tracking_error_latched = tracking_error_latched_;
     diag.emergency_stop_latched = emergency_stop_latched_;
+    diag.reference_loss_latched = reference_loss_latched_;
+    diag.consecutive_reference_loss_cycles = consecutive_reference_loss_cycles_;
+    diag.hold_target_latched = has_held_target_;
+    diag.action_written = false;
     if (!valid_tracking_robot_config(config) ||
         !valid_tracking_parameters(tracking)) {
         diagnostics_ = diag;
@@ -261,7 +354,26 @@ JointTrackingStatus JointTrackingController::update(
     }
     if (tracking.emergency_stop_requested) {
         emergency_stop_latched_ = true;
+    }
+    // 急停具有独立于正常观测有效性的路径：即使观测已过期/无效、没有可用当前姿态，
+    // 也用已锁存保持目标、上一有效指令或默认站姿下发腿保持 + 四轮0，绝不保留轮速运动目标。
+    if (emergency_stop_latched_) {
+        const bool state_usable = finite_tracking_state(state) &&
+            state.age_s <= config.observation_timeout_s + 1e-12;
+        if (!has_held_target_) {
+            if (state_usable) {
+                latch_hold_target(state, config);
+            } else {
+                latch_fallback_hold_target(config);
+            }
+        }
+        write_hold_command(state, config, action);
         diag.emergency_stop_latched = true;
+        diag.hold_target_latched = has_held_target_;
+        diag.action_written = true;
+        diag.last_status = JointTrackingStatus::emergency_stop;
+        diagnostics_ = diag;
+        return JointTrackingStatus::emergency_stop;
     }
     if (!finite_tracking_state(state)) {
         diag.last_status = JointTrackingStatus::invalid_state;
@@ -273,17 +385,15 @@ JointTrackingStatus JointTrackingController::update(
         diagnostics_ = diag;
         return JointTrackingStatus::stale_observation;
     }
-    if (emergency_stop_latched_) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::emergency_stop;
-        diagnostics_ = diag;
-        return JointTrackingStatus::emergency_stop;
-    }
     if (tracking_error_latched_) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::tracking_error_exceeded;
-        diagnostics_ = diag;
-        return JointTrackingStatus::tracking_error_exceeded;
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::tracking_error_exceeded);
+    }
+    if (reference_loss_latched_) {
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::persistent_reference_loss);
     }
 
     bool reference_finite =
@@ -298,14 +408,26 @@ JointTrackingStatus JointTrackingController::update(
         }
     }
     if (!reference_finite) {
-        const JointTrackingStatus status = !reference.valid
+        if (!has_held_target_) {
+            // 参考丢失时最可信的保持目标是上一有效指令；没有历史指令才退回默认站姿。
+            latch_fallback_hold_target(config);
+        }
+        const JointTrackingStatus short_status = !reference.valid
             ? JointTrackingStatus::reference_unavailable
             : JointTrackingStatus::invalid_reference;
-        write_hold_command(state, config, action);
-        diag.last_status = status;
-        diagnostics_ = diag;
-        return status;
+        ++consecutive_reference_loss_cycles_;
+        diag.consecutive_reference_loss_cycles = consecutive_reference_loss_cycles_;
+        if (consecutive_reference_loss_cycles_ >= tracking.max_reference_loss_cycles) {
+            reference_loss_latched_ = true;
+            diag.reference_loss_latched = true;
+            return hold_and_return(
+                diag, state, config, action,
+                JointTrackingStatus::persistent_reference_loss);
+        }
+        return hold_and_return(diag, state, config, action, short_status);
     }
+    consecutive_reference_loss_cycles_ = 0U;
+    diag.consecutive_reference_loss_cycles = 0U;
 
     bool joint_target_valid = true;
     bool joint_speed_valid = true;
@@ -350,30 +472,26 @@ JointTrackingStatus JointTrackingController::update(
         !finite(diag.max_velocity_error_rad_s) ||
         !finite(diag.max_reference_velocity_rad_s) ||
         !finite(diag.max_wheel_velocity_rad_s)) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::numeric_error;
-        diagnostics_ = diag;
-        return JointTrackingStatus::numeric_error;
+        return hold_and_return(
+            diag, state, config, action, JointTrackingStatus::numeric_error);
     }
     if (!joint_target_valid) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::joint_target_out_of_range;
-        diagnostics_ = diag;
-        return JointTrackingStatus::joint_target_out_of_range;
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::joint_target_out_of_range);
     }
     if (!joint_speed_valid) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::joint_velocity_limit_exceeded;
-        diagnostics_ = diag;
-        return JointTrackingStatus::joint_velocity_limit_exceeded;
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::joint_velocity_limit_exceeded);
     }
     if (!wheel_speed_valid) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::wheel_velocity_limit_exceeded;
-        diagnostics_ = diag;
-        return JointTrackingStatus::wheel_velocity_limit_exceeded;
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::wheel_velocity_limit_exceeded);
     }
 
+    bool command_rate_valid = true;
     for (std::size_t i = 0; i < 2U * kLegCount; ++i) {
         const double previous = has_last_command_
             ? last_command_position_rad_[i]
@@ -382,19 +500,22 @@ JointTrackingStatus JointTrackingController::update(
         const double rate = step / config.control_period_s;
         diag.max_command_step_rad = std::max(diag.max_command_step_rad, step);
         diag.max_command_rate_rad_s = std::max(diag.max_command_rate_rad_s, rate);
+        const JointConfig& joint = config.joints[i];
+        const double allowed_rate = std::min(
+            tracking.max_command_rate_rad_s,
+            std::min(tracking.max_joint_speed_rad_s, joint.max_velocity_rad_s));
+        if (rate > allowed_rate + 1e-12) {
+            command_rate_valid = false;
+        }
     }
     if (!finite(diag.max_command_step_rad) ||
         !finite(diag.max_command_rate_rad_s)) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::numeric_error;
-        diagnostics_ = diag;
-        return JointTrackingStatus::numeric_error;
+        return hold_and_return(
+            diag, state, config, action, JointTrackingStatus::numeric_error);
     }
-    if (diag.max_command_rate_rad_s > tracking.max_command_rate_rad_s + 1e-12) {
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::command_rate_exceeded;
-        diagnostics_ = diag;
-        return JointTrackingStatus::command_rate_exceeded;
+    if (!command_rate_valid) {
+        return hold_and_return(
+            diag, state, config, action, JointTrackingStatus::command_rate_exceeded);
     }
 
     const bool error_exceeded =
@@ -409,10 +530,9 @@ JointTrackingStatus JointTrackingController::update(
     if (consecutive_error_cycles_ >= tracking.max_tracking_error_cycles) {
         tracking_error_latched_ = true;
         diag.tracking_error_latched = true;
-        write_hold_command(state, config, action);
-        diag.last_status = JointTrackingStatus::tracking_error_exceeded;
-        diagnostics_ = diag;
-        return JointTrackingStatus::tracking_error_exceeded;
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::tracking_error_exceeded);
     }
 
     RobotAction result{};
@@ -428,7 +548,11 @@ JointTrackingStatus JointTrackingController::update(
         }
     }
     has_last_command_ = true;
+    has_held_target_ = false;
+    held_position_rad_.fill(0.0);
     action = result;
+    diag.hold_target_latched = false;
+    diag.action_written = true;
     diag.last_status = JointTrackingStatus::ok;
     diagnostics_ = diag;
     return JointTrackingStatus::ok;

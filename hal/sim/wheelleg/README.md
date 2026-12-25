@@ -116,8 +116,8 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 | [ik_experiments.py](ik_experiments.py) | FL 轮心 X 固定、Z 每步 +1 mm 共 100 mm 的离线 IK 连续抬轮实验，写 CSV/JSON/SVG 关节曲线 |
 | [trajectory.py](trajectory.py) | 轨迹 C ABI v2 适配：五次多项式采样、显式 `TrajectoryState`、带状态周期执行器与 `TrajectoryError` |
 | [trajectory_experiments.py](trajectory_experiments.py) | 50 Hz FL Wheel Lift and Return：176 点、五阶段、CSV/JSON 与四组 SVG 曲线 |
-| [joint_tracking.py](joint_tracking.py) | Day 7 关节跟踪 C ABI v1 的 ctypes 适配：统一观测/动作布局、参考构造、安全保持/急停/诊断 |
-| [tracking_experiments.py](tracking_experiments.py) | 三项真实 MuJoCo 动力学实验（静态/固定抬轮/自由抬轮）、科研CSV/JSON/四SVG与真值来源分离；每实验隔离子进程控制内存 |
+| [joint_tracking.py](joint_tracking.py) | Day 7 关节跟踪 C ABI v2 的 ctypes 适配：统一观测/动作布局、锁存保持/急停/参考丢失/诊断、显式`action_written` |
+| [tracking_experiments.py](tracking_experiments.py) | 三项真实MuJoCo动力学实验+五个2–5s保护场景（急停/持续IK/短时恢复/观测超时/急停+超时）、科研CSV/JSON/四SVG；每实验隔离子进程控制内存，接触通过`mj_forward`与积分状态对齐 |
 | [simulation.py](simulation.py) | 500 Hz 物理循环、50 Hz 控制、延迟历史、CSV 与查看器；把延迟帧年龄送入控制器 |
 | [experiments.py](experiments.py) | 固定 10 组 12-DOF 基线、严格延迟验收、CSV/JSON 汇总 |
 | [visual_tests.py](visual_tests.py) | 在 MuJoCo 窗口里逐组播放 10 组真实实验并显示 HUD |
@@ -142,7 +142,7 @@ IK 由同一目标的扩展和 `tests/wheelleg_ik_lift_test.py` 验证：1000 �
 
 Day 6 轨迹由 `tests/wheelleg_trajectory_test.py` 验证：`TrajectoryAdapter` 通过追加的轨迹 C ABI v2 调 C++ 五次多项式与周期执行器；`FL Wheel Lift and Return` 在 base_link 系、50 Hz 下运行 0–3.5 s 共176点（含初始），仅 FL 动、X/Z约束、Y自由、其他三腿默认。IK 176/176 成功、最终约束位置误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、最大髋/膝角速度 `0.5443/1.2625 rad/s`、0位置/速度违规、0膝分支切换；CSV/JSON/四组 SVG 在 `results/wheelleg_trajectory*`，重复运行完全一致。Python审计回归覆盖1 rad/s限速失败重试/连续失败/暂停重试仍拒绝、成功时刻与指令时刻分离、首帧3 mm偏移 `initial_pose_mismatch`、自由Y偏移接受，以及直接C ABI原始整数/布尔严格校验。详见[轮腿末端轨迹规划](../../../docs/architecture/wheelleg_trajectory.md)。
 
-Day 7 由 `tests/wheelleg_joint_tracking_test.py` 验证：`JointTrackingAdapter` 把 MuJoCo 当前观测交给共享状态估计器与 C++ `JointTrackingController`，生成腿位置/轮速度目标交 `set_action()`；固定髋外展四槽填0占位、活动腿按参考索引填写。原生参数保持不变（腿Kp50/Kd1.5、轮Kd1.0、17N·m、50Hz、物理0.002s×10）；不在实验中直接改qpos。静态站立251周期、固定机身抬轮176周期（FL持续离地101周期）、自由机身抬轮176周期（倾角22.17°，FL仅1周期离地、右后轮离地83周期，捕获 `goal_not_achieved` 原因）；603周期指令位置/速度越限0、非有限0、力矩饱和0。产物为 `results/wheelleg_tracking.csv`、`wheelleg_tracking_report.json`、`wheelleg_tracking_positions/errors/torques/base_attitude.svg`；报告明确标注编码器/控制器可测量、力矩传感代理与仿真真值（base height/roll/pitch/contact）。详见[轮腿关节轨迹跟踪与真实动力学验证](../../../docs/architecture/wheelleg_joint_tracking.md)。
+Day 7 由 `tests/wheelleg_joint_tracking_test.py` 验证：联合C++ JointTracking/共享状态估计/MuJoCo原执行器保持Kp50/Kd1.5、轮Kd1.0、17N·m、50Hz；先`mj_forward`对齐接触再记录观测。静态站立251周期、固定机身抬轮176周期（FL持续离地101周期）、自由机身抬轮176周期（倾角22.17°，同步接触真值FL0/176离地、RR83周期离地，`goal_not_achieved`）。稳态窗口采用实际保持1.5–2.0s。新增保护动力学`results/wheelleg_tracking_protection.csv`830周期：急停锁存首次目标后1s/2s高度404.90/404.06mm（旧塌至约157mm）；持续IK丢失4周期短状态→147周期`persistent_reference_loss`锁存、高度drop0.56mm；短时2周期丢失后恢复；观测超时保留旧安全指令稳定；过期观测+急停同周期轮目标3→0rad/s且仍写保持。C ABI v2显式action_written、原始参考2不写动作且诊断一致、急停优先于非法参考。详见[轮腿关节轨迹跟踪与真实动力学验证](../../../docs/architecture/wheelleg_joint_tracking.md)。
 
 真实仿真固定条件为 `2 ms` 物理步长、`50 Hz` 控制、4 s/组。观测延迟验收不仅要求实际最大年龄达到按物理步长量化的设定值，还要求达到该延迟后的每个控制周期年龄都与期望一致；`tests/wheelleg_acceptance_test.py` 会注入“始终使用最新帧”故障确认能拒绝。`run_headless()` 会把最后一步后的最终状态纳入峰值倾角、最低高度和倾倒判定。结果和验收门槛见 [Phase-1 基线实验](../../../docs/experiments/wheelleg_phase1.md)。
 

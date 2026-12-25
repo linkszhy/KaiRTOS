@@ -99,6 +99,7 @@ void test_tracking_success_and_errors() {
     const JointTrackingDiagnostics& diagnostics = controller.diagnostics();
     check(diagnostics.last_status == JointTrackingStatus::ok &&
           diagnostics.update_count == 1U &&
+          diagnostics.action_written &&
           diagnostics.max_position_error_rad == 0.0 &&
           diagnostics.max_velocity_error_rad_s == 0.0 &&
           diagnostics.max_command_rate_rad_s == 0.0,
@@ -245,6 +246,8 @@ void test_tracking_state_persistence_and_protection() {
           "invalid tracking config does not modify action");
     check(controller.diagnostics().last_status == JointTrackingStatus::invalid_config,
           "diagnostics latest status records invalid config");
+    check(!controller.diagnostics().action_written,
+          "invalid config explicitly reports action_written=false");
 
     // 连续3周期位置误差0.05 >0.02：前两次ok但计数，第三次锁存保护并保持。
     JointTrackingController protection_controller{};
@@ -369,8 +372,12 @@ void test_trajectory_step_reference_and_ik_failure() {
     check(controller.update_from_trajectory_step(
               state, 0U, failed, robot, tracking, failed_action) ==
               JointTrackingStatus::reference_unavailable &&
-          failed_action.position_rad[0] == state.joint_positions_rad[0],
-          "IK failure returns reference_unavailable and holds current position");
+          controller.diagnostics().action_written &&
+          controller.diagnostics().hold_target_latched &&
+          failed_action.position_rad[0] == step.ik.hip_angle_rad &&
+          failed_action.position_rad[1] == step.ik.knee_angle_rad &&
+          failed_action.velocity_rad_s[8] == 0.0,
+          "IK failure locks last valid command target as hold and zeroes wheel speeds");
 }
 
 /// @brief 验证直接C ABI默认配置、原始标志校验、急停、reset和动作/诊断映射。
@@ -388,15 +395,16 @@ void test_joint_tracking_c_abi() {
         observation.joint_positions_rad[i] = state.joint_positions_rad[i];
     }
     WheelLegJointTrackingConfig config{};
-    check(wheelleg_joint_tracking_abi_version() == 1U &&
+    check(wheelleg_joint_tracking_abi_version() == 2U &&
           wheelleg_joint_tracking_default_config(&config) == 0,
-          "tracking C ABI version 1 and default config");
+          "tracking C ABI version 2 and default config");
     check(config.max_joint_speed_rad_s == 12.0 &&
           config.max_wheel_speed_rad_s == 13.0 &&
           config.max_command_rate_rad_s == 3.0 &&
           config.max_tracking_position_error_rad == 0.35 &&
           config.max_tracking_velocity_error_rad_s == 20.0 &&
           config.max_tracking_error_cycles == 10U &&
+          config.max_reference_loss_cycles == 5U &&
           config.emergency_stop_requested == 0U,
           "tracking C ABI defaults match C++");
     WheelLegJointTrackingReference reference{};
@@ -429,22 +437,29 @@ void test_joint_tracking_c_abi() {
     check(wheelleg_joint_tracking_update_observation(
               handle, &bad_observation, 0.0, &reference, &config,
               &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
-          action.position_rad[0] == 55.0,
-          "C ABI observation.valid raw must be 0/1 and action unchanged");
+          action.position_rad[0] == 55.0 &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
+          diagnostics.action_written == 0U,
+          "C ABI observation.valid raw must be 0/1, action unchanged, diagnostic consistent");
     WheelLegJointTrackingReference bad_reference = reference;
     bad_reference.valid = 2U;
     check(wheelleg_joint_tracking_update_observation(
               handle, &observation, 0.0, &bad_reference, &config,
               &action, &diagnostics) ==
               WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
-          action.position_rad[0] == 55.0,
-          "C ABI reference.valid raw must be 0/1 and action unchanged");
+          action.position_rad[0] == 55.0 &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
+          diagnostics.action_written == 0U,
+          "C ABI reference.valid raw must be 0/1, action unchanged, diagnostic consistent");
     WheelLegJointTrackingConfig bad_config = config;
     bad_config.emergency_stop_requested = 2U;
     check(wheelleg_joint_tracking_update_observation(
               handle, &observation, 0.0, &reference, &bad_config,
               &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG,
           "C ABI emergency_stop_requested raw must be 0/1");
+    check(diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG &&
+          diagnostics.action_written == 0U,
+          "invalid config raw diagnostic has explicit action_written=false");
 
     // 急停请求：输出安全保持；reset 后恢复。
     WheelLegJointTrackingConfig emergency = config;
@@ -454,6 +469,7 @@ void test_joint_tracking_c_abi() {
               handle, &observation, 0.0, &reference, &emergency,
               &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
           diagnostics.emergency_stop_latched == 1U &&
+          diagnostics.action_written == 1U &&
           action.position_rad[0] == observation.joint_positions_rad[0] &&
           action.velocity_rad_s[8] == 0.0,
           "C ABI emergency stop latches and emits safe hold");
@@ -463,7 +479,171 @@ void test_joint_tracking_c_abi() {
               &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_OK &&
           diagnostics.emergency_stop_latched == 0U,
           "C ABI reset clears emergency latch");
+    // 同周期原始参考标志非法 + 合法急停请求：急停优先，仍锁存并下发停止动作。
+    bad_reference.valid = 2U;
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &bad_reference, &emergency,
+              &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.emergency_stop_latched == 1U &&
+          action.velocity_rad_s[8] == 0.0,
+          "emergency request takes priority over invalid reference and explicitly writes stop hold");
+    wheelleg_joint_tracking_reset(handle);
     wheelleg_joint_tracking_destroy(handle);
+}
+
+/// @brief 验证一次性锁存保持目标、急停观测超时独立路径、短/持续参考丢失区分和指令变化率统一。
+void test_hold_latch_emergency_stale_reference_and_rate() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const RobotState base = make_state(robot);
+    const JointReference valid_reference = default_reference(robot);
+    JointReference invalid_reference = valid_reference;
+    invalid_reference.valid = false;
+    const JointTrackingConfig tracking{};
+
+    // 短时参考丢失：锁存一次目标，不跟随实际位置漂移；恢复后清空。
+    JointTrackingController short_controller{};
+    RobotAction short_action{};
+    RobotState drift_state = base;
+    for (std::size_t i = 0; i < 8U; ++i) {
+        drift_state.joint_positions_rad[i] += 0.03;
+    }
+    check(short_controller.update(
+              base, invalid_reference, robot, tracking, short_action) ==
+              JointTrackingStatus::reference_unavailable &&
+          short_controller.diagnostics().action_written &&
+          short_controller.diagnostics().hold_target_latched &&
+          short_action.position_rad[0] == base.joint_positions_rad[0],
+          "short reference loss locks first hold target once and action is explicitly written");
+    check(short_controller.update(
+              drift_state, invalid_reference, robot, tracking, short_action) ==
+              JointTrackingStatus::reference_unavailable &&
+          short_controller.diagnostics().consecutive_reference_loss_cycles == 2U &&
+          !short_controller.diagnostics().reference_loss_latched &&
+          short_action.position_rad[0] == base.joint_positions_rad[0],
+          "second reference-loss hold reuses first target, does not follow gravity drift");
+    check(short_controller.update(
+              drift_state, valid_reference, robot, tracking, short_action) ==
+              JointTrackingStatus::ok &&
+          short_controller.diagnostics().action_written &&
+          !short_controller.diagnostics().hold_target_latched &&
+          !short_controller.diagnostics().reference_loss_latched,
+          "valid reference recovers short loss and clears hold latch");
+
+    // 持续参考丢失超过阈值：升级为持续锁存，之后有效参考也不能自行解除。
+    JointTrackingController persistent_controller{};
+    RobotAction persistent_action{};
+    const uint32_t max_cycles = tracking.max_reference_loss_cycles;
+    for (uint32_t cycle = 1U; cycle <= max_cycles; ++cycle) {
+        RobotState drifting = base;
+        for (std::size_t i = 0; i < 8U; ++i) {
+            drifting.joint_positions_rad[i] += 0.01 * static_cast<double>(cycle);
+        }
+        const JointTrackingStatus expected = cycle < max_cycles
+            ? JointTrackingStatus::reference_unavailable
+            : JointTrackingStatus::persistent_reference_loss;
+        check(persistent_controller.update(
+                  drifting, invalid_reference, robot, tracking, persistent_action) ==
+                  expected &&
+              persistent_controller.diagnostics().action_written &&
+              persistent_action.position_rad[0] == base.joint_positions_rad[0],
+              "short vs persistent reference loss transitions at configured cycle");
+    }
+    check(persistent_controller.diagnostics().reference_loss_latched &&
+          persistent_controller.diagnostics().consecutive_reference_loss_cycles == max_cycles,
+          "persistent reference loss flag latches at threshold");
+    RobotState later_state = base;
+    later_state.joint_positions_rad[0] += 0.04;
+    check(persistent_controller.update(
+              later_state, valid_reference, robot, tracking, persistent_action) ==
+              JointTrackingStatus::persistent_reference_loss &&
+          persistent_action.position_rad[0] == base.joint_positions_rad[0] &&
+          persistent_controller.diagnostics().reference_loss_latched,
+          "persistent reference loss stays latched and target constant even after valid ref");
+    persistent_controller.reset();
+    check(persistent_controller.update(
+              base, valid_reference, robot, tracking, persistent_action) ==
+              JointTrackingStatus::ok &&
+          !persistent_controller.diagnostics().reference_loss_latched,
+          "reset clears persistent reference loss latch");
+
+    // 有效状态急停：在进入保持时锁存一次实际目标，后续关节继续偏移也不再跟随。
+    JointTrackingController emergency_controller{};
+    RobotAction emergency_action{};
+    check(emergency_controller.update(
+              base, valid_reference, robot, tracking, emergency_action) ==
+              JointTrackingStatus::ok,
+          "pre-emergency normal tracking succeeds");
+    RobotState trigger_state = base;
+    trigger_state.joint_positions_rad[0] -= 0.01;
+    JointTrackingConfig emergency{};
+    emergency.emergency_stop_requested = true;
+    check(emergency_controller.update(
+              trigger_state, valid_reference, robot, emergency, emergency_action) ==
+              JointTrackingStatus::emergency_stop &&
+          emergency_controller.diagnostics().action_written &&
+          emergency_controller.diagnostics().hold_target_latched &&
+          emergency_action.position_rad[0] == trigger_state.joint_positions_rad[0],
+          "emergency entry locks one valid hold target from current state");
+    RobotState drifted_emergency = trigger_state;
+    drifted_emergency.joint_positions_rad[0] -= 0.05;
+    emergency.emergency_stop_requested = false;
+    check(emergency_controller.update(
+              drifted_emergency, valid_reference, robot, emergency, emergency_action) ==
+              JointTrackingStatus::emergency_stop &&
+          emergency_controller.diagnostics().action_written &&
+          emergency_action.position_rad[0] == trigger_state.joint_positions_rad[0] &&
+          emergency_action.velocity_rad_s[8] == 0.0,
+          "emergency hold target stays constant while actual joints drift");
+    emergency_controller.reset();
+    check(!emergency_controller.diagnostics().hold_target_latched,
+          "reset clears latched hold target flag");
+
+    // 急停与观测超时同周期：即使观测过期仍下发0轮速保持动作，且不采用过期观测锁目标。
+    JointTrackingController emergency_stale_controller{};
+    JointReference wheel_reference = valid_reference;
+    for (std::size_t i = 8; i < 12U; ++i) {
+        wheel_reference.velocity_rad_s[i] = 3.0;
+    }
+    RobotAction emergency_stale_action{};
+    check(emergency_stale_controller.update(
+              base, wheel_reference, robot, tracking, emergency_stale_action) ==
+              JointTrackingStatus::ok &&
+          emergency_stale_action.velocity_rad_s[8] == 3.0,
+          "pre-emergency wheel speed target 3 rad/s");
+    RobotState stale_state = base;
+    stale_state.age_s = robot.observation_timeout_s + 0.05;
+    JointTrackingConfig emergency_stale{};
+    emergency_stale.emergency_stop_requested = true;
+    check(emergency_stale_controller.update(
+              stale_state, wheel_reference, robot, emergency_stale,
+              emergency_stale_action) == JointTrackingStatus::emergency_stop &&
+          emergency_stale_controller.diagnostics().action_written &&
+          emergency_stale_action.velocity_rad_s[8] == 0.0 &&
+          emergency_stale_action.velocity_rad_s[9] == 0.0 &&
+          emergency_stale_action.velocity_rad_s[10] == 0.0 &&
+          emergency_stale_action.velocity_rad_s[11] == 0.0 &&
+          emergency_stale_action.position_rad[0] ==
+              robot.default_joint_positions_rad[0],
+          "emergency with stale observation bypasses stale gate and stops all wheels");
+
+    // P1: command rate must be bounded by min(v_command, v_tracking, v_joint).
+    JointTrackingController rate_controller{};
+    JointTrackingConfig rate_config{};
+    rate_config.max_command_rate_rad_s = 15.0;
+    rate_config.max_joint_speed_rad_s = 12.0;
+    JointReference fast_position = valid_reference;
+    fast_position.position_rad[0] += 0.26;
+    RobotAction rate_action{};
+    const JointTrackingStatus rate_status = rate_controller.update(
+        base, fast_position, robot, rate_config, rate_action);
+    check(rate_status == JointTrackingStatus::command_rate_exceeded &&
+          rate_controller.diagnostics().max_command_rate_rad_s > 12.999 &&
+          rate_controller.diagnostics().max_command_rate_rad_s < 13.001 &&
+          rate_action.position_rad[0] == base.joint_positions_rad[0],
+          "command rate 13 rad/s rejected when v_command=15 but v_tracking=12/v_joint=12");
 }
 
 /// @brief 统计跟踪update的全局new次数，确认核心实时路径零动态分配。
@@ -525,6 +705,7 @@ int main() {
     test_tracking_state_persistence_and_protection();
     test_trajectory_step_reference_and_ik_failure();
     test_joint_tracking_c_abi();
+    test_hold_latch_emergency_stale_reference_and_rate();
     test_tracking_zero_allocation();
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d joint tracking assertions\n", failures);

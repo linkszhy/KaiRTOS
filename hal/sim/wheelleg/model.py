@@ -352,6 +352,9 @@ class WheelLegModel:
     def observe(self) -> WheelLegObservation:
         """读取当前状态但不推进物理；返回稳定的旧 16 布局以兼容现有控制器。"""
 
+        # mj_step 积分后 data.contact 仍可能对应积分前的接触点；先做一次不推进时间/
+        # 不积分的 mj_forward，让 xpos/接触/actuator_force 与当前 qpos/qvel 完全对齐。
+        mujoco.mj_forward(self.model, self.data)
         base_quaternion = self.data.qpos[
             self._base_qpos_adr + 3:self._base_qpos_adr + 7
         ].copy()

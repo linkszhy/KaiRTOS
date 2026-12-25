@@ -150,9 +150,65 @@ def test_joint_tracking_adapter_statuses() -> None:
           np.allclose(unavailable["action"]["position_rad"][:8], actual_hold) and
           np.allclose(unavailable["action"]["velocity_rad_s"][8:12], 0.0),
           "invalid/IK-failed reference outputs measure-position hold action")
+    # C ABI显式action_written：原始reference.valid=2在映射前被拒绝，不写动作，
+    # Python不得再按状态码猜测action已更新。
+    wheel_velocities = np.zeros(12, dtype=np.float64)
+    wheel_velocities[8:12] = 3.0
+    wheel_reference = tracker.make_reference(positions, wheel_velocities)
+    tracker.reset()
+    wheel_result = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s
+    )
+    check(wheel_result["status"] == 0 and
+          np.allclose(wheel_result["action"]["velocity_rad_s"][8:12], 3.0) and
+          wheel_result["diagnostics"]["action_written"],
+          "pre-trigger wheel velocity target 3 rad/s and explicit action_written")
+    previous_wheel_action = wheel_result["action"]
+    bad_reference = tracker.make_reference(positions, velocities)
+    bad_reference.valid = 2
+    bad_result = tracker.update(
+        observation, bad_reference, now_s=observation.time_s
+    )
+    check(bad_result["status"] == 4 and
+          bad_result["status_name"] == "invalid_reference" and
+          bad_result["action_written"] is False and
+          bad_result["diagnostics"]["action_written"] is False and
+          bad_result["diagnostics"]["last_status"] == 4 and
+          np.array_equal(bad_result["action"]["velocity_rad_s"],
+                         previous_wheel_action["velocity_rad_s"]) and
+          np.array_equal(bad_result["action"]["position_rad"],
+                         previous_wheel_action["position_rad"]),
+          "raw invalid reference returns action_written=false, consistent diagnostic, old action preserved")
+    # 同一周期非法参考 + 合法急停：急停优先并真正写停止动作。
+    tracker.reset()
+    tracker.update(observation, wheel_reference, now_s=observation.time_s)
+    emergency_bad_reference = tracker.update(
+        observation, bad_reference, now_s=observation.time_s,
+        config={"emergency_stop_requested": True},
+    )
+    check(emergency_bad_reference["status"] == 11 and
+          emergency_bad_reference["action_written"] and
+          emergency_bad_reference["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(emergency_bad_reference["action"]["velocity_rad_s"][8:12], 0.0),
+          "emergency priority over raw invalid reference writes zero wheel stop action")
+    # 急停与观测超时同周期：仍下发轮速0安全保持，而不是保留旧3 rad/s指令。
+    tracker.reset()
+    tracker.update(observation, wheel_reference, now_s=observation.time_s)
+    stale_emergency = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s + 0.2,
+        config={"emergency_stop_requested": True},
+    )
+    check(stale_emergency["status"] == 11 and
+          stale_emergency["action_written"] and
+          stale_emergency["diagnostics"]["action_written"] and
+          stale_emergency["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(stale_emergency["action"]["velocity_rad_s"][8:12], 0.0) and
+          np.allclose(stale_emergency["action"]["position_rad"][:8], positions[:8]),
+          "emergency with stale observation bypasses stale and overwrites wheel target with zero")
     for bad_config in (
         {"max_command_rate_rad_s": float("nan")},
         {"max_tracking_error_cycles": 2.9},
+        {"max_reference_loss_cycles": 0},
         {"emergency_stop_requested": 2},
     ):
         try:
@@ -202,9 +258,16 @@ def test_three_dynamics_experiments() -> None:
     check(static["outcome"] == "completed" and fixed["outcome"] == "completed" and
           free["outcome"] == "goal_not_achieved" and
           free["failure_reason"] is not None and
-          free["failure_reason"]["fl_wheel_airborne_samples"] <= 5 and
-          free["failure_reason"]["wheel_airborne_samples"][3] > 50,
+          free["failure_reason"]["fl_wheel_airborne_samples"] == 0 and
+          free["wheel_airborne_samples"] == [0, 0, 0, 83],
           "static/fixed completed; free-body lift captured non-fall goal failure")
+    check(static["steady_state_phase"] == "static_hold" and
+          static["steady_state_window_s"] == [4.0, 5.0] and
+          fixed["steady_state_phase"] == "hold_lifted" and
+          fixed["steady_state_window_s"] == [1.5, 2.0] and
+          free["steady_state_phase"] == "hold_lifted" and
+          free["steady_state_window_s"] == [1.5, 2.0],
+          "steady-state window uses actual hold stage for lift experiments")
     check(static["max_joint_tracking_error_rad"] < 0.2 and
           fixed["max_joint_tracking_error_rad"] < 0.2 and
           static["joint_position_rmse_rad"] < 0.1 and
@@ -242,8 +305,50 @@ def test_three_dynamics_experiments() -> None:
           acceptance["control_period_s"] == 0.02 and
           acceptance["static_stance_completed"] and
           acceptance["fixed_body_lift_completed"] and
-          acceptance["free_body_lift_completed_or_failure_captured"],
+          acceptance["free_body_lift_completed_or_failure_captured"] and
+          acceptance["protection_regression_passed"],
           "acceptance: zero command violations/nonfinite and all experiments handled")
+    protection = report["protection_experiments"]
+    check(report["protection_order"] == [
+        "emergency_hold", "persistent_ik_failure_hold",
+        "short_reference_loss_recovery", "observation_timeout_hold",
+        "emergency_with_stale_observation",
+    ] and all(item["passed"] for item in protection.values()),
+          "all five 2-5 s dynamics protection scenarios pass")
+    emergency_hold = protection["emergency_hold"]
+    check(emergency_hold["hold_status_counts"] == {"emergency_stop": 151} and
+          emergency_hold["action_written_hold_samples"] == 151 and
+          emergency_hold["hold_target_latched_ever"] and
+          emergency_hold["height_drop_during_hold_mm"] < 30.0 and
+          emergency_hold["min_height_during_hold_m"] > 0.40 and
+          abs(emergency_hold["height_timeline_mm"]["1s"] - 404.90123414741663) < 1e-6 and
+          abs(emergency_hold["height_timeline_mm"]["2s"] - 404.0555826305991) < 1e-6,
+          "emergency latches first hold target: height ~404.9mm at1s/~404.1mm at2s, not collapse")
+    persistent = protection["persistent_ik_failure_hold"]
+    check(persistent["hold_status_counts"].get("reference_unavailable", 0) == 4 and
+          persistent["hold_status_counts"].get("persistent_reference_loss", 0) == 147 and
+          persistent["reference_loss_latched_at_end"] and
+          persistent["height_drop_during_hold_mm"] < 1.0 and
+          persistent["min_height_during_hold_m"] > 0.416,
+          "persistent IK failure upgrades to latched reference-loss and remains height-stable")
+    short = protection["short_reference_loss_recovery"]
+    check(short["hold_status_counts"].get("reference_unavailable", 0) >= 1 and
+          short["hold_status_counts"].get("ok", 0) >= 1 and
+          not short["reference_loss_latched_at_end"] and
+          short["height_drop_during_hold_mm"] < 1.0,
+          "short reference loss is recoverable and distinguished from persistent loss")
+    timeout = protection["observation_timeout_hold"]
+    check(timeout["hold_status_counts"] == {"stale_observation": 101} and
+          timeout["action_not_written_hold_samples"] == 101 and
+          timeout["height_drop_during_hold_mm"] < 1.0,
+          "observation timeout returns stale/no action and previous safe command holds height")
+    stale_emergency = protection["emergency_with_stale_observation"]
+    check(stale_emergency["hold_status_counts"] == {"emergency_stop": 101} and
+          stale_emergency["action_written_hold_samples"] == 101 and
+          abs(stale_emergency["max_abs_wheel_target_before_trigger_rad_s"] - 3.0) < 1e-12 and
+          stale_emergency["first_hold_wheel_target_rad_s"] == 0.0 and
+          stale_emergency["height_drop_during_hold_mm"] < 10.0,
+          "stale+emergency same cycle stops wheels and stabilizes body")
     provenance = report["data_provenance"]
     check("base_height" in provenance["simulation_truth_only_not_directly_measurable"] and
           "wheel_contact_mask" in
@@ -282,6 +387,15 @@ def test_three_dynamics_experiments() -> None:
           abs(float(rows[250]["time_s"]) - 5.0) < 1e-9 and
           abs(float(rows[-1]["time_s"]) - 3.5) < 1e-9,
           "CSV time columns include initial and endpoint at 50 Hz")
+    free_at_284 = [
+        row for row in rows
+        if row["experiment"] == "free_lift" and
+        abs(float(row["time_s"]) - 2.84) < 1e-9
+    ]
+    check(len(free_at_284) == 1 and
+          int(free_at_284[0]["wheel_contact_mask"]) == 15 and
+          free["wheel_airborne_samples"] == [0, 0, 0, 83],
+          "mj_forward aligns contact at t=2.84s to mask15; FL airborne0, RR83")
     for row in rows:
         for index in range(8):
             for prefix in (
@@ -298,6 +412,7 @@ def test_three_dynamics_experiments() -> None:
 
     names = (
         "wheelleg_tracking.csv", "wheelleg_tracking_report.json",
+        "wheelleg_tracking_protection.csv",
         "wheelleg_tracking_positions.svg", "wheelleg_tracking_errors.svg",
         "wheelleg_tracking_torques.svg", "wheelleg_tracking_base_attitude.svg",
     )
@@ -318,6 +433,21 @@ def test_three_dynamics_experiments() -> None:
         (results_dir / "wheelleg_tracking_report.json").read_text(encoding="utf-8")
     )
     check(report_disk == report, "written JSON report equals returned report")
+    protection_path = results_dir / "wheelleg_tracking_protection.csv"
+    with protection_path.open(encoding="utf-8", newline="") as stream:
+        protection_rows = list(csv.DictReader(stream))
+    protection_counts = Counter(row["experiment"] for row in protection_rows)
+    check(len(protection_rows) == 830 and protection_counts == {
+        "emergency_hold": 201, "persistent_ik_failure_hold": 201,
+        "short_reference_loss_recovery": 126, "observation_timeout_hold": 151,
+        "emergency_with_stale_observation": 151,
+    }, "protection CSV holds 830 per-cycle rows for five scenarios")
+    protection_columns = set(protection_rows[0].keys())
+    check({"time_s", "base_height", "tracking_status", "action_written",
+           "hold_target_latched", "max_position_error_rad"}.issubset(protection_columns) and
+          all(f"actual_joint_position_{i}" in protection_columns for i in range(8)) and
+          all(f"joint_torque_{i}" in protection_columns for i in range(8)),
+          "protection CSV records height, joint changes, torques, action write flag/status")
 
     # 相同初始条件重复运行：全部实验产物逐字节一致。
     report_again = run_tracking_experiments()
@@ -336,8 +466,14 @@ def test_three_dynamics_experiments() -> None:
         "zero command position/speed violations/nonfinite/saturation"
     )
     print(
-        "PASS research data / 603-row CSV + report + 4 SVGs / finite fields + "
-        "provenance separated / repeated run byte-identical"
+        "PASS dynamics protection / emergency height 404.901mm@1s,404.056mm@2s; "
+        "persistent IK height drop "
+        f"{persistent['height_drop_during_hold_mm']:.3f}mm and latched; "
+        "short loss recovers; stale+emergency wheel target 3→0 rad/s"
+    )
+    print(
+        "PASS research data / 603-row CSV + 830-row protection CSV + report + 4 SVGs / "
+        "finite fields + provenance separated / repeated run byte-identical"
     )
 
 

@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define WHEEL_LEG_JOINT_TRACKING_ABI_VERSION 1U
+#define WHEEL_LEG_JOINT_TRACKING_ABI_VERSION 2U
 
 #define WHEEL_LEG_JOINT_TRACKING_OK 0
 #define WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG 1
@@ -39,6 +39,7 @@ extern "C" {
 #define WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP 11
 #define WHEEL_LEG_JOINT_TRACKING_NUMERIC_ERROR 12
 #define WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT 13
+#define WHEEL_LEG_JOINT_TRACKING_PERSISTENT_REFERENCE_LOSS 14
 
 typedef struct WheelLegJointTrackingConfig {
     double max_joint_speed_rad_s; /**< 腿部参考角速度上限，还与RobotConfig取较小值。 */
@@ -47,6 +48,7 @@ typedef struct WheelLegJointTrackingConfig {
     double max_tracking_position_error_rad; /**< 持续位置跟踪误差保护阈值，rad。 */
     double max_tracking_velocity_error_rad_s; /**< 持续速度跟踪误差保护阈值，rad/s。 */
     uint32_t max_tracking_error_cycles; /**< 连续超阈值周期数达到此值则保护；必须>=1。 */
+    uint32_t max_reference_loss_cycles; /**< 连续参考丢失达到此周期数升级为锁存保护；必须>=1，默认5。 */
     uint32_t emergency_stop_requested; /**< 急停请求；仅允许0/1；1锁存并输出保持动作。 */
 } WheelLegJointTrackingConfig;
 
@@ -71,15 +73,19 @@ typedef struct WheelLegJointTrackingDiagnostics {
     double max_command_step_rad; /**< 8腿指令最大单周期变化。 */
     double position_error_rad[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 位置误差；轮槽0。 */
     double velocity_error_rad_s[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 12主动关节速度误差。 */
+    uint32_t action_written; /**< C++本周期是否实际写入action（0/1）；不得按状态码推断。 */
+    uint32_t reference_loss_latched; /**< 持续参考丢失保护是否锁存（0/1）。 */
+    uint32_t consecutive_reference_loss_cycles; /**< 当前连续参考丢失周期数。 */
+    uint32_t hold_target_latched; /**< 是否已锁存一次性保持目标（0/1）。 */
 } WheelLegJointTrackingDiagnostics;
 
 typedef struct WheelLegJointTrackingController WheelLegJointTrackingController;
 
-/* 返回跟踪C ABI版本，当前1。 */
+/* 返回跟踪C ABI版本，当前2。 */
 WHEEL_LEG_JOINT_TRACKING_API uint32_t wheelleg_joint_tracking_abi_version(void);
 
 /* 输出默认跟踪配置：腿12、轮13 rad/s，指令变化率3 rad/s，位置误差0.35 rad，
- * 速度误差20 rad/s，连续10周期，急停0。 */
+ * 速度误差20 rad/s，连续10周期，连续参考丢失5周期，急停0。 */
 WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_default_config(
     WheelLegJointTrackingConfig* config
 );
@@ -99,7 +105,9 @@ WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_reset(
 /*
  * 原始观测入口：先用与统一控制器相同的 WheelLegStateEstimator 转RobotState，
  * 再执行配置/时效/参考/误差/限速/变化率/保护检查。now_s 为当前控制时刻。
- * 成功/参考或保护失败会写动作与诊断；配置/状态/观测过期失败动作保持不变。
+ * 成功/参考或保护失败写动作并在diagnostics.action_written显式标记；
+ * 配置/状态/观测过期失败不写动作且action_written=0。急停锁存后独立于观测有效性，
+ * 仍写腿保持/轮速0动作；所有可定位的错误路径同步diagnostics.last_status与update_count。
  */
 WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_update_observation(
     WheelLegJointTrackingController* controller,

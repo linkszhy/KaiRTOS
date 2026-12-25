@@ -30,6 +30,7 @@ enum class JointTrackingStatus : std::uint8_t {
     emergency_stop = 11,          ///< 急停请求锁存，输出当前位置保持动作。
     numeric_error = 12,           ///< 中间误差/动作计算出现非有限量。
     invalid_argument = 13,        ///< C ABI 空句柄/空必需指针。
+    persistent_reference_loss = 14, ///< 参考持续不可用超过 max_reference_loss_cycles，锁存保持直到 reset。
 };
 
 /// 跟踪约束、误差阈值和保护参数；数值单位均为机器人统一 SI 单位。
@@ -40,6 +41,7 @@ struct JointTrackingConfig {
     double max_tracking_position_error_rad = 0.35; ///< 持续位置误差保护阈值，rad。
     double max_tracking_velocity_error_rad_s = 20.0; ///< 持续速度误差保护阈值，rad/s。
     std::uint32_t max_tracking_error_cycles = 10; ///< 连续超阈值达到此周期数则保护（50 Hz 下 0.2 s）。
+    std::uint32_t max_reference_loss_cycles = 5; ///< 连续参考丢失超过此周期数升级为锁存保护（0.1 s）。
     bool emergency_stop_requested = false;     ///< 急停请求；true 时锁存并输出当前位置保持动作。
 };
 
@@ -59,6 +61,8 @@ struct JointTrackingDiagnostics {
     std::uint32_t consecutive_tracking_error_cycles = 0; ///< 当前连续误差超阈值周期数。
     bool tracking_error_latched = false;             ///< 跟踪误差保护已锁存；reset 清除。
     bool emergency_stop_latched = false;             ///< 急停已锁存；reset 清除。
+    bool reference_loss_latched = false;             ///< 持续参考丢失保护已锁存；reset 清除。
+    bool hold_target_latched = false;                ///< 是否已有锁存的一次保持目标；正常成功/reset清除。
     double max_position_error_rad = 0.0;             ///< 本周期8腿最大绝对位置误差。
     double max_velocity_error_rad_s = 0.0;           ///< 本周期12主动关节最大绝对速度误差。
     double max_reference_velocity_rad_s = 0.0;       ///< 本周期12主动关节参考速度最大绝对值。
@@ -67,6 +71,8 @@ struct JointTrackingDiagnostics {
     double max_command_step_rad = 0.0;               ///< 8腿指令最大单周期变化 |Δq_ref|。
     std::array<double, kMaxJointCount> position_error_rad{};   ///< 8腿 e_q=q_ref−q_actual；其余0。
     std::array<double, kMaxJointCount> velocity_error_rad_s{}; ///< 12主动关节 e_qdot=qdot_ref−qdot_actual。
+    std::uint32_t consecutive_reference_loss_cycles = 0U; ///< 当前连续参考丢失周期数。
+    bool action_written = false;                     ///< C++ 本周期是否显式写入 action；C/Python不按状态码推断。
 };
 
 /// 把跟踪状态码转换为稳定英文名称。
@@ -98,6 +104,11 @@ public:
 
     /// @return 急停请求当前是否锁存。
     bool emergency_stop_latched() const noexcept;
+
+    /// 记录C ABI在映射/转换前拒绝的输入并同步诊断；不写动作、不改变已有保护锁存。
+    /// @param status C ABI返回的明确状态（如invalid_reference/invalid_state/invalid_config）。
+    /// @return 原样返回 status，便于 return controller->tracking.record_rejected_update(status)。
+    JointTrackingStatus record_rejected_update(JointTrackingStatus status) noexcept;
 
     /// 执行一个控制周期：配置/状态校验→参考/限位→误差→变化率/保护→生成动作。
     /// @param state 统一 RobotState；必须 valid、12-DOF、有限且观测未超时。
@@ -146,12 +157,43 @@ private:
         RobotAction& action
     ) noexcept;
 
+    /// 从有效实际关节位置截到机械限位，只在尚无锁存目标时锁存一次保持目标。
+    /// @param state 已校验有效且未过期的当前状态。
+    /// @param config 12-DOF机器人配置。
+    void latch_hold_target(
+        const RobotState& state,
+        const RobotConfig& config
+    ) noexcept;
+
+    /// 无可用实际观测时，用上一有效指令或默认站姿锁存一次可信保持目标。
+    /// @param config 12-DOF机器人配置。
+    void latch_fallback_hold_target(const RobotConfig& config) noexcept;
+
+    /// 锁存/复用一次保持目标，写安全保持动作并同步诊断后返回给定状态。
+    /// @param diag 本周期的局部诊断，将写入 action_written/hold_target_latched/last_status。
+    /// @param state 已校验有效的当前状态（用于首次锁存当前姿势与 sequence）。
+    /// @param config 已校验的12-DOF配置。
+    /// @param action 写入腿部保持目标、轮速0的动作。
+    /// @param status 要返回并记录的明确失败状态。
+    /// @return 原样返回 status。
+    JointTrackingStatus hold_and_return(
+        JointTrackingDiagnostics& diag,
+        const RobotState& state,
+        const RobotConfig& config,
+        RobotAction& action,
+        JointTrackingStatus status
+    ) noexcept;
+
     JointTrackingDiagnostics diagnostics_{}; ///< 最近一次调用的诊断。
     std::array<double, kMaxJointCount> last_command_position_rad_{}; ///< 上一有效腿部指令角。
+    std::array<double, kMaxJointCount> held_position_rad_{}; ///< 一次性锁存的保持目标角。
     std::uint32_t consecutive_error_cycles_ = 0U; ///< 连续跟踪误差超阈值周期数。
+    std::uint32_t consecutive_reference_loss_cycles_ = 0U; ///< 连续参考丢失周期数。
     bool has_last_command_ = false; ///< 是否已有可比较的上一腿部指令。
+    bool has_held_target_ = false; ///< 是否已锁存保持目标。
     bool tracking_error_latched_ = false; ///< 跟踪误差保护锁存。
     bool emergency_stop_latched_ = false; ///< 急停锁存。
+    bool reference_loss_latched_ = false; ///< 持续参考丢失锁存。
 };
 
 }  // namespace kairtos::wheelleg

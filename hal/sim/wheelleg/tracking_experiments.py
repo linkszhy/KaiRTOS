@@ -56,6 +56,49 @@ JOINT_VELOCITY_LIMIT_RAD_S = 12.0
 STATIC_SAMPLES = int(round(STATIC_DURATION_S / TRACKING_PERIOD_S)) + 1
 LIFT_SAMPLES = int(round(LIFT_DURATION_S / TRACKING_PERIOD_S)) + 1
 
+PROTECTION_SCENARIOS = (
+    {
+        "name": "emergency_hold",
+        "duration_s": 4.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 0.0,
+        "description": "normal stance 1 s, then latched emergency stop hold 3 s",
+    },
+    {
+        "name": "persistent_ik_failure_hold",
+        "duration_s": 4.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 0.0,
+        "description": "normal stance 1 s, then continuous invalid IK reference 3 s",
+    },
+    {
+        "name": "short_reference_loss_recovery",
+        "duration_s": 2.5,
+        "trigger_s": 1.0,
+        "recovery_s": 1.04,
+        "pre_wheel_speed_rad_s": 0.0,
+        "description": "invalid IK reference for 2 cycles, then valid reference recovery",
+    },
+    {
+        "name": "observation_timeout_hold",
+        "duration_s": 3.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 0.0,
+        "description": "normal stance 1 s, then stale observation 2 s without emergency",
+    },
+    {
+        "name": "emergency_with_stale_observation",
+        "duration_s": 3.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 3.0,
+        "description": "wheel speed target 3 rad/s for 1 s, then stale observation + emergency",
+    },
+)
+
 
 def _make_fixed_base_model() -> WheelLegModel:
     """在临时场景副本中加入强力world→base_link weld，仅用于固定机身抬轮实验。
@@ -169,6 +212,298 @@ def _tilt_rad(observation) -> float:
     del qw, qz
     cosine = max(-1.0, min(1.0, 1.0 - 2.0 * (qx * qx + qy * qy)))
     return float(math.acos(cosine))
+
+
+def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
+    """在同一个MuJoCo实例上重置并运行全部保护降级长时动力学场景。
+
+    参数：
+        model: 默认浮动基 WheelLegModel；每个场景前 reset 回相同初始条件。
+    返回：
+        所有场景逐控制周期的保护记录行（含机身高度、实际关节变化、力矩和状态）。
+    """
+    tracker = JointTrackingAdapter()
+    kinematic = KinematicsAdapter()
+    physics_dt = float(model.physics_dt)
+    substeps = int(round(TRACKING_PERIOD_S / physics_dt))
+    if abs(substeps * physics_dt - TRACKING_PERIOD_S) > 1e-12:
+        raise RuntimeError("physics dt is not an integer divisor of control period")
+    default_positions = np.array(DEFAULT_ACTIVE_LEG_POSITION_RAD, dtype=np.float64)
+    all_rows: list[dict] = []
+    for scenario in PROTECTION_SCENARIOS:
+        name = scenario["name"]
+        duration_s = float(scenario["duration_s"])
+        trigger_s = float(scenario["trigger_s"])
+        recovery_s = scenario["recovery_s"]
+        pre_wheel_speed = float(scenario["pre_wheel_speed_rad_s"])
+        model.reset()
+        tracker.reset()
+        samples = int(round(duration_s / TRACKING_PERIOD_S)) + 1
+        last_action = None
+        emergency_sent = False
+        for sample in range(samples):
+            time_s = sample * TRACKING_PERIOD_S
+            observation = model.observe()
+            if time_s < trigger_s - 1e-9:
+                phase = "pre_trigger"
+            elif recovery_s is not None and time_s >= float(recovery_s) - 1e-9:
+                phase = "recovery"
+            else:
+                phase = "hold"
+            positions = np.zeros(12, dtype=np.float64)
+            positions[:8] = default_positions
+            velocities = np.zeros(12, dtype=np.float64)
+            velocities[8:12] = pre_wheel_speed
+            reference_valid = True
+            if name == "persistent_ik_failure_hold" and time_s >= trigger_s - 1e-9:
+                reference_valid = False
+            if (
+                name == "short_reference_loss_recovery"
+                and trigger_s - 1e-9 <= time_s < float(recovery_s) - 1e-9
+            ):
+                reference_valid = False
+            reference = tracker.make_reference(
+                positions, velocities, valid=reference_valid
+            )
+            now_s = float(observation.time_s)
+            stale_injected = False
+            if (
+                name in ("observation_timeout_hold", "emergency_with_stale_observation")
+                and time_s >= trigger_s - 1e-9
+            ):
+                now_s += 0.10 + 0.05
+                stale_injected = True
+            config = None
+            if (
+                name in ("emergency_hold", "emergency_with_stale_observation")
+                and time_s >= trigger_s - 1e-9 and not emergency_sent
+            ):
+                config = {"emergency_stop_requested": True}
+                emergency_sent = True
+            result = tracker.update(
+                observation, reference, now_s=now_s, config=config
+            )
+            diagnostics = result["diagnostics"]
+            if result["action_written"]:
+                last_action = result["action"]
+            if last_action is None:
+                raise RuntimeError("protection scenario produced no initial action")
+            action = last_action
+            action_positions = np.asarray(action["position_rad"], dtype=np.float64)
+            action_velocities = np.asarray(action["velocity_rad_s"], dtype=np.float64)
+            actual_positions = _active_leg_positions(observation)
+            actual_velocities = _active_leg_velocities(observation)
+            actual_torques = _active_leg_torques(observation)
+            wheel_velocities = np.asarray(
+                observation.wheel_velocities_rad_s, dtype=np.float64
+            ).copy()
+            wheel_torques = _active_wheel_torques(observation)
+            row: dict = {
+                "experiment": name,
+                "sample": sample,
+                "time_s": float(observation.time_s),
+                "phase": phase,
+                "tracking_status": result["status_name"],
+                "action_written": int(bool(result["action_written"])),
+                "reference_valid": int(reference_valid),
+                "stale_injected": int(stale_injected),
+                "base_height": float(observation.base_position_m[2]),
+                "base_tilt_rad": _tilt_rad(observation),
+                "roll": float(observation.roll_rad),
+                "pitch": float(observation.pitch_rad),
+                "wheel_contact_mask": int(observation.wheel_contact_mask),
+                "torque_saturation": int(
+                    _active_saturation_mask(
+                        int(getattr(observation, "motor_saturated_mask", 0))
+                    ) != 0
+                ),
+                "max_position_error_rad": float(
+                    diagnostics["max_position_error_rad"]
+                ),
+                "max_velocity_error_rad_s": float(
+                    diagnostics["max_velocity_error_rad_s"]
+                ),
+                "consecutive_reference_loss_cycles": int(
+                    diagnostics["consecutive_reference_loss_cycles"]
+                ),
+                "tracking_error_cycles": int(
+                    diagnostics["consecutive_tracking_error_cycles"]
+                ),
+                "hold_target_latched": int(diagnostics["hold_target_latched"]),
+                "reference_loss_latched": int(diagnostics["reference_loss_latched"]),
+                "tracking_error_latched": int(diagnostics["tracking_error_latched"]),
+                "emergency_stop_latched": int(
+                    diagnostics["emergency_stop_latched"]
+                ),
+            }
+            for index in range(8):
+                row[f"actual_joint_position_{index}"] = float(actual_positions[index])
+                row[f"joint_velocity_{index}"] = float(actual_velocities[index])
+                row[f"joint_torque_{index}"] = float(actual_torques[index])
+                row[f"commanded_joint_position_{index}"] = float(
+                    action_positions[index]
+                )
+            for index in range(4):
+                row[f"wheel_velocity_{index}"] = float(wheel_velocities[index])
+                row[f"wheel_torque_{index}"] = float(wheel_torques[index])
+                row[f"target_wheel_velocity_{index}"] = float(
+                    action_velocities[8 + index]
+                )
+            all_rows.append(row)
+            if result["action_written"]:
+                leg_targets = np.zeros(12, dtype=np.float64)
+                for active_index, reference_index in enumerate(
+                    ACTIVE_16DOF_REFERENCE_INDICES[:8]
+                ):
+                    leg_targets[reference_index] = float(
+                        action_positions[active_index]
+                    )
+                model.set_action(
+                    leg_targets, action_velocities[8:12].copy()
+                )
+            if sample < samples - 1:
+                for _ in range(substeps):
+                    model.step()
+    return all_rows
+
+
+def _summarize_protection(rows: list[dict], spec: dict) -> dict:
+    """计算单个保护场景在锁存后的高度、关节变化量、力矩与状态摘要。
+
+    参数：
+        rows: 该场景逐周期保护记录行。
+        spec: PROTECTION_SCENARIOS中的场景配置。
+    返回：
+        保持期间最小/最大/末尾高度、关节变化、力矩、状态计数与通过状态。
+    """
+    name = spec["name"]
+    trigger_s = float(spec["trigger_s"])
+    scenario_rows = [row for row in rows if row["experiment"] == name]
+    hold_rows = [row for row in scenario_rows if row["time_s"] >= trigger_s - 1e-9]
+    pre_rows = [row for row in scenario_rows if row["time_s"] < trigger_s - 1e-9]
+    trigger_row = hold_rows[0]
+    trigger_q = np.array(
+        [trigger_row[f"actual_joint_position_{i}"] for i in range(8)],
+        dtype=np.float64,
+    )
+    joint_change_max = 0.0
+    joint_span_max = 0.0
+    for index in range(8):
+        values = np.array(
+            [row[f"actual_joint_position_{index}"] for row in hold_rows],
+            dtype=np.float64,
+        )
+        joint_change_max = max(
+            joint_change_max, float(np.max(np.abs(values - trigger_q[index])))
+        )
+        joint_span_max = max(
+            joint_span_max, float(np.max(values) - np.min(values))
+        )
+    torque_matrix = np.array(
+        [[row[f"joint_torque_{index}"] for index in range(8)] for row in hold_rows],
+        dtype=np.float64,
+    )
+    wheel_torque_matrix = np.array(
+        [[row[f"wheel_torque_{index}"] for index in range(4)] for row in hold_rows],
+        dtype=np.float64,
+    )
+    heights = np.array([row["base_height"] for row in hold_rows], dtype=np.float64)
+    status_counts = Counter(row["tracking_status"] for row in hold_rows)
+    timeline_offsets = (0.0, 0.1, 0.2, 0.5, 1.0, 2.0)
+    height_timeline = {}
+    for offset in timeline_offsets:
+        target_time = trigger_s + offset
+        if target_time > float(spec["duration_s"]) + 1e-9:
+            continue
+        nearest = min(
+            hold_rows, key=lambda row: abs(row["time_s"] - target_time)
+        )
+        height_timeline[f"{offset:g}s"] = float(nearest["base_height"]) * 1000.0
+    first_target_wheel_speed = max(
+        abs(trigger_row[f"target_wheel_velocity_{index}"]) for index in range(4)
+    )
+    pre_target_wheel_speed = max(
+        (abs(row[f"target_wheel_velocity_{index}"] )
+         for row in pre_rows for index in range(4)),
+        default=0.0,
+    )
+    last_status = hold_rows[-1]["tracking_status"]
+    first_status = hold_rows[0]["tracking_status"]
+    status_ok = {
+        "emergency_hold": (
+            first_status == "emergency_stop" and
+            status_counts.get("emergency_stop", 0) == len(hold_rows)
+        ),
+        "persistent_ik_failure_hold": (
+            status_counts.get("reference_unavailable", 0) >= 1 and
+            status_counts.get("persistent_reference_loss", 0) >= len(hold_rows) - 5 and
+            last_status == "persistent_reference_loss" and
+            bool(hold_rows[-1]["reference_loss_latched"])
+        ),
+        "short_reference_loss_recovery": (
+            status_counts.get("reference_unavailable", 0) >= 1 and
+            status_counts.get("ok", 0) >= 1 and
+            not any(row["reference_loss_latched"] for row in scenario_rows)
+        ),
+        "observation_timeout_hold": (
+            status_counts.get("stale_observation", 0) == len(hold_rows) and
+            all(row["action_written"] == 0 for row in hold_rows)
+        ),
+        "emergency_with_stale_observation": (
+            first_status == "emergency_stop" and
+            status_counts.get("emergency_stop", 0) == len(hold_rows) and
+            first_target_wheel_speed == 0.0 and
+            abs(pre_target_wheel_speed - 3.0) < 1e-12
+        ),
+    }[name]
+    height_drop_mm = (float(heights[0]) - float(np.min(heights))) * 1000.0
+    max_tilt_deg = math.degrees(
+        max(float(row["base_tilt_rad"]) for row in hold_rows)
+    )
+    passed = (
+        status_ok and
+        height_drop_mm < 30.0 and
+        float(np.min(heights)) > FALL_HEIGHT_M and
+        max_tilt_deg < FALL_TILT_DEG and
+        int(sum(row["torque_saturation"] for row in hold_rows)) == 0
+    )
+    return {
+        "description": spec["description"],
+        "duration_s": float(spec["duration_s"]),
+        "trigger_time_s": trigger_s,
+        "hold_duration_s": float(spec["duration_s"]) - trigger_s,
+        "recovery_time_s": spec["recovery_s"],
+        "hold_sample_count": len(hold_rows),
+        "hold_status_counts": dict(sorted(status_counts.items())),
+        "first_hold_status": first_status,
+        "last_hold_status": last_status,
+        "action_written_hold_samples": int(sum(row["action_written"] for row in hold_rows)),
+        "action_not_written_hold_samples": int(
+            sum(not bool(row["action_written"]) for row in hold_rows)
+        ),
+        "hold_target_latched_ever": any(row["hold_target_latched"] for row in hold_rows),
+        "reference_loss_latched_at_end": bool(hold_rows[-1]["reference_loss_latched"]),
+        "tracking_error_latched_at_end": bool(hold_rows[-1]["tracking_error_latched"]),
+        "emergency_stop_latched_at_end": bool(
+            hold_rows[-1]["emergency_stop_latched"]
+        ),
+        "height_at_trigger_m": float(heights[0]),
+        "height_at_end_m": float(heights[-1]),
+        "min_height_during_hold_m": float(np.min(heights)),
+        "max_height_during_hold_m": float(np.max(heights)),
+        "height_drop_during_hold_mm": height_drop_mm,
+        "height_end_drop_mm": (float(heights[0]) - float(heights[-1])) * 1000.0,
+        "height_timeline_mm": height_timeline,
+        "max_abs_joint_change_from_trigger_rad": joint_change_max,
+        "max_abs_joint_span_during_hold_rad": joint_span_max,
+        "max_joint_torque_nm_during_hold": float(np.max(np.abs(torque_matrix))),
+        "max_wheel_torque_nm_during_hold": float(np.max(np.abs(wheel_torque_matrix))),
+        "max_base_tilt_deg_during_hold": max_tilt_deg,
+        "max_abs_wheel_target_before_trigger_rad_s": pre_target_wheel_speed,
+        "first_hold_wheel_target_rad_s": first_target_wheel_speed,
+        "status_behavior_ok": bool(status_ok),
+        "passed": bool(passed),
+    }
 
 
 def _write_dashboard_svg(path: Path, title: str, panels: list[dict]) -> None:
@@ -568,7 +903,19 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
     )
     times = np.array([row["time_s"] for row in rows], dtype=np.float64)
     joint_rmse = float(np.sqrt(np.mean(error_matrix ** 2)))
-    steady_mask = times >= duration_s - 1.0 - 1e-9
+    if rows[0]["experiment"] == "static_stance":
+        steady_window = [float(duration_s - 1.0), float(duration_s)]
+        steady_phase = "static_hold"
+        steady_mask = (times >= steady_window[0] - 1e-9) & (
+            times <= steady_window[1] + 1e-9
+        )
+    else:
+        # 抬轮实验稳态取真实保持阶段 1.5–2.0 s，而不是包含0.5 s下降的最后1 s。
+        steady_window = [1.5, 2.0]
+        steady_phase = "hold_lifted"
+        steady_mask = (times >= steady_window[0] - 1e-9) & (
+            times <= steady_window[1] + 1e-9
+        )
     steady_errors = error_matrix[steady_mask]
     steady_rmse = float(np.sqrt(np.mean(steady_errors ** 2)))
     steady_mean = np.mean(steady_errors, axis=0)
@@ -659,7 +1006,8 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         "sample_count": count,
         "duration_s": float(duration_s),
         "control_period_s": TRACKING_PERIOD_S,
-        "steady_state_window_s": [float(duration_s - 1.0), float(duration_s)],
+        "steady_state_phase": steady_phase,
+        "steady_state_window_s": steady_window,
         "joint_position_rmse_rad": joint_rmse,
         "max_joint_tracking_error_rad": float(np.max(np.abs(error_matrix))),
         "steady_state_rmse_rad": steady_rmse,
@@ -783,6 +1131,30 @@ def run_tracking_experiments(
             if name == "static_stance":
                 physics_dt = float(metadata["physics_dt_s"])
                 gravity_on = bool(metadata["gravity_on"])
+        completed = subprocess.run(
+            [sys.executable, "-m", "hal.sim.wheelleg.tracking_experiments",
+             "--worker", "protection", str(temp_dir)],
+            cwd=str(ROOT), text=True, capture_output=True, check=False,
+        )
+        if completed.returncode != 0:
+            raise RuntimeError(
+                f"tracking protection worker failed ({completed.returncode}): "
+                f"{completed.stdout}\n{completed.stderr}"
+            )
+        protection_rows = json.loads(
+            (temp_dir / "protection_rows.json").read_text(encoding="utf-8")
+        )
+    protection_experiments = {
+        spec["name"]: _summarize_protection(protection_rows, spec)
+        for spec in PROTECTION_SCENARIOS
+    }
+    protection_csv_path = directory / "wheelleg_tracking_protection.csv"
+    with protection_csv_path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(
+            stream, fieldnames=list(protection_rows[0].keys())
+        )
+        writer.writeheader()
+        writer.writerows(protection_rows)
     experiments = {
         name: _summarize_experiment(
             rows, STATIC_DURATION_S if name == "static_stance" else LIFT_DURATION_S
@@ -975,6 +1347,9 @@ def run_tracking_experiments(
             experiments["free_lift"]["outcome"] == "completed" or
             experiments["free_lift"]["failure_reason"] is not None
         ),
+        "protection_regression_passed": all(
+            item["passed"] for item in protection_experiments.values()
+        ),
         "history_regression": (
             "external: run_wheelleg_simulation_tests.ps1 -Headless / make check"
         ),
@@ -983,6 +1358,8 @@ def run_tracking_experiments(
         "schema": 1,
         "experiments": experiments,
         "experiment_order": ["static_stance", "fixed_lift", "free_lift"],
+        "protection_experiments": protection_experiments,
+        "protection_order": [spec["name"] for spec in PROTECTION_SCENARIOS],
         "model": model_metadata,
         "acceptance": acceptance,
         "data_provenance": data_provenance,
@@ -1010,13 +1387,15 @@ def run_tracking_experiments(
             "errors_svg": "results/wheelleg_tracking_errors.svg",
             "torques_svg": "results/wheelleg_tracking_torques.svg",
             "base_attitude_svg": "results/wheelleg_tracking_base_attitude.svg",
+            "protection_csv": "results/wheelleg_tracking_protection.csv",
         },
         "passed": bool(
             total_position_violations == 0 and total_speed_violations == 0 and
             total_nonfinite == 0 and
             acceptance["static_stance_completed"] and
             acceptance["fixed_body_lift_completed"] and
-            acceptance["free_body_lift_completed_or_failure_captured"]
+            acceptance["free_body_lift_completed_or_failure_captured"] and
+            acceptance["protection_regression_passed"]
         ),
     }
     report_path = directory / "wheelleg_tracking_report.json"
@@ -1035,6 +1414,13 @@ def main() -> int:
     if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
         name = sys.argv[2]
         directory = Path(sys.argv[3])
+        if name == "protection":
+            model = WheelLegModel()
+            rows = _run_protection_scenarios(model)
+            (directory / "protection_rows.json").write_text(
+                json.dumps(rows, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            return 0
         specs = {
             "static_stance": (STATIC_DURATION_S, False, False),
             "fixed_lift": (LIFT_DURATION_S, True, True),

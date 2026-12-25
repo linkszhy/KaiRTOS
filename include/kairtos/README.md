@@ -15,7 +15,7 @@
 | [wheelleg_controller.h](wheelleg_controller.h) | 统一 12/16-DOF 控制器：Observation、State、MotionCommand、Action、Info；create/reset/estimate/update |
 | [wheelleg_kinematics.h](wheelleg_kinematics.h) | 12-DOF FK/微分/逆运动学 C ABI v2：既有结构/旧 IK 函数保持不变，向后兼容新增 Jacobian/WheelVelocity/DifferentialState/Result、IKTarget/LegIKResult/InverseResult、IKContinuityConfig（max_solution_delta_rad/branch_switch_allowed）及 `default_ik_continuity_config/inverse_leg_with_continuity/inverse_with_continuity` 与 `ik_abi_version()==2` 能力检测 |
 | [wheelleg_trajectory.h](wheelleg_trajectory.h) | Day 6 轨迹 C ABI v2：双时间/双标志执行状态、首帧姿态一致性 `initial_pose_mismatch`、原始 mask/0-1标志先校验后窄化、失败推进指令时刻但保留参考角；版本 `trajectory_abi_version()==2` |
-| [wheelleg_joint_tracking.h](wheelleg_joint_tracking.h) | Day 7 关节跟踪 C ABI v1：复用统一观测/动作布局，`JointTrackingConfig/Reference/Diagnostics/Controller`，原始观测→估计器→跟踪→动作/安全保持；版本 `joint_tracking_abi_version()==1` |
+| [wheelleg_joint_tracking.h](wheelleg_joint_tracking.h) | Day 7 关节跟踪 C ABI v2：显式`action_written`诊断、一次性锁存保持目标、急停独立于观测有效性、短时/持续参考丢失区分、每关节变化率统一；`max_reference_loss_cycles`/保持诊断字段；版本`joint_tracking_abi_version()==2` |
 
 **坐标**　小车位移 x_m 和速度 v_mps 向右为正。摆杆竖直时 pitch_rad 为零，向右倾斜为正，rate_rad_s 是角速度。sampled_ms 为同一运行起点下的毫秒。输出仅表示水平力 N。
 

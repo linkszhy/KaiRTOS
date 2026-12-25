@@ -31,7 +31,7 @@ RobotAction -> MuJoCo / 未来 STM32 -> 下一次 RobotObservation
 | [trajectory.hpp](trajectory.hpp) / [trajectory.cpp](trajectory.cpp) | Day 6 五次多项式纯采样与带状态周期执行器：外部时间驱动、IK→限位/限速→FK回代、成功才提交参考角 |
 | [wheelleg_trajectory.h](../../include/kairtos/wheelleg_trajectory.h) | 轨迹 C ABI v2：双时间/双标志执行状态、首帧姿态一致性、原始 mask/0-1标志严格校验与 `sample/step` 入口 |
 | [joint_tracking.hpp](joint_tracking.hpp) / [joint_tracking.cpp](joint_tracking.cpp) | Day 7 C++ 关节跟踪状态机：参考/位置/速度/变化率/误差保护/急停，复用 RobotConfig/State/Action/TrajectoryStepResult，不叠加位置 PD |
-| [joint_tracking_c_api.cpp](joint_tracking_c_api.cpp) + [wheelleg_joint_tracking.h](../../include/kairtos/wheelleg_joint_tracking.h) | 关节跟踪 C ABI v1：原始观测→共享状态估计→跟踪→安全保持动作/诊断，原始0/1标志严格校验 |
+| [joint_tracking_c_api.cpp](joint_tracking_c_api.cpp) + [wheelleg_joint_tracking.h](../../include/kairtos/wheelleg_joint_tracking.h) | 关节跟踪 C ABI v2：显式action_written诊断、急停独立观测路径、锁存保持目标、参考丢失区分、原始0/1严格校验 |
 | [velocity.hpp](velocity.hpp) / [velocity.cpp](velocity.cpp) / [velocity_c_api.cpp](velocity_c_api.cpp) | **v0.1 原始实现未改写**，保留作为数值对照；旧 `wheelleg_velocity.h` 仍可调用 |
 | [velocity.mk](velocity.mk) | 把旧/新对象编译进同一个动态库、原生架构测试和 Python 回归入口 |
 
@@ -83,9 +83,9 @@ Python `TrajectoryAdapter`/`TrajectoryState` 通过追加的轨迹 C ABI v2 调�
 
 `JointTrackingController::update()` 复用统一 `RobotState`、`RobotConfig`、`RobotAction` 和 `TrajectoryStepResult`：校验 12-DOF/观测年龄/有限性，映射单腿轨迹目标与角速度，计算 `e_q=q_ref−q_actual`、`e_qdot=qdot_ref−qdot_actual`，检查机械位置限位、腿/轮目标速度、指令变化率与连续误差；腿成功输出位置目标、4轮保留速度目标。C++ 不重复计算位置 PD；MuJoCo 腿执行器继续使用原 Kp=50/Kd=1.5、轮Kd=1.0、17 N·m，控制周期20 ms/物理0.002 s×10。
 
-降级行为：配置/状态/观测过期不修改调用者 action；IK/轨迹失败、非法参考、限位/速度/变化率异常写“当前位置保持、轮速0”动作并返回明确 `JointTrackingStatus`；跟踪误差连续超阈值或急停会锁存安全保持直到 `reset()`。C ABI v1 接受原始 `WheelLegControllerObservation`、参考和配置，内部复用 `WheelLegStateEstimator`；`observation.valid/reference.valid/emergency_stop_requested` 只允许0/1。
+降级与保护（审计修复）：进入保持状态只锁存一次有效腿部目标，后续周期恒持该目标，不重新读取实际q跟随重力漂移；参考丢失优先锁存上一有效指令/默认站姿，急停/跟踪误差/限速有可信当前观测时锁存一次当前姿势。配置/状态/观测过期不修改调用者 action（`action_written=0`）；参考/限位/保护类失败写锁存保持动作（`action_written=1`）。急停路径先于valid/age校验，观测过期/无效+急停同周期仍写四轮0/腿保持；短时参考丢失保持`reference_unavailable`可恢复，达到`max_reference_loss_cycles=5`升级`persistent_reference_loss`锁存，`tracking_error_exceeded`独立锁存，`emergency_stop`独立锁存，均直到reset。C ABI v2在诊断中显式`action_written`，所有可定位错误同步`last_status/update_count`；原始`observation.valid/reference.valid/emergency_stop_requested`严格0/1。每关节指令变化率允许值统一为`min(max_command_rate,max_joint_speed,joint.max_velocity)`。
 
-真实 MuJoCo 三项实验（原增益/限幅不变）：静态站立251周期（关节RMSE0.05818 rad、最大误差0.10167 rad、最大腿力矩5.093 N·m、四轮全接地）；固定机身抬轮176周期（IK/跟踪176/176成功、FL持续离地101/176周期、最大关节误差0.07988 rad、最大XZ轮心误差11.90 mm、机身倾角约0.001°）；自由机身抬轮176周期（跟踪ok、倾角22.17°、FL未持续离地1/176周期、右后轮离地83周期，捕获 `goal_not_achieved`）。603周期指令位置/速度越限0、非有限输出0、力矩饱和0；重复运行产物字节一致。原生跟踪update10000次零动态分配。详见[轮腿关节轨迹跟踪与真实动力学验证](../../docs/architecture/wheelleg_joint_tracking.md)。
+真实 MuJoCo 三项实验（原增益/限幅不变）：静态站立251周期（关节RMSE0.05818rad、最大误差0.10167rad、最大腿力矩5.093N·m、四轮全接地）；固定机身抬轮176周期（IK/跟踪176/176、FL持续离地101/176周期、最大关节误差0.07988rad、最大XZ轮心误差11.90mm、倾角约0.001°）；自由机身抬轮176周期（跟踪ok、倾角22.17°、同步接触真值FL全程0/176离地、右后轮83周期离地，捕获`goal_not_achieved`）。稳态窗口按实际保持：抬轮[1.5,2.0]s（固定RMSE0.03919、自由0.09600rad），静态最后1s。新增5个2–5s保护动力学场景全部通过：急停后1s/2s高度404.90/404.06mm（旧逐周期跟随实际q策略会塌至约157mm）；持续IK锁存高度drop0.56mm，短时丢失恢复，观测超时保留旧安全指令，过期观测+急停轮速目标3→0rad/s。主603周期+保护830周期指令位置/速度越限0、非有限输出0、力矩饱和0；重复运行主CSV/JSON/保护CSV/4SVG字节一致；原生跟踪update10000次零分配。详见[轮腿关节轨迹跟踪与真实动力学验证](../../docs/architecture/wheelleg_joint_tracking.md)。
 
 Python 旧观测布局仍为 12 腿槽位 + 4 轮，12-DOF 的四个固定外展槽位补 `0`；统一适配层 [unified_controller.py](../../hal/sim/wheelleg/unified_controller.py) 使用 [ACTIVE_16DOF_REFERENCE_INDICES](../../hal/sim/wheelleg/constants.py) 取出 8 个活动腿量 + 4 个轮量，旧 [cpp_controller.py](../../hal/sim/wheelleg/cpp_controller.py) 只作为旧 C ABI 对照。
 

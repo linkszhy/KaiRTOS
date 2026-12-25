@@ -12,7 +12,7 @@
 
 Day 6 末端轨迹用每段五次多项式 `s(u)=10u³−15u⁴+6u⁵` 生成位置、速度、加速度，外部时间驱动且核心无 sleep/动态分配。带状态的周期执行器按“采样→首帧初始姿态一致性→IK→关节位置限位→以实际指令时刻为基准的独立角速度 Δq/Δt→独立 FK 回代”检查，全部成功才提交新参考角；失败保留上一有效结果/参考角与成功时刻，但推进实际指令时刻且不累积速度额度。首帧3 mm偏移返回 `initial_pose_mismatch`；C ABI v2 在窄化前严格校验原始 `free_axes_mask`（0..6）和所有0/1标志。50 Hz `FL Wheel Lift and Return` 共176点（0.5 s 站姿 + 1 s 抬升 + 0.5 s 保持 + 1 s 放下 + 0.5 s 恢复），IK 100%、最终约束误差 `1.461e-13 m`、最大 XZ FK 误差 `7.629e-8 mm`、无关节越限/超速/膝分支切换，重复输出完全一致。数学推导、轨迹 C ABI v2、四组 SVG、异常原子性、重试/暂停/首帧审计回归与结果见[轮腿末端轨迹规划](wheelleg_trajectory.md)。
 
-Day 7 在真实 MuJoCo 动力学中验证关节轨迹跟踪。C++ `JointTrackingController` 复用 RobotConfig/RobotState/RobotAction/TrajectoryStepResult，不重复叠加腿位置PD（保留Kp50/Kd1.5/轮Kd1.0/17N·m/50Hz）；计算关节位置与速度误差，检查目标位置/速度、指令变化率、连续误差保护、急停和IK失败安全保持。三项原参数实验：静态站立251周期RMSE0.05818 rad、最大腿力矩5.093 N·m、四轮全接地；固定机身抬轮176周期FL持续离地101周期、最大关节误差0.07988 rad、XZ轮心误差11.90 mm；自由机身抬轮176周期跟踪ok但倾角22.17°、FL未持续离地1周期、右后轮离地83周期（`goal_not_achieved`）。603周期指令位置/速度越限0、非有限0、力矩饱和0。报告明确区分编码器/控制器可测、执行器力矩代理和纯仿真真值；重复运行CSV/JSON/SVG字节一致。架构、C ABI v1、科研数据字段、实验指标和自由机身结论见[轮腿关节轨迹跟踪与真实动力学验证](wheelleg_joint_tracking.md)。
+Day 7 在真实 MuJoCo 动力学中验证关节轨迹跟踪。C++ JointTrackingController 不重复叠加位置PD（保留Kp50/Kd1.5/轮Kd1.0/17N·m/50Hz），检查误差/限位/指令变化率/保护。审计修复：保持状态只锁存一次有效目标（旧逐周期跟随实际q导致重力塌陷）；急停优先于观测valid/age校验，过期观测+急停仍写轮速0/腿保持；短时参考丢失可恢复、达到阈值升级persistent_reference_loss锁存，tracking_error_exceeded/emergency_stop各有锁存；C ABI v2诊断显式action_written且错误路径一致；逐关节变化率=min(v_command,v_tracking,v_joint)。`observe()`先mj_forward对齐接触，稳态改为实际保持阶段。三项实验：静态251周期；固定抬轮176（FL离地101）；自由抬轮176（倾角22.17°、FL同步真值0/176离地、RR83离地，goal_not_achieved）。另5个2–5s保护动力学场景全部通过：急停后1s/2s高度404.90/404.06mm（旧塌至约157mm）；持续IK锁存高度稳定；短时丢失恢复；观测超时保留安全指令；过期+急停轮目标3→0rad/s。主603+保护830周期零指令越限/非有限/饱和，重复产物字节一致。架构、C ABI v2、保护实验与科研数据见[轮腿关节轨迹跟踪与真实动力学验证](wheelleg_joint_tracking.md)。
 
 ## 推荐的项目介绍
 

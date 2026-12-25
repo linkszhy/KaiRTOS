@@ -84,6 +84,7 @@ JointTrackingConfig to_cpp_config(
     target.max_tracking_velocity_error_rad_s =
         source.max_tracking_velocity_error_rad_s;
     target.max_tracking_error_cycles = source.max_tracking_error_cycles;
+    target.max_reference_loss_cycles = source.max_reference_loss_cycles;
     target.emergency_stop_requested = source.emergency_stop_requested == 1U;
     return target;
 }
@@ -129,22 +130,11 @@ void from_cpp_diagnostics(
         target.position_error_rad[i] = source.position_error_rad[i];
         target.velocity_error_rad_s[i] = source.velocity_error_rad_s[i];
     }
-}
-
-/// @brief 判断本次状态是否由 C++ 写入可执行动作（正常或安全保持）。
-/// @param status 跟踪状态。
-/// @return 成功或已生成当前位置保持动作时返回 true。
-bool has_generated_action(JointTrackingStatus status) noexcept {
-    return status == JointTrackingStatus::ok ||
-        status == JointTrackingStatus::reference_unavailable ||
-        status == JointTrackingStatus::invalid_reference ||
-        status == JointTrackingStatus::joint_target_out_of_range ||
-        status == JointTrackingStatus::joint_velocity_limit_exceeded ||
-        status == JointTrackingStatus::wheel_velocity_limit_exceeded ||
-        status == JointTrackingStatus::command_rate_exceeded ||
-        status == JointTrackingStatus::tracking_error_exceeded ||
-        status == JointTrackingStatus::emergency_stop ||
-        status == JointTrackingStatus::numeric_error;
+    target.action_written = source.action_written ? 1U : 0U;
+    target.reference_loss_latched = source.reference_loss_latched ? 1U : 0U;
+    target.consecutive_reference_loss_cycles =
+        source.consecutive_reference_loss_cycles;
+    target.hold_target_latched = source.hold_target_latched ? 1U : 0U;
 }
 
 /// @brief 把 C ABI 默认跟踪配置写入输出结构。
@@ -159,6 +149,7 @@ void default_config(WheelLegJointTrackingConfig& target) noexcept {
     target.max_tracking_velocity_error_rad_s =
         defaults.max_tracking_velocity_error_rad_s;
     target.max_tracking_error_cycles = defaults.max_tracking_error_cycles;
+    target.max_reference_loss_cycles = defaults.max_reference_loss_cycles;
     target.emergency_stop_requested = defaults.emergency_stop_requested ? 1U : 0U;
 }
 
@@ -228,27 +219,36 @@ int wheelleg_joint_tracking_update_observation(
         return WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT;
     }
     // 原始标志在转换 bool 之前严格校验，避免2/大整数伪装。
-    if (observation->valid > 1U) {
-        return WHEEL_LEG_JOINT_TRACKING_INVALID_STATE;
-    }
-    if (reference->valid > 1U) {
-        return WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE;
-    }
     if (config->emergency_stop_requested > 1U) {
+        (void)controller->tracking.record_rejected_update(
+            JointTrackingStatus::invalid_config);
+        from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
         return WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG;
+    }
+    const bool emergency_requested = config->emergency_stop_requested == 1U;
+    if (!emergency_requested &&
+        (observation->valid > 1U || reference->valid > 1U)) {
+        const JointTrackingStatus rejected = observation->valid > 1U
+            ? JointTrackingStatus::invalid_state
+            : JointTrackingStatus::invalid_reference;
+        (void)controller->tracking.record_rejected_update(rejected);
+        from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
+        return static_cast<int>(rejected);
     }
     const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
     const RobotObservation raw = to_cpp_observation(*observation);
     RobotState state{};
-    if (!controller->estimator.estimate(raw, robot, now_s, state)) {
+    if (observation->valid != 1U ||
+        !controller->estimator.estimate(raw, robot, now_s, state)) {
         // 构造失败状态以走同一状态机；estimator 失败时不给有效动作路径。
         state = RobotState{};
+        state.sequence = observation->sequence;
     }
     RobotAction cpp_action{};
     const JointTrackingStatus status = controller->tracking.update(
         state, to_cpp_reference(*reference), robot, to_cpp_config(*config),
         cpp_action);
-    if (has_generated_action(status)) {
+    if (controller->tracking.diagnostics().action_written) {
         from_cpp_action(cpp_action, *action);
     }
     from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
