@@ -493,6 +493,27 @@ void test_joint_tracking_c_abi() {
           diagnostics.emergency_stop_latched == 1U &&
           action.velocity_rad_s[8] == 0.0,
           "independent emergency request latches and next update writes wheel stop");
+    // 内部已锁存急停必须优先于原始非法参考/非法配置的提前返回。
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &bad_reference, &config,
+              &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.emergency_stop_latched == 1U &&
+          action.velocity_rad_s[8] == 0.0,
+          "internally latched emergency bypasses raw invalid reference early return");
+    WheelLegJointTrackingConfig invalid_while_latched = config;
+    invalid_while_latched.emergency_stop_requested = 2U;
+    invalid_while_latched.max_command_rate_rad_s = 0.0;
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &reference,
+              &invalid_while_latched, &action, &diagnostics) ==
+              WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          action.velocity_rad_s[8] == 0.0,
+          "internally latched emergency bypasses invalid config early return and stops");
     wheelleg_joint_tracking_reset(handle);
 
     // 急停请求：输出安全保持；reset 后恢复。
@@ -878,6 +899,45 @@ void test_invalid_state_nan_and_smooth_rearm() {
               JointTrackingStatus::ok &&
           rearm_action.velocity_rad_s[8] == 3.0,
           "normal motion succeeds immediately after completed rearm");
+    // 重使能期间动态收紧限速：每个恢复周期都必须按当前限速校验并重规划剩余轨迹。
+    controller.request_emergency_stop();
+    check(controller.update(
+              sagged, wheel_reference, robot, tracking, rearm_action) ==
+              JointTrackingStatus::emergency_stop,
+          "emergency latches before second reset-rearm test");
+    controller.reset();
+    check(controller.update(
+              sagged, wheel_reference, robot, tracking, rearm_action) ==
+              JointTrackingStatus::rearm_in_progress &&
+          controller.diagnostics().max_command_rate_rad_s <=
+              tracking.max_command_rate_rad_s + 1e-9,
+          "second rearm starts under original 3 rad/s limit");
+    JointTrackingConfig tightened = tracking;
+    tightened.max_command_rate_rad_s = 0.5;
+    int tightened_cycles = 0;
+    JointTrackingStatus tightened_status = JointTrackingStatus::invalid_state;
+    for (int step = 0; step < 100; ++step) {
+        tightened_status = controller.update(
+            sagged, wheel_reference, robot, tightened, rearm_action);
+        if (tightened_status == JointTrackingStatus::ok) {
+            break;
+        }
+        check(tightened_status == JointTrackingStatus::rearm_in_progress &&
+              controller.diagnostics().action_written &&
+              rearm_action.velocity_rad_s[8] == 0.0 &&
+              controller.diagnostics().max_command_rate_rad_s <=
+                  tightened.max_command_rate_rad_s + 1e-9,
+              "tightened rearm limit is revalidated each cycle and replans remaining path");
+        ++tightened_cycles;
+    }
+    check(tightened_status == JointTrackingStatus::ok &&
+          tightened_cycles >= 1 &&
+          std::abs(rearm_action.position_rad[0] -
+                   robot.default_joint_positions_rad[0]) < 1e-12 &&
+          !controller.rearm_required() &&
+          controller.diagnostics().max_command_rate_rad_s <=
+              tightened.max_command_rate_rad_s + 1e-9,
+          "adaptive rearm converges under dynamically narrowed rate limit");
 }
 
 /// @brief 统计跟踪update的全局new次数，确认核心实时路径零动态分配。

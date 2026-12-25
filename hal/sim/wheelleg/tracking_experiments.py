@@ -248,15 +248,19 @@ def _tilt_rad(observation) -> float:
     return float(math.acos(cosine))
 
 
-def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
+def _run_protection_scenarios(
+    model: WheelLegModel,
+    names: tuple[str, ...] | None = None,
+) -> list[dict]:
     """在同一个MuJoCo实例上重置并运行全部保护降级长时动力学场景。
 
     参数：
         model: 默认浮动基 WheelLegModel；每个场景前 reset 回相同初始条件。
+        names: 可选场景名子集；None运行全部。每个独立场景新建 JointTrackingAdapter，
+            不让另一个故障场景的reset/重使能状态残留影响本场景。
     返回：
         所有场景逐控制周期的保护记录行（含机身高度、实际关节变化、力矩和状态）。
     """
-    tracker = JointTrackingAdapter()
     kinematic = KinematicsAdapter()
     physics_dt = float(model.physics_dt)
     substeps = int(round(TRACKING_PERIOD_S / physics_dt))
@@ -266,12 +270,16 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
     all_rows: list[dict] = []
     for scenario in PROTECTION_SCENARIOS:
         name = scenario["name"]
+        if names is not None and name not in names:
+            continue
+        # 实验排列顺序无关：每个独立场景使用全新跟踪控制器，不在场景间复用。
+        # 故障恢复实验内部需要重使能时才显式调用同一个实例的 reset()。
+        tracker = JointTrackingAdapter()
         duration_s = float(scenario["duration_s"])
         trigger_s = float(scenario["trigger_s"])
         recovery_s = scenario["recovery_s"]
         pre_wheel_speed = float(scenario["pre_wheel_speed_rad_s"])
         model.reset()
-        tracker.reset()
         samples = int(round(duration_s / TRACKING_PERIOD_S)) + 1
         last_action = None
         emergency_sent = False
@@ -467,6 +475,7 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
             if sample < samples - 1:
                 for _ in range(substeps):
                     model.step()
+        tracker.close()
     return all_rows
 
 
@@ -524,6 +533,10 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         height_timeline[f"{offset:g}s"] = float(nearest["base_height"]) * 1000.0
     first_target_wheel_speed = max(
         abs(trigger_row[f"target_wheel_velocity_{index}"]) for index in range(4)
+    )
+    first_frame_target_wheel_speed = max(
+        abs(scenario_rows[0][f"target_wheel_velocity_{index}"])
+        for index in range(4)
     )
     pre_target_wheel_speed = max(
         (abs(row[f"target_wheel_velocity_{index}"] )
@@ -657,6 +670,7 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         "max_wheel_torque_nm_during_hold": float(np.max(np.abs(wheel_torque_matrix))),
         "max_base_tilt_deg_during_hold": max_tilt_deg,
         "max_abs_wheel_target_before_trigger_rad_s": pre_target_wheel_speed,
+        "first_frame_wheel_target_rad_s": first_frame_target_wheel_speed,
         "first_hold_wheel_target_rad_s": first_target_wheel_speed,
         "forward_displacement_during_hold_mm": (
             float(hold_rows[-1]["base_position_x_m"]) -
@@ -1591,7 +1605,8 @@ def main() -> int:
         directory = Path(sys.argv[3])
         if name == "protection":
             model = WheelLegModel()
-            rows = _run_protection_scenarios(model)
+            selected_names = tuple(sys.argv[4:]) or None
+            rows = _run_protection_scenarios(model, selected_names)
             (directory / "protection_rows.json").write_text(
                 json.dumps(rows, ensure_ascii=False) + "\n", encoding="utf-8"
             )

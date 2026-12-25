@@ -184,6 +184,12 @@ class JointTrackingAdapter:
         self._observation = _CObservation()
         self._action = _CAction()
         self._diagnostics = _CJointTrackingDiagnostics()
+        self._emergency_observation = _CObservation()
+        self._emergency_observation.valid = 0
+        self._emergency_observation.joint_count = 12
+        self._emergency_reference = _CJointTrackingReference()
+        self._emergency_reference.joint_count = 12
+        self._emergency_reference.valid = 0
         self._sequence = 0
         self._emergency_latched = False
         self._default_clock_anchor_monotonic_s: float | None = None
@@ -531,31 +537,53 @@ class JointTrackingAdapter:
         if not self._handle:
             raise JointTrackingLibraryError("tracking controller is closed")
         self._sequence += 1
-        self._fill_observation(observation)
-        if now_s is None:
-            now_s = self._monotonic_now_for(float(observation.time_s))
-        emergency_requested = False
+        emergency_requested = self._emergency_latched
         if isinstance(config, dict):
             emergency_flag = config.get("emergency_stop_requested", 0)
-            emergency_requested = emergency_flag is True or (
+            emergency_requested = emergency_requested or emergency_flag is True or (
                 isinstance(emergency_flag, int) and
                 not isinstance(emergency_flag, bool) and emergency_flag == 1
             )
-        emergency_requested = emergency_requested or self._emergency_latched
         if emergency_requested:
+            # 在任何普通观测/配置解析之前先锁存急停；随后即使解析异常也有安全
+            # 占位观测分支把轮速0停止动作真正写入执行器。
             self.request_emergency_stop()
-            try:
+        try:
+            self._fill_observation(observation)
+            if now_s is None:
+                effective_now = self._monotonic_now_for(float(observation.time_s))
+            else:
+                effective_now = float(now_s)
+            if emergency_requested:
+                try:
+                    self._config = self._make_config(config)
+                except Exception:
+                    # 普通参数无效时仍以默认安全参数把已锁存急停送到下一周期。
+                    self._config = self._make_config(
+                        {"emergency_stop_requested": True}
+                    )
+            else:
                 self._config = self._make_config(config)
-            except ValueError:
-                # 普通参数无效时仍以默认安全参数把已锁存的急停送到下一周期。
-                self._config = self._make_config({"emergency_stop_requested": True})
-        else:
-            self._config = self._make_config(config)
-        status = int(self._lib.wheelleg_joint_tracking_update_observation(
-            self._handle, ctypes.byref(self._observation), float(now_s),
-            ctypes.byref(reference), ctypes.byref(self._config),
-            ctypes.byref(self._action), ctypes.byref(self._diagnostics),
-        ))
+            status = int(self._lib.wheelleg_joint_tracking_update_observation(
+                self._handle, ctypes.byref(self._observation), effective_now,
+                ctypes.byref(reference), ctypes.byref(self._config),
+                ctypes.byref(self._action), ctypes.byref(self._diagnostics),
+            ))
+        except Exception:
+            if not emergency_requested:
+                raise
+            # 急停已锁存：损坏观测/参考/配置不再阻断停车；用无效占位观测走
+            # C++急停优先路径，腿保持取上一有效指令/默认站姿，四轮写0。
+            self._emergency_observation.sequence = self._sequence
+            self._emergency_observation.valid = 0
+            self._emergency_observation.sample_time_s = 0.0
+            self._config = self._make_config({"emergency_stop_requested": True})
+            status = int(self._lib.wheelleg_joint_tracking_update_observation(
+                self._handle, ctypes.byref(self._emergency_observation), 0.0,
+                ctypes.byref(self._emergency_reference),
+                ctypes.byref(self._config), ctypes.byref(self._action),
+                ctypes.byref(self._diagnostics),
+            ))
         status_name = JOINT_TRACKING_STATUS_NAMES.get(status, "unknown")
         diagnostics = self._decode_diagnostics()
         return {

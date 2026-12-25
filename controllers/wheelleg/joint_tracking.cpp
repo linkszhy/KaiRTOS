@@ -589,12 +589,72 @@ JointTrackingStatus JointTrackingController::update(
                 diag, state, config, action,
                 JointTrackingStatus::tracking_error_exceeded);
         }
+        std::array<double, kMaxJointCount> candidate_positions{};
+        auto compute_candidate = [&](double progress) noexcept {
+            const double blend = progress * progress * (3.0 - 2.0 * progress);
+            for (std::size_t i = 0; i < 2U * kLegCount; ++i) {
+                candidate_positions[i] = rearm_start_position_rad_[i] + blend *
+                    (rearm_target_position_rad_[i] - rearm_start_position_rad_[i]);
+            }
+        };
+        auto exceeds_current_rate = [&]() noexcept {
+            for (std::size_t i = 0; i < 2U * kLegCount; ++i) {
+                const double previous = has_last_command_
+                    ? last_command_position_rad_[i]
+                    : rearm_start_position_rad_[i];
+                const JointConfig& joint = config.joints[i];
+                const double allowed_rate = std::min(
+                    tracking.max_command_rate_rad_s,
+                    std::min(tracking.max_joint_speed_rad_s, joint.max_velocity_rad_s));
+                if (std::abs(candidate_positions[i] - previous) >
+                    allowed_rate * config.control_period_s + 1e-12) {
+                    return true;
+                }
+            }
+            return false;
+        };
         ++rearm_elapsed_cycles_;
-        const std::uint32_t elapsed_cycles =
+        std::uint32_t elapsed_cycles =
             std::min(rearm_elapsed_cycles_, rearm_total_cycles_);
-        const double progress = static_cast<double>(elapsed_cycles) /
-            static_cast<double>(rearm_total_cycles_);
-        const double blend = progress * progress * (3.0 - 2.0 * progress);
+        compute_candidate(static_cast<double>(elapsed_cycles) /
+            static_cast<double>(rearm_total_cycles_));
+        if (exceeds_current_rate()) {
+            // 恢复期间限速可能被外部动态收紧：以当前上一有效指令为新起点，
+            // 用当前每关节允许率重新规划剩余三次平滑轨迹并校验本周期输出。
+            for (std::size_t i = 0; i < 2U * kLegCount; ++i) {
+                rearm_start_position_rad_[i] = has_last_command_
+                    ? last_command_position_rad_[i]
+                    : rearm_start_position_rad_[i];
+            }
+            double required_cycles = 1.0;
+            for (std::size_t i = 0; i < 2U * kLegCount; ++i) {
+                const JointConfig& joint = config.joints[i];
+                const double allowed_rate = std::min(
+                    tracking.max_command_rate_rad_s,
+                    std::min(tracking.max_joint_speed_rad_s, joint.max_velocity_rad_s));
+                const double per_cycle_capacity =
+                    allowed_rate * config.control_period_s / 1.6;
+                const double delta = std::abs(
+                    rearm_target_position_rad_[i] - rearm_start_position_rad_[i]);
+                if (per_cycle_capacity > 0.0) {
+                    required_cycles = std::max(
+                        required_cycles, delta / per_cycle_capacity);
+                }
+            }
+            rearm_total_cycles_ = static_cast<std::uint32_t>(
+                std::ceil(required_cycles));
+            if (rearm_total_cycles_ < 1U) {
+                rearm_total_cycles_ = 1U;
+            }
+            rearm_elapsed_cycles_ = 1U;
+            elapsed_cycles = 1U;
+            compute_candidate(1.0 / static_cast<double>(rearm_total_cycles_));
+            if (exceeds_current_rate()) {
+                diag.last_status = JointTrackingStatus::numeric_error;
+                diagnostics_ = diag;
+                return JointTrackingStatus::numeric_error;
+            }
+        }
         RobotAction result{};
         result.command_sequence = state.sequence;
         result.joint_count = static_cast<std::uint32_t>(config.joint_count);
@@ -602,8 +662,7 @@ JointTrackingStatus JointTrackingController::update(
             const double previous = has_last_command_
                 ? last_command_position_rad_[i]
                 : rearm_start_position_rad_[i];
-            const double next = rearm_start_position_rad_[i] + blend *
-                (rearm_target_position_rad_[i] - rearm_start_position_rad_[i]);
+            const double next = candidate_positions[i];
             result.position_rad[i] = next;
             last_command_position_rad_[i] = next;
             const double step = std::abs(next - previous);

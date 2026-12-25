@@ -122,7 +122,8 @@ WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_request_emergency_stop(
  * 成功/参考或保护失败/观测超时或无效状态写动作并在diagnostics.action_written显式标记；
  * 无效状态也走观测故障保护：轮速0、腿保持最后可信指令/默认站姿并累计观测丢失计数；
  * 仅无效普通配置不写动作(action_written=0)。急停锁存后独立于配置/观测有效性，
- * 仍写腿保持/轮速0动作；故障reset后平滑限速重使能状态为REARM_IN_PROGRESS=16；
+ * 仍写腿保持/轮速0动作；内部request_emergency_stop锁存优先于原始非法参考/配置提前返回；
+ * 故障reset后平滑限速重使能状态为REARM_IN_PROGRESS=16，每周期重新校验当前限速并可重规划；
  * 所有可定位的错误路径同步diagnostics.last_status与update_count。
  */
 WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_update_observation(

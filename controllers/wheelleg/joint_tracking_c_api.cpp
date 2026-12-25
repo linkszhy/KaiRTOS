@@ -237,13 +237,16 @@ int wheelleg_joint_tracking_update_observation(
         return WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT;
     }
     // 原始标志在转换 bool 之前严格校验，避免2/大整数伪装。
-    if (config->emergency_stop_requested > 1U) {
+    const bool emergency_latched =
+        controller->tracking.emergency_stop_latched();
+    if (config->emergency_stop_requested > 1U && !emergency_latched) {
         (void)controller->tracking.record_rejected_update(
             JointTrackingStatus::invalid_config);
         from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
         return WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG;
     }
-    const bool emergency_requested = config->emergency_stop_requested == 1U;
+    const bool emergency_requested =
+        config->emergency_stop_requested == 1U || emergency_latched;
     // 原始无效观测不提前返回：转成无效RobotState送入同一观测故障停车路径。
     // 只有观测本身有效(valid<=1)但原始参考标志非法时才在映射前拒绝且不写动作。
     if (!emergency_requested && observation->valid <= 1U && reference->valid > 1U) {

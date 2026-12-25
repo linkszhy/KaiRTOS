@@ -6,7 +6,9 @@ import csv
 import hashlib
 import json
 import math
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,8 +28,10 @@ from hal.sim.wheelleg.constants import ACTIVE_16DOF_REFERENCE_INDICES  # noqa: E
 from hal.sim.wheelleg.tracking_experiments import (  # noqa: E402
     LIFT_DURATION_S,
     LIFT_SAMPLES,
+    PROTECTION_SCENARIOS,
     STATIC_DURATION_S,
     STATIC_SAMPLES,
+    _summarize_protection,
     run_tracking_experiments,
 )
 
@@ -227,6 +231,14 @@ def test_joint_tracking_adapter_statuses() -> None:
           independent_emergency["diagnostics"]["emergency_stop_latched"] and
           np.allclose(independent_emergency["action"]["velocity_rad_s"][8:12], 0.0),
           "Python request_emergency_stop latches independently of normal config")
+    latched_bad_reference = tracker.update(
+        observation, bad_reference, now_s=observation.time_s
+    )
+    check(latched_bad_reference["status"] == 11 and
+          latched_bad_reference["action_written"] and
+          latched_bad_reference["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(latched_bad_reference["action"]["velocity_rad_s"][8:12], 0.0),
+          "internally latched Python/C ABI emergency bypasses raw invalid reference")
     tracker.reset()
     python_invalid_emergency = tracker.update(
         observation, wheel_reference, now_s=observation.time_s,
@@ -237,6 +249,28 @@ def test_joint_tracking_adapter_statuses() -> None:
           python_invalid_emergency["diagnostics"]["emergency_stop_latched"] and
           np.allclose(python_invalid_emergency["action"]["velocity_rad_s"][8:12], 0.0),
           "Python invalid normal config + emergency does not raise or block stop action")
+    tracker.reset()
+    none_rate_emergency = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s,
+        config={"emergency_stop_requested": True, "max_command_rate_rad_s": None},
+    )
+    check(none_rate_emergency["status"] == 11 and
+          none_rate_emergency["action_written"] and
+          none_rate_emergency["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(none_rate_emergency["action"]["velocity_rad_s"][8:12], 0.0),
+          "emergency + None rate raises no TypeError and writes same-cycle stop")
+    tracker.reset()
+    damaged_observation = SimpleNamespace(**vars(observation))
+    damaged_observation.joint_torques_nm = np.zeros(15, dtype=np.float64)
+    damaged_emergency = tracker.update(
+        damaged_observation, wheel_reference, now_s=observation.time_s,
+        config={"emergency_stop_requested": True},
+    )
+    check(damaged_emergency["status"] == 11 and
+          damaged_emergency["action_written"] and
+          damaged_emergency["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(damaged_emergency["action"]["velocity_rad_s"][8:12], 0.0),
+          "emergency + malformed 15-element torque observation still latches and stops")
     # 观测持续超时即使无急停也自动停车，达到阈值升级故障锁存；reset后可恢复。
     tracker.reset()
     tracker.update(observation, wheel_reference, now_s=observation.time_s)
@@ -402,6 +436,36 @@ def test_invalid_state_rearm_and_frozen_clock() -> None:
     check(resumed["status"] == 0 and
           np.allclose(resumed["action"]["velocity_rad_s"][8:12], 3.0),
           "normal wheel motion re-enabled after smooth rearm completes")
+    controller.request_emergency_stop()
+    check(controller.update(
+              sagged, wheel_reference, now_s=observation.time_s
+          )["status"] == 11,
+          "second emergency latch before dynamically tightened rearm")
+    controller.reset()
+    first_rearm = controller.update(
+        sagged, wheel_reference, now_s=observation.time_s
+    )
+    check(first_rearm["status"] == 16 and
+          first_rearm["diagnostics"]["max_command_rate_rad_s"] <= 3.0 + 1e-9,
+          "second rearm starts under original 3 rad/s limit")
+    tightened_statuses = []
+    tightened_result = first_rearm
+    for _ in range(100):
+        tightened_result = controller.update(
+            sagged, wheel_reference, now_s=observation.time_s,
+            config={"max_command_rate_rad_s": 0.5},
+        )
+        tightened_statuses.append(tightened_result["status_name"])
+        check(tightened_result["action_written"] and
+              np.allclose(tightened_result["action"]["velocity_rad_s"][8:12], 0.0) and
+              tightened_result["diagnostics"]["max_command_rate_rad_s"] <= 0.5 + 1e-9,
+              "dynamically tightened rearm rate is revalidated every cycle without overshoot")
+        if tightened_result["status"] == 0:
+            break
+    check(tightened_result["status"] == 0 and
+          "command_rate_exceeded" not in tightened_statuses and
+          np.allclose(tightened_result["action"]["position_rad"][:8], positions[:8]),
+          "adaptive Python rearm replans remaining trajectory under narrowed 0.5 rad/s limit")
 
     clock_controller = JointTrackingAdapter()
     with patch(
@@ -600,6 +664,32 @@ def test_three_dynamics_experiments() -> None:
           rearm["fl_wheel_velocity_at_end_rad_s"] > 2.0 and
           rearm["forward_displacement_during_hold_mm"] > 600.0,
           "post-fault reset rearm smoothly reaches stance in2 cycles without command_rate loop then re-enables drive")
+    check(all(
+        abs(protection[spec["name"]]["first_frame_wheel_target_rad_s"] -
+            float(spec["pre_wheel_speed_rad_s"])) < 1e-12
+        for spec in PROTECTION_SCENARIOS
+    ), "every protection scenario starts with its declared fresh wheel target (no state residue)")
+    with tempfile.TemporaryDirectory(
+        prefix="wheelleg_tracking_order_", dir=str(ROOT / "build")
+    ) as temp_name:
+        completed = subprocess.run(
+            [sys.executable, "-m", "hal.sim.wheelleg.tracking_experiments",
+             "--worker", "protection", temp_name, "moving_nan_observation"],
+            cwd=str(ROOT), text=True, capture_output=True, check=False,
+        )
+        check(completed.returncode == 0,
+              f"standalone moving_nan worker failed: {completed.stdout}\n{completed.stderr}")
+        standalone_rows = json.loads(
+            (Path(temp_name) / "protection_rows.json").read_text(encoding="utf-8")
+        )
+    nan_spec = next(
+        spec for spec in PROTECTION_SCENARIOS
+        if spec["name"] == "moving_nan_observation"
+    )
+    standalone_summary = _summarize_protection(standalone_rows, nan_spec)
+    check(standalone_rows[0]["target_wheel_velocity_0"] == 3.0 and
+          standalone_summary == protection["moving_nan_observation"],
+          "moving_nan metrics identical standalone vs full sequence: experiment ordering independent")
     stale_emergency = protection["emergency_with_stale_observation"]
     check(stale_emergency["hold_status_counts"] == {"emergency_stop": 101} and
           stale_emergency["action_written_hold_samples"] == 101 and
