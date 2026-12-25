@@ -96,6 +96,7 @@ PROTECTION_SCENARIOS = (
         "trigger_s": 1.0,
         "recovery_s": None,
         "pre_wheel_speed_rad_s": 3.0,
+        "collect_stop_metrics": True,
         "description": "drive at 3 rad/s for 1 s, then stale observation 3 s without emergency -> wheel stop protection",
     },
     {
@@ -104,6 +105,7 @@ PROTECTION_SCENARIOS = (
         "trigger_s": 1.0,
         "recovery_s": None,
         "pre_wheel_speed_rad_s": 3.0,
+        "collect_stop_metrics": True,
         "description": "drive at 3 rad/s for 1 s, then inject NaN into one leg encoder observation for 3 s without emergency -> wheel stop protection",
     },
     {
@@ -129,9 +131,22 @@ PROTECTION_SCENARIOS = (
         "trigger_s": 1.0,
         "recovery_s": None,
         "pre_wheel_speed_rad_s": 3.0,
+        "collect_stop_metrics": True,
         "description": "wheel speed target 3 rad/s for 1 s, then stale observation + emergency",
     },
+    {
+        "name": "moving_emergency_stop",
+        "duration_s": 4.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 3.0,
+        "collect_stop_metrics": True,
+        "description": "drive at 3 rad/s for 1 s with valid observations, then independent emergency request and 3 s stop window",
+    },
 )
+
+STOP_BODY_SETTLE_SPEED_MPS = 0.01
+STOP_WHEEL_SETTLE_SPEED_RAD_S = 0.05
 
 
 def _make_fixed_base_model() -> WheelLegModel:
@@ -248,6 +263,68 @@ def _tilt_rad(observation) -> float:
     return float(math.acos(cosine))
 
 
+def _stop_performance_metrics(
+    samples: list[dict],
+    trigger_time_s: float,
+) -> dict:
+    """由2 ms物理步长遥测计算停车前冲与稳定时间指标。
+
+    参数：
+        samples: 触发时刻起的物理步长样本，每项含time_s/base_x_m/
+            base_vx_mps/max_abs_wheel_rad_s。
+        trigger_time_s: 停车动作触发控制时刻，单位s。
+    返回：
+        max_forward_displacement_mm、time_to_peak_displacement_s、
+        body_settling_time_s、wheel_settling_time_s；无遥测时为None。
+    """
+    empty = {
+        "max_forward_displacement_mm": None,
+        "time_to_peak_displacement_s": None,
+        "body_settling_time_s": None,
+        "wheel_settling_time_s": None,
+    }
+    if not samples:
+        return empty
+    anchor_x_m = float(samples[0]["base_x_m"])
+    displacements_mm = [
+        (float(sample["base_x_m"]) - anchor_x_m) * 1000.0
+        for sample in samples
+    ]
+    max_displacement_mm = max(displacements_mm)
+    peak_index = displacements_mm.index(max_displacement_mm)
+    peak_time_s = float(samples[peak_index]["time_s"]) - trigger_time_s
+
+    def settled_time(values: list[float], threshold: float):
+        """返回从某样本起持续低于阈值直到窗口结束的最早时刻。
+
+        参数：
+            values: 按时间排序的速度绝对值序列。
+            threshold: 严格低于该阈值的稳定判据。
+        返回：
+            最早稳定样本相对触发时刻的时间；窗口末尾仍未稳定返回None。
+        """
+        last_bad_index = len(values) - 1
+        while last_bad_index >= 0 and abs(values[last_bad_index]) < threshold:
+            last_bad_index -= 1
+        first_settled_index = last_bad_index + 1
+        if first_settled_index >= len(values):
+            return None
+        return float(samples[first_settled_index]["time_s"]) - trigger_time_s
+
+    return {
+        "max_forward_displacement_mm": max_displacement_mm,
+        "time_to_peak_displacement_s": peak_time_s,
+        "body_settling_time_s": settled_time(
+            [float(sample["base_vx_mps"]) for sample in samples],
+            STOP_BODY_SETTLE_SPEED_MPS,
+        ),
+        "wheel_settling_time_s": settled_time(
+            [float(sample["max_abs_wheel_rad_s"]) for sample in samples],
+            STOP_WHEEL_SETTLE_SPEED_RAD_S,
+        ),
+    }
+
+
 def _run_protection_scenarios(
     model: WheelLegModel,
     names: tuple[str, ...] | None = None,
@@ -275,6 +352,9 @@ def _run_protection_scenarios(
         # 实验排列顺序无关：每个独立场景使用全新跟踪控制器，不在场景间复用。
         # 故障恢复实验内部需要重使能时才显式调用同一个实例的 reset()。
         tracker = JointTrackingAdapter()
+        collect_stop_metrics = bool(scenario.get("collect_stop_metrics", False))
+        stop_samples: list[dict] = []
+        scenario_row_start = len(all_rows)
         duration_s = float(scenario["duration_s"])
         trigger_s = float(scenario["trigger_s"])
         recovery_s = scenario["recovery_s"]
@@ -289,6 +369,7 @@ def _run_protection_scenarios(
         for sample in range(samples):
             time_s = sample * TRACKING_PERIOD_S
             observation = model.observe()
+            model_observation = observation
             nan_observation_injected = False
             if (
                 name == "moving_nan_observation"
@@ -302,6 +383,23 @@ def _run_protection_scenarios(
                     observation, leg_joint_positions_rad=corrupted_positions
                 )
                 nan_observation_injected = True
+            if (
+                collect_stop_metrics and
+                time_s >= trigger_s - 1e-9 and
+                (not stop_samples or abs(
+                    stop_samples[-1]["time_s"] - float(model_observation.time_s)
+                ) > 1e-12)
+            ):
+                stop_samples.append({
+                    "time_s": float(model_observation.time_s),
+                    "base_x_m": float(model_observation.base_position_m[0]),
+                    "base_vx_mps": float(
+                        model_observation.base_linear_velocity_mps[0]
+                    ),
+                    "max_abs_wheel_rad_s": float(np.max(np.abs(
+                        model_observation.wheel_velocities_rad_s
+                    ))),
+                })
             if time_s < trigger_s - 1e-9:
                 phase = "pre_trigger"
             elif recovery_s is not None and time_s >= float(recovery_s) - 1e-9:
@@ -362,6 +460,12 @@ def _run_protection_scenarios(
                 and time_s >= trigger_s - 1e-9 and not emergency_sent
             ):
                 config = {"emergency_stop_requested": True}
+                emergency_sent = True
+            if (
+                name == "moving_emergency_stop"
+                and time_s >= trigger_s - 1e-9 and not emergency_sent
+            ):
+                tracker.request_emergency_stop()
                 emergency_sent = True
             if (
                 name == "post_fault_rearm_flow"
@@ -475,6 +579,24 @@ def _run_protection_scenarios(
             if sample < samples - 1:
                 for _ in range(substeps):
                     model.step()
+                    if collect_stop_metrics:
+                        post_observation = model.observe()
+                        if float(post_observation.time_s) >= trigger_s - 1e-9:
+                            stop_samples.append({
+                                "time_s": float(post_observation.time_s),
+                                "base_x_m": float(
+                                    post_observation.base_position_m[0]
+                                ),
+                                "base_vx_mps": float(
+                                    post_observation.base_linear_velocity_mps[0]
+                                ),
+                                "max_abs_wheel_rad_s": float(np.max(np.abs(
+                                    post_observation.wheel_velocities_rad_s
+                                ))),
+                            })
+        stop_metrics = _stop_performance_metrics(stop_samples, trigger_s)
+        for row in all_rows[scenario_row_start:]:
+            row.update(stop_metrics)
         tracker.close()
     return all_rows
 
@@ -622,6 +744,13 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
             first_target_wheel_speed == 0.0 and
             abs(pre_target_wheel_speed - 3.0) < 1e-12
         ),
+        "moving_emergency_stop": (
+            first_status == "emergency_stop" and
+            status_counts.get("emergency_stop", 0) == len(hold_rows) and
+            all(row["action_written"] == 1 for row in hold_rows) and
+            first_target_wheel_speed == 0.0 and
+            abs(pre_target_wheel_speed - 3.0) < 1e-12
+        ),
     }[name]
     height_drop_mm = (float(heights[0]) - float(np.min(heights))) * 1000.0
     max_tilt_deg = math.degrees(
@@ -690,6 +819,14 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         "nan_observation_injected_samples": int(
             sum(row["nan_observation_injected"] for row in hold_rows)
         ),
+        "max_forward_displacement_mm": hold_rows[-1].get(
+            "max_forward_displacement_mm"
+        ),
+        "time_to_peak_displacement_s": hold_rows[-1].get(
+            "time_to_peak_displacement_s"
+        ),
+        "body_settling_time_s": hold_rows[-1].get("body_settling_time_s"),
+        "wheel_settling_time_s": hold_rows[-1].get("wheel_settling_time_s"),
         "status_behavior_ok": bool(status_ok),
         "passed": bool(passed),
     }

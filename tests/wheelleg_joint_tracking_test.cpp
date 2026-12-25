@@ -468,8 +468,39 @@ void test_joint_tracking_c_abi() {
               WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
           action.position_rad[0] == stopped_position &&
           diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
-          diagnostics.action_written == 0U,
-          "C ABI reference.valid raw must be 0/1, action unchanged, diagnostic consistent");
+          diagnostics.action_written == 1U &&
+          action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 && action.velocity_rad_s[11] == 0.0,
+          "C ABI raw invalid reference now writes hold stop and reports action_written=true");
+    // 无主动急停的组合故障：观测故障必须优先于参考故障，不能保留旧轮速3rad/s。
+    wheelleg_joint_tracking_reset(handle);
+    WheelLegControllerObservation nan_observation = observation;
+    nan_observation.joint_positions_rad[0] = std::numeric_limits<double>::quiet_NaN();
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &nan_observation, 0.0, &bad_reference, &config,
+              &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
+          diagnostics.action_written == 1U &&
+          diagnostics.consecutive_observation_loss_cycles == 1U &&
+          diagnostics.consecutive_reference_loss_cycles == 0U &&
+          action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 && action.velocity_rad_s[11] == 0.0,
+          "NaN observation + raw invalid reference prioritizes observation fault and writes wheel stop");
+    wheelleg_joint_tracking_reset(handle);
+    WheelLegControllerObservation stale_observation = observation;
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &stale_observation, 0.2, &bad_reference, &config,
+              &action, &diagnostics) ==
+              WHEEL_LEG_JOINT_TRACKING_STALE_OBSERVATION &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_STALE_OBSERVATION &&
+          diagnostics.action_written == 1U &&
+          diagnostics.consecutive_observation_loss_cycles == 1U &&
+          diagnostics.consecutive_reference_loss_cycles == 0U &&
+          action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[11] == 0.0,
+          "stale observation + raw invalid reference prioritizes observation fault and writes wheel stop");
+    wheelleg_joint_tracking_reset(handle);
     WheelLegJointTrackingConfig bad_config = config;
     bad_config.emergency_stop_requested = 2U;
     check(wheelleg_joint_tracking_update_observation(

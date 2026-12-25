@@ -57,7 +57,7 @@ typedef struct WheelLegJointTrackingConfig {
 
 typedef struct WheelLegJointTrackingReference {
     uint32_t joint_count; /**< 必须为12（8腿+4轮的活动布局）。 */
-    uint32_t valid; /**< 仅允许0/1；0表示上游轨迹/IK失败，输出保持并返回REFERENCE_UNAVAILABLE。 */
+    uint32_t valid; /**< 仅允许0/1；0表示轨迹/IK失败→REFERENCE_UNAVAILABLE；>1→INVALID_REFERENCE并写保持/轮速0。 */
     double position_rad[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 前8槽腿目标角，轮槽忽略但必须有限。 */
     double velocity_rad_s[WHEEL_LEG_CONTROLLER_MAX_JOINTS]; /**< 前8槽腿目标角速度，8..11槽轮目标速度。 */
 } WheelLegJointTrackingReference;
@@ -121,7 +121,9 @@ WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_request_emergency_stop(
  * 再执行配置/时效/参考/误差/限速/变化率/保护检查。now_s 为当前控制时刻。
  * 成功/参考或保护失败/观测超时或无效状态写动作并在diagnostics.action_written显式标记；
  * 无效状态也走观测故障保护：轮速0、腿保持最后可信指令/默认站姿并累计观测丢失计数；
- * 仅无效普通配置不写动作(action_written=0)。急停锁存后独立于配置/观测有效性，
+ * 无效/过期观测优先于非法参考；原始参考标志>1不再提前返回，而写保持/轮速0并
+ * 返回INVALID_REFERENCE(action_written=1)。仅无效普通配置不写动作(action_written=0)；
+ * 无有效输出时HAL/执行器须独立停车。急停锁存后独立于配置/观测有效性，
  * 仍写腿保持/轮速0动作；内部request_emergency_stop锁存优先于原始非法参考/配置提前返回；
  * 故障reset后平滑限速重使能状态为REARM_IN_PROGRESS=16，每周期重新校验当前限速并可重规划；
  * 所有可定位的错误路径同步diagnostics.last_status与update_count。

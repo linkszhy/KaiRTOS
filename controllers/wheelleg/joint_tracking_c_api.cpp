@@ -245,16 +245,9 @@ int wheelleg_joint_tracking_update_observation(
         from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
         return WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG;
     }
-    const bool emergency_requested =
-        config->emergency_stop_requested == 1U || emergency_latched;
     // 原始无效观测不提前返回：转成无效RobotState送入同一观测故障停车路径。
-    // 只有观测本身有效(valid<=1)但原始参考标志非法时才在映射前拒绝且不写动作。
-    if (!emergency_requested && observation->valid <= 1U && reference->valid > 1U) {
-        (void)controller->tracking.record_rejected_update(
-            JointTrackingStatus::invalid_reference);
-        from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
-        return WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE;
-    }
+    // 原始无效参考也不提前返回：作为C++状态机的invalid_reference参考故障处理，
+    // 从而保证观测故障优先于参考故障，且参考故障也实际写腿保持/轮速0。
     const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
     const RobotObservation raw = to_cpp_observation(*observation);
     RobotState state{};
@@ -265,8 +258,15 @@ int wheelleg_joint_tracking_update_observation(
         state.sequence = observation->sequence;
     }
     RobotAction cpp_action{};
+    JointReference cpp_reference = to_cpp_reference(*reference);
+    if (reference->valid > 1U) {
+        // 保留“原始标志2 != 1”的严格语义：构造joint_count非法的有效参考，
+        // 让C++返回invalid_reference并走统一参考故障保持，而不是伪装成不可用。
+        cpp_reference.valid = true;
+        cpp_reference.joint_count = 0U;
+    }
     const JointTrackingStatus status = controller->tracking.update(
-        state, to_cpp_reference(*reference), robot, to_cpp_config(*config),
+        state, cpp_reference, robot, to_cpp_config(*config),
         cpp_action);
     if (controller->tracking.diagnostics().action_written) {
         from_cpp_action(cpp_action, *action);

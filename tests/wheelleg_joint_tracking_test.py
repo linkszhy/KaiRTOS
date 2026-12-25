@@ -177,7 +177,6 @@ def test_joint_tracking_adapter_statuses() -> None:
           np.allclose(wheel_result["action"]["velocity_rad_s"][8:12], 3.0) and
           wheel_result["diagnostics"]["action_written"],
           "pre-trigger wheel velocity target 3 rad/s and explicit action_written")
-    previous_wheel_action = wheel_result["action"]
     bad_reference = tracker.make_reference(positions, velocities)
     bad_reference.valid = 2
     bad_result = tracker.update(
@@ -185,14 +184,12 @@ def test_joint_tracking_adapter_statuses() -> None:
     )
     check(bad_result["status"] == 4 and
           bad_result["status_name"] == "invalid_reference" and
-          bad_result["action_written"] is False and
-          bad_result["diagnostics"]["action_written"] is False and
+          bad_result["action_written"] and
+          bad_result["diagnostics"]["action_written"] and
           bad_result["diagnostics"]["last_status"] == 4 and
-          np.array_equal(bad_result["action"]["velocity_rad_s"],
-                         previous_wheel_action["velocity_rad_s"]) and
-          np.array_equal(bad_result["action"]["position_rad"],
-                         previous_wheel_action["position_rad"]),
-          "raw invalid reference returns action_written=false, consistent diagnostic, old action preserved")
+          np.allclose(bad_result["action"]["velocity_rad_s"][8:12], 0.0) and
+          np.allclose(bad_result["action"]["position_rad"][:8], positions[:8]),
+          "raw invalid reference writes hold/zero-wheel stop with action_written=true")
     # 同一周期非法参考 + 合法急停：急停优先并真正写停止动作。
     tracker.reset()
     tracker.update(observation, wheel_reference, now_s=observation.time_s)
@@ -374,17 +371,20 @@ def test_invalid_state_rearm_and_frozen_clock() -> None:
     nan_positions[1] = np.nan
     nan_observation = SimpleNamespace(**vars(observation))
     nan_observation.leg_joint_positions_rad = nan_positions
+    combined_bad_reference = controller.make_reference(positions, velocities)
+    combined_bad_reference.valid = 2
     invalid = controller.update(
-        nan_observation, wheel_reference, now_s=observation.time_s
+        nan_observation, combined_bad_reference, now_s=observation.time_s
     )
     check(invalid["status"] == 2 and
           invalid["status_name"] == "invalid_state" and
           invalid["action_written"] and
           invalid["diagnostics"]["action_written"] and
           invalid["diagnostics"]["consecutive_observation_loss_cycles"] == 1 and
+          invalid["diagnostics"]["consecutive_reference_loss_cycles"] == 0 and
           np.allclose(invalid["action"]["velocity_rad_s"][8:12], 0.0) and
           np.allclose(invalid["action"]["position_rad"][:8], positions[:8]),
-          "NaN leg encoder follows same observation-fault stop path as timeout")
+          "NaN observation + raw invalid reference prioritizes observation fault and writes stop")
     for cycle in range(2, 6):
         invalid = controller.update(
             nan_observation, wheel_reference, now_s=observation.time_s
@@ -579,9 +579,9 @@ def test_three_dynamics_experiments() -> None:
         "short_reference_loss_recovery", "observation_timeout_hold",
         "moving_observation_timeout", "moving_nan_observation",
         "observation_timeout_recovery", "post_fault_rearm_flow",
-        "emergency_with_stale_observation",
+        "emergency_with_stale_observation", "moving_emergency_stop",
     ] and all(item["passed"] for item in protection.values()),
-          "all nine 2-5 s dynamics protection scenarios pass")
+          "all ten 2-5 s dynamics protection scenarios pass")
     emergency_hold = protection["emergency_hold"]
     check(emergency_hold["hold_status_counts"] == {"emergency_stop": 151} and
           emergency_hold["action_written_hold_samples"] == 151 and
@@ -625,8 +625,12 @@ def test_three_dynamics_experiments() -> None:
           moving_timeout["first_hold_wheel_target_rad_s"] == 0.0 and
           abs(moving_timeout["fl_wheel_velocity_at_end_rad_s"]) < 0.05 and
           abs(moving_timeout["forward_displacement_during_hold_mm"]) < 20.0 and
-          moving_timeout["height_drop_during_hold_mm"] < 10.0,
-          "moving observation timeout without emergency stops FL wheel ~0 and limits 3s displacement to ~2mm (old 868.96mm)")
+          moving_timeout["height_drop_during_hold_mm"] < 10.0 and
+          abs(moving_timeout["max_forward_displacement_mm"] - 44.31532224022916) < 1e-6 and
+          abs(moving_timeout["time_to_peak_displacement_s"] - 0.26) < 1e-6 and
+          abs(moving_timeout["body_settling_time_s"] - 2.596) < 1e-6 and
+          abs(moving_timeout["wheel_settling_time_s"] - 2.104) < 1e-6,
+          "moving observation timeout stops FL wheel and reports 2ms peak/settling performance")
     observation_recovery = protection["observation_timeout_recovery"]
     check(observation_recovery["passed"] and
           observation_recovery["hold_status_counts"].get("stale_observation", 0) == 2 and
@@ -646,8 +650,12 @@ def test_three_dynamics_experiments() -> None:
           moving_nan["observation_loss_latched_at_end"] and
           moving_nan["nan_observation_injected_samples"] == 151 and
           abs(moving_nan["fl_wheel_velocity_at_end_rad_s"]) < 0.05 and
-          abs(moving_nan["forward_displacement_during_hold_mm"]) < 20.0,
-          "moving NaN encoder invalid_state writes wheel stop, latches observation fault; no 868.96mm runaway")
+          abs(moving_nan["forward_displacement_during_hold_mm"]) < 20.0 and
+          abs(moving_nan["max_forward_displacement_mm"] - 44.31532224022916) < 1e-6 and
+          abs(moving_nan["time_to_peak_displacement_s"] - 0.26) < 1e-6 and
+          abs(moving_nan["body_settling_time_s"] - 2.596) < 1e-6 and
+          abs(moving_nan["wheel_settling_time_s"] - 2.104) < 1e-6,
+          "moving NaN encoder invalid_state stops and reports 2ms forward/settling performance")
     rearm = protection["post_fault_rearm_flow"]
     check(rearm["passed"] and
           rearm["hold_status_counts"] == {
@@ -664,6 +672,17 @@ def test_three_dynamics_experiments() -> None:
           rearm["fl_wheel_velocity_at_end_rad_s"] > 2.0 and
           rearm["forward_displacement_during_hold_mm"] > 600.0,
           "post-fault reset rearm smoothly reaches stance in2 cycles without command_rate loop then re-enables drive")
+    moving_emergency = protection["moving_emergency_stop"]
+    check(moving_emergency["passed"] and
+          moving_emergency["hold_status_counts"] == {"emergency_stop": 151} and
+          moving_emergency["action_written_hold_samples"] == 151 and
+          abs(moving_emergency["max_abs_wheel_target_before_trigger_rad_s"] - 3.0) < 1e-12 and
+          moving_emergency["first_hold_wheel_target_rad_s"] == 0.0 and
+          abs(moving_emergency["max_forward_displacement_mm"] - 40.40187789075006) < 1e-6 and
+          abs(moving_emergency["time_to_peak_displacement_s"] - 0.236) < 1e-6 and
+          abs(moving_emergency["body_settling_time_s"] - 2.576) < 1e-6 and
+          abs(moving_emergency["wheel_settling_time_s"] - 2.134) < 1e-6,
+          "moving independent emergency reports 40.40mm peak/0.236s and 2.576s/2.134s settling")
     check(all(
         abs(protection[spec["name"]]["first_frame_wheel_target_rad_s"] -
             float(spec["pre_wheel_speed_rad_s"])) < 1e-12
@@ -785,13 +804,13 @@ def test_three_dynamics_experiments() -> None:
     with protection_path.open(encoding="utf-8", newline="") as stream:
         protection_rows = list(csv.DictReader(stream))
     protection_counts = Counter(row["experiment"] for row in protection_rows)
-    check(len(protection_rows) == 1584 and protection_counts == {
+    check(len(protection_rows) == 1785 and protection_counts == {
         "emergency_hold": 201, "persistent_ik_failure_hold": 201,
         "short_reference_loss_recovery": 126, "observation_timeout_hold": 151,
         "moving_observation_timeout": 201, "moving_nan_observation": 201,
         "observation_timeout_recovery": 126, "post_fault_rearm_flow": 226,
-        "emergency_with_stale_observation": 151,
-    }, "protection CSV holds 1584 per-cycle rows for nine scenarios")
+        "emergency_with_stale_observation": 151, "moving_emergency_stop": 201,
+    }, "protection CSV holds 1785 per-cycle rows for ten scenarios")
     protection_columns = set(protection_rows[0].keys())
     check({"time_s", "base_height", "tracking_status", "action_written",
            "hold_target_latched", "max_position_error_rad"}.issubset(protection_columns) and
@@ -799,7 +818,9 @@ def test_three_dynamics_experiments() -> None:
           all(f"joint_torque_{i}" in protection_columns for i in range(8)) and
           {"base_position_x_m", "observation_loss_latched",
            "consecutive_observation_loss_cycles", "max_command_rate_rad_s",
-           "nan_observation_injected"}.issubset(protection_columns),
+           "nan_observation_injected", "max_forward_displacement_mm",
+           "time_to_peak_displacement_s", "body_settling_time_s",
+           "wheel_settling_time_s"}.issubset(protection_columns),
           "protection CSV records height, joint changes, torques, action write flag/status")
 
     # 相同初始条件重复运行：全部实验产物逐字节一致。
@@ -831,7 +852,11 @@ def test_three_dynamics_experiments() -> None:
         f"post-fault rearm {rearm['rearm_in_progress_cycles']} cycles with zero command-rate errors"
     )
     print(
-        "PASS research data / 603-row CSV + 1584-row protection CSV + report + 4 SVGs / "
+        "PASS stop performance / NaN44.315mm@260ms body2.596s wheel2.104s; "
+        "emergency40.402mm@236ms body2.576s wheel2.134s"
+    )
+    print(
+        "PASS research data / 603-row CSV + 1785-row protection CSV + report + 4 SVGs / "
         "finite fields + provenance separated / repeated run byte-identical"
     )
 
