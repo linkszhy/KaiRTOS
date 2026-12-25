@@ -85,6 +85,7 @@ JointTrackingConfig to_cpp_config(
         source.max_tracking_velocity_error_rad_s;
     target.max_tracking_error_cycles = source.max_tracking_error_cycles;
     target.max_reference_loss_cycles = source.max_reference_loss_cycles;
+    target.max_observation_loss_cycles = source.max_observation_loss_cycles;
     target.emergency_stop_requested = source.emergency_stop_requested == 1U;
     return target;
 }
@@ -135,6 +136,9 @@ void from_cpp_diagnostics(
     target.consecutive_reference_loss_cycles =
         source.consecutive_reference_loss_cycles;
     target.hold_target_latched = source.hold_target_latched ? 1U : 0U;
+    target.observation_loss_latched = source.observation_loss_latched ? 1U : 0U;
+    target.consecutive_observation_loss_cycles =
+        source.consecutive_observation_loss_cycles;
 }
 
 /// @brief 把 C ABI 默认跟踪配置写入输出结构。
@@ -150,6 +154,7 @@ void default_config(WheelLegJointTrackingConfig& target) noexcept {
         defaults.max_tracking_velocity_error_rad_s;
     target.max_tracking_error_cycles = defaults.max_tracking_error_cycles;
     target.max_reference_loss_cycles = defaults.max_reference_loss_cycles;
+    target.max_observation_loss_cycles = defaults.max_observation_loss_cycles;
     target.emergency_stop_requested = defaults.emergency_stop_requested ? 1U : 0U;
 }
 

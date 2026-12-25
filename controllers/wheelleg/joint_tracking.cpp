@@ -64,7 +64,8 @@ bool valid_tracking_parameters(const JointTrackingConfig& tracking) noexcept {
         finite(tracking.max_tracking_velocity_error_rad_s) &&
         tracking.max_tracking_velocity_error_rad_s > 0.0 &&
         tracking.max_tracking_error_cycles >= 1U &&
-        tracking.max_reference_loss_cycles >= 1U;
+        tracking.max_reference_loss_cycles >= 1U &&
+        tracking.max_observation_loss_cycles >= 1U;
 }
 
 /// @brief 检查 RobotState 有效标志、12-DOF长度、全部数值有限且年龄非负。
@@ -141,6 +142,8 @@ const char* joint_tracking_status_name(JointTrackingStatus status) noexcept {
         case JointTrackingStatus::invalid_argument: return "invalid_argument";
         case JointTrackingStatus::persistent_reference_loss:
             return "persistent_reference_loss";
+        case JointTrackingStatus::persistent_observation_loss:
+            return "persistent_observation_loss";
     }
     return "unknown";
 }
@@ -192,11 +195,13 @@ void JointTrackingController::reset() noexcept {
     held_position_rad_.fill(0.0);
     consecutive_error_cycles_ = 0U;
     consecutive_reference_loss_cycles_ = 0U;
+    consecutive_observation_loss_cycles_ = 0U;
     has_last_command_ = false;
     has_held_target_ = false;
     tracking_error_latched_ = false;
     emergency_stop_latched_ = false;
     reference_loss_latched_ = false;
+    observation_loss_latched_ = false;
 }
 
 /// @brief 锁存急停请求；只由 reset 清除。
@@ -317,6 +322,8 @@ JointTrackingStatus JointTrackingController::record_rejected_update(
     diag.emergency_stop_latched = emergency_stop_latched_;
     diag.reference_loss_latched = reference_loss_latched_;
     diag.consecutive_reference_loss_cycles = consecutive_reference_loss_cycles_;
+    diag.observation_loss_latched = observation_loss_latched_;
+    diag.consecutive_observation_loss_cycles = consecutive_observation_loss_cycles_;
     diag.hold_target_latched = has_held_target_;
     diag.action_written = false;
     diagnostics_ = diag;
@@ -328,7 +335,7 @@ JointTrackingStatus JointTrackingController::record_rejected_update(
 /// @param reference 12-DOF关节/轮目标参考。
 /// @param config 12-DOF RobotConfig。
 /// @param tracking 跟踪约束/保护配置。
-/// @param action 成功写目标动作；合法状态后的参考/限位/保护失败写保持动作；配置/状态/过期失败不改动作。
+/// @param action 成功写目标；参考/限位/保护失败、观测超时与急停写锁存保持/轮速0；无效配置/状态不改动作。
 /// @return ok 或明确 JointTrackingStatus。
 JointTrackingStatus JointTrackingController::update(
     const RobotState& state,
@@ -345,29 +352,29 @@ JointTrackingStatus JointTrackingController::update(
     diag.emergency_stop_latched = emergency_stop_latched_;
     diag.reference_loss_latched = reference_loss_latched_;
     diag.consecutive_reference_loss_cycles = consecutive_reference_loss_cycles_;
+    diag.observation_loss_latched = observation_loss_latched_;
+    diag.consecutive_observation_loss_cycles = consecutive_observation_loss_cycles_;
     diag.hold_target_latched = has_held_target_;
     diag.action_written = false;
-    if (!valid_tracking_robot_config(config) ||
-        !valid_tracking_parameters(tracking)) {
-        diagnostics_ = diag;
-        return JointTrackingStatus::invalid_config;
-    }
     if (tracking.emergency_stop_requested) {
         emergency_stop_latched_ = true;
     }
-    // 急停具有独立于正常观测有效性的路径：即使观测已过期/无效、没有可用当前姿态，
-    // 也用已锁存保持目标、上一有效指令或默认站姿下发腿保持 + 四轮0，绝不保留轮速运动目标。
+    // 急停先于普通跟踪参数/机器人配置校验和观测valid/age处理；即使参数非法或观测失效，
+    // 也用可信机器人默认布局、已锁存目标/上一有效指令/默认站姿三选一下发腿保持+四轮0。
     if (emergency_stop_latched_) {
+        const RobotConfig emergency_robot = valid_tracking_robot_config(config)
+            ? config
+            : make_wheelleg_12dof_config();
         const bool state_usable = finite_tracking_state(state) &&
-            state.age_s <= config.observation_timeout_s + 1e-12;
+            state.age_s <= emergency_robot.observation_timeout_s + 1e-12;
         if (!has_held_target_) {
             if (state_usable) {
-                latch_hold_target(state, config);
+                latch_hold_target(state, emergency_robot);
             } else {
-                latch_fallback_hold_target(config);
+                latch_fallback_hold_target(emergency_robot);
             }
         }
-        write_hold_command(state, config, action);
+        write_hold_command(state, emergency_robot, action);
         diag.emergency_stop_latched = true;
         diag.hold_target_latched = has_held_target_;
         diag.action_written = true;
@@ -375,16 +382,41 @@ JointTrackingStatus JointTrackingController::update(
         diagnostics_ = diag;
         return JointTrackingStatus::emergency_stop;
     }
+    if (!valid_tracking_robot_config(config) ||
+        !valid_tracking_parameters(tracking)) {
+        diagnostics_ = diag;
+        return JointTrackingStatus::invalid_config;
+    }
     if (!finite_tracking_state(state)) {
         diag.last_status = JointTrackingStatus::invalid_state;
         diagnostics_ = diag;
         return JointTrackingStatus::invalid_state;
     }
-    if (state.age_s > config.observation_timeout_s + 1e-12) {
-        diag.last_status = JointTrackingStatus::stale_observation;
-        diagnostics_ = diag;
-        return JointTrackingStatus::stale_observation;
+    if (observation_loss_latched_) {
+        return hold_and_return(
+            diag, state, config, action,
+            JointTrackingStatus::persistent_observation_loss);
     }
+    if (state.age_s > config.observation_timeout_s + 1e-12) {
+        // 观测超时禁止继续下发运动目标：停车保护使用最后有效指令/已锁存目标，
+        // 绝不采用可能已经漂移的过期状态重新锁目标。连续丢失达到阈值后锁存故障。
+        ++consecutive_observation_loss_cycles_;
+        diag.consecutive_observation_loss_cycles = consecutive_observation_loss_cycles_;
+        if (!has_held_target_) {
+            latch_fallback_hold_target(config);
+        }
+        if (consecutive_observation_loss_cycles_ >= tracking.max_observation_loss_cycles) {
+            observation_loss_latched_ = true;
+            diag.observation_loss_latched = true;
+            return hold_and_return(
+                diag, state, config, action,
+                JointTrackingStatus::persistent_observation_loss);
+        }
+        return hold_and_return(
+            diag, state, config, action, JointTrackingStatus::stale_observation);
+    }
+    consecutive_observation_loss_cycles_ = 0U;
+    diag.consecutive_observation_loss_cycles = 0U;
     if (tracking_error_latched_) {
         return hold_and_return(
             diag, state, config, action,

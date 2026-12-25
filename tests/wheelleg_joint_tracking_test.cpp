@@ -219,7 +219,7 @@ void test_tracking_limit_faults_hold_action() {
           "invalid reference writes safe hold action");
 }
 
-/// @brief 验证状态/时效/配置错误不写动作，保护与急停锁存、reset 可恢复。
+/// @brief 验证无效状态/配置不改动作，观测超时写轮速0停车动作，保护与急停锁存、reset 可恢复。
 void test_tracking_state_persistence_and_protection() {
     const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
     RobotState state = make_state(robot);
@@ -237,8 +237,17 @@ void test_tracking_state_persistence_and_protection() {
     RobotState stale = state;
     stale.age_s = robot.observation_timeout_s + 0.01;
     check(controller.update(stale, reference, robot, tracking, action) ==
-              JointTrackingStatus::stale_observation && action.position_rad[0] == 77.0,
-          "stale state returns explicit status without modifying action");
+              JointTrackingStatus::stale_observation &&
+          controller.diagnostics().action_written &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 1U &&
+          action.position_rad[0] == robot.default_joint_positions_rad[0] &&
+          action.velocity_rad_s[8] == 0.0 &&
+          action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 &&
+          action.velocity_rad_s[11] == 0.0,
+          "stale state explicitly writes trusted hold + zero wheel speeds");
+    controller.reset();
+    action.position_rad[0] = 77.0;
     JointTrackingConfig bad_config = tracking;
     bad_config.max_command_rate_rad_s = 0.0;
     check(controller.update(state, reference, robot, bad_config, action) ==
@@ -395,9 +404,9 @@ void test_joint_tracking_c_abi() {
         observation.joint_positions_rad[i] = state.joint_positions_rad[i];
     }
     WheelLegJointTrackingConfig config{};
-    check(wheelleg_joint_tracking_abi_version() == 2U &&
+    check(wheelleg_joint_tracking_abi_version() == 3U &&
           wheelleg_joint_tracking_default_config(&config) == 0,
-          "tracking C ABI version 2 and default config");
+          "tracking C ABI version 3 and default config");
     check(config.max_joint_speed_rad_s == 12.0 &&
           config.max_wheel_speed_rad_s == 13.0 &&
           config.max_command_rate_rad_s == 3.0 &&
@@ -405,6 +414,7 @@ void test_joint_tracking_c_abi() {
           config.max_tracking_velocity_error_rad_s == 20.0 &&
           config.max_tracking_error_cycles == 10U &&
           config.max_reference_loss_cycles == 5U &&
+          config.max_observation_loss_cycles == 5U &&
           config.emergency_stop_requested == 0U,
           "tracking C ABI defaults match C++");
     WheelLegJointTrackingReference reference{};
@@ -490,6 +500,30 @@ void test_joint_tracking_c_abi() {
           diagnostics.emergency_stop_latched == 1U &&
           action.velocity_rad_s[8] == 0.0,
           "emergency request takes priority over invalid reference and explicitly writes stop hold");
+    wheelleg_joint_tracking_reset(handle);
+    // 非法普通跟踪参数不能吞掉同周期合法急停：使用独立可信机器人配置生成停车动作。
+    WheelLegJointTrackingConfig invalid_with_emergency = config;
+    invalid_with_emergency.max_command_rate_rad_s = 0.0;
+    invalid_with_emergency.emergency_stop_requested = 1U;
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &reference,
+              &invalid_with_emergency, &action, &diagnostics) ==
+              WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.emergency_stop_latched == 1U &&
+          action.velocity_rad_s[8] == 0.0 &&
+          action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 &&
+          action.velocity_rad_s[11] == 0.0,
+          "invalid tracking config plus emergency still latches and writes zero-wheel stop");
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &reference, &config,
+              &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.emergency_stop_latched == 1U,
+          "emergency survives next cycle with normal config until explicit reset");
     wheelleg_joint_tracking_reset(handle);
     wheelleg_joint_tracking_destroy(handle);
 }
@@ -646,6 +680,89 @@ void test_hold_latch_emergency_stale_reference_and_rate() {
           "command rate 13 rad/s rejected when v_command=15 but v_tracking=12/v_joint=12");
 }
 
+/// @brief 验证行驶中仅观测超时也自动轮速0、短时可恢复、持续丢失锁存至reset。
+void test_observation_loss_moving_stop_latch_and_recovery() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const RobotState base = make_state(robot);
+    const JointTrackingConfig tracking{};
+    JointReference wheel_reference = default_reference(robot);
+    for (std::size_t i = 8U; i < 12U; ++i) {
+        wheel_reference.velocity_rad_s[i] = 3.0;
+    }
+    RobotAction action{};
+    JointTrackingController controller{};
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::ok &&
+          action.velocity_rad_s[8] == 3.0 &&
+          action.velocity_rad_s[9] == 3.0 &&
+          action.velocity_rad_s[10] == 3.0 &&
+          action.velocity_rad_s[11] == 3.0,
+          "moving precondition: all wheel velocity targets 3 rad/s");
+    RobotState stale = base;
+    stale.age_s = robot.observation_timeout_s + 0.05;
+    check(controller.update(stale, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::stale_observation &&
+          controller.diagnostics().action_written &&
+          !controller.diagnostics().observation_loss_latched &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 1U &&
+          action.velocity_rad_s[8] == 0.0 &&
+          action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 &&
+          action.velocity_rad_s[11] == 0.0,
+          "observation timeout alone writes zero wheel stop and trusted leg hold");
+    const double first_hold = action.position_rad[0];
+    RobotState stale_drift = stale;
+    for (std::size_t i = 0; i < 8U; ++i) {
+        stale_drift.joint_positions_rad[i] += 0.04;
+    }
+    check(controller.update(
+              stale_drift, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::stale_observation &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 2U &&
+          action.position_rad[0] == first_hold &&
+          action.velocity_rad_s[8] == 0.0,
+          "repeated stale uses latched hold target, never re-locks drifted stale state");
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::ok &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 0U &&
+          !controller.diagnostics().hold_target_latched &&
+          action.velocity_rad_s[8] == 3.0,
+          "fresh valid observation before threshold clears counter and re-enables normal control");
+    for (uint32_t cycle = 1U; cycle <= tracking.max_observation_loss_cycles; ++cycle) {
+        const JointTrackingStatus expected = cycle < tracking.max_observation_loss_cycles
+            ? JointTrackingStatus::stale_observation
+            : JointTrackingStatus::persistent_observation_loss;
+        check(controller.update(
+                  stale, wheel_reference, robot, tracking, action) == expected &&
+              controller.diagnostics().action_written &&
+              action.velocity_rad_s[8] == 0.0 &&
+              action.velocity_rad_s[11] == 0.0,
+              "observation loss transitions from stale timeout to persistent fault latch at threshold");
+    }
+    check(controller.diagnostics().observation_loss_latched &&
+          controller.diagnostics().consecutive_observation_loss_cycles ==
+              tracking.max_observation_loss_cycles,
+          "persistent observation loss latch diagnostic set at threshold");
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::persistent_observation_loss &&
+          controller.diagnostics().observation_loss_latched &&
+          controller.diagnostics().action_written &&
+          action.velocity_rad_s[8] == 0.0 &&
+          action.velocity_rad_s[9] == 0.0,
+          "persistent observation-loss fault keeps wheel stop latched even after fresh observation");
+    controller.reset();
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::ok &&
+          !controller.diagnostics().observation_loss_latched &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 0U &&
+          action.velocity_rad_s[8] == 3.0,
+          "explicit reset clears observation-loss fault and re-enables normal control");
+}
+
 /// @brief 统计跟踪update的全局new次数，确认核心实时路径零动态分配。
 void test_tracking_zero_allocation() {
     const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
@@ -706,6 +823,7 @@ int main() {
     test_trajectory_step_reference_and_ik_failure();
     test_joint_tracking_c_abi();
     test_hold_latch_emergency_stale_reference_and_rate();
+    test_observation_loss_moving_stop_latch_and_recovery();
     test_tracking_zero_allocation();
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d joint tracking assertions\n", failures);

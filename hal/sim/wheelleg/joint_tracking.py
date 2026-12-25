@@ -39,6 +39,7 @@ JOINT_TRACKING_STATUS_NAMES = {
     12: "numeric_error",
     13: "invalid_argument",
     14: "persistent_reference_loss",
+    15: "persistent_observation_loss",
 }
 
 DEFAULT_ACTIVE_LEG_POSITION_RAD = tuple(
@@ -60,6 +61,7 @@ class _CJointTrackingConfig(ctypes.Structure):
         ("max_tracking_velocity_error_rad_s", ctypes.c_double),
         ("max_tracking_error_cycles", ctypes.c_uint32),
         ("max_reference_loss_cycles", ctypes.c_uint32),
+        ("max_observation_loss_cycles", ctypes.c_uint32),
         ("emergency_stop_requested", ctypes.c_uint32),
     ]
 
@@ -92,6 +94,8 @@ class _CJointTrackingDiagnostics(ctypes.Structure):
         ("reference_loss_latched", ctypes.c_uint32),
         ("consecutive_reference_loss_cycles", ctypes.c_uint32),
         ("hold_target_latched", ctypes.c_uint32),
+        ("observation_loss_latched", ctypes.c_uint32),
+        ("consecutive_observation_loss_cycles", ctypes.c_uint32),
     ]
 
 
@@ -163,8 +167,8 @@ class JointTrackingAdapter:
             ctypes.POINTER(_CJointTrackingDiagnostics),
         ]
         library.wheelleg_joint_tracking_update_observation.restype = ctypes.c_int
-        if int(library.wheelleg_joint_tracking_abi_version()) != 2:
-            raise JointTrackingLibraryError("关节跟踪 C ABI 版本不匹配，期望 2")
+        if int(library.wheelleg_joint_tracking_abi_version()) != 3:
+            raise JointTrackingLibraryError("关节跟踪 C ABI 版本不匹配，期望 3")
         self.library_path = path
         self._lib = library
         self._handle = library.wheelleg_joint_tracking_create()
@@ -212,7 +216,7 @@ class JointTrackingAdapter:
             overrides: 允许 max_joint_speed_rad_s、max_wheel_speed_rad_s、
                 max_command_rate_rad_s、max_tracking_position_error_rad、
                 max_tracking_velocity_error_rad_s、max_tracking_error_cycles、
-                max_reference_loss_cycles、
+                max_reference_loss_cycles、max_observation_loss_cycles、
                 emergency_stop_requested。
         返回：
             已校验的 ctypes 跟踪配置。
@@ -231,6 +235,7 @@ class JointTrackingAdapter:
             "max_command_rate_rad_s", "max_tracking_position_error_rad",
             "max_tracking_velocity_error_rad_s", "max_tracking_error_cycles",
             "max_reference_loss_cycles",
+            "max_observation_loss_cycles",
             "emergency_stop_requested",
         }
         unknown = set(overrides) - allowed
@@ -245,7 +250,10 @@ class JointTrackingAdapter:
                 else:
                     raise ValueError("emergency_stop_requested must be bool or 0/1")
                 config.emergency_stop_requested = flag
-            elif key in ("max_tracking_error_cycles", "max_reference_loss_cycles"):
+            elif key in (
+                "max_tracking_error_cycles", "max_reference_loss_cycles",
+                "max_observation_loss_cycles",
+            ):
                 if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                     raise ValueError(f"{key} must be an integer >= 1")
                 if value > 0xFFFFFFFF:
@@ -421,6 +429,12 @@ class JointTrackingAdapter:
             "action_written": bool(diagnostic.action_written),
             "consecutive_reference_loss_cycles": int(
                 diagnostic.consecutive_reference_loss_cycles
+            ),
+            "observation_loss_latched": bool(
+                diagnostic.observation_loss_latched
+            ),
+            "consecutive_observation_loss_cycles": int(
+                diagnostic.consecutive_observation_loss_cycles
             ),
             "max_position_error_rad": float(diagnostic.max_position_error_rad),
             "max_velocity_error_rad_s": float(diagnostic.max_velocity_error_rad_s),

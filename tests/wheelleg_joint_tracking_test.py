@@ -60,7 +60,7 @@ def _artifact_hashes(directory: Path, names: tuple[str, ...]) -> dict[str, str]:
 
 
 def test_joint_tracking_adapter_statuses() -> None:
-    """验证Python跟踪适配正常成功、急停保持、参考失效、观测超时与reset。"""
+    """验证Python跟踪适配成功、急停、参考失效、观测超时自动停车/锁存/恢复与reset。"""
     # 使用轻量编码器等价观测，不在父进程加载约0.9GB的MuJoCo模型；
     # 真实模型只在三个隔离子进程中各自加载一次。
     leg_positions = np.zeros(12, dtype=np.float64)
@@ -121,17 +121,19 @@ def test_joint_tracking_adapter_statuses() -> None:
     check(recovered["status"] == 0 and not recovered["diagnostics"]["emergency_stop_latched"],
           "reset clears emergency latch")
 
-    # 观测超时应返回明确状态且不覆盖上一动作。
-    previous_action = recovered["action"]
+    # 观测超时也必须显式写安全动作：轮速0、腿使用上一次有效指令锁存保持。
     stale = tracker.update(
         observation, reference, now_s=observation.time_s + 0.2
     )
     check(stale["status"] == 3 and stale["status_name"] == "stale_observation" and
-          not stale["action_written"] and
-          np.array_equal(stale["action"]["position_rad"],
-                         previous_action["position_rad"]) and
+          stale["action_written"] and
+          stale["diagnostics"]["action_written"] and
+          stale["diagnostics"]["consecutive_observation_loss_cycles"] == 1 and
+          not stale["diagnostics"]["observation_loss_latched"] and
+          np.allclose(stale["action"]["position_rad"][:8], positions[:8]) and
+          np.allclose(stale["action"]["velocity_rad_s"][8:12], 0.0) and
           stale["diagnostics"]["last_status"] == 3,
-          "stale observation rejected without modifying last action")
+          "stale observation writes trusted hold and explicitly zeroes all wheel targets")
 
     # 上游参考标记无效：返回 reference_unavailable 并写当前位置保持动作。
     invalid_reference = tracker.make_reference(
@@ -205,10 +207,52 @@ def test_joint_tracking_adapter_statuses() -> None:
           np.allclose(stale_emergency["action"]["velocity_rad_s"][8:12], 0.0) and
           np.allclose(stale_emergency["action"]["position_rad"][:8], positions[:8]),
           "emergency with stale observation bypasses stale and overwrites wheel target with zero")
+    # 观测持续超时即使无急停也自动停车，达到阈值升级故障锁存；reset后可恢复。
+    tracker.reset()
+    tracker.update(observation, wheel_reference, now_s=observation.time_s)
+    for cycle in range(1, 6):
+        observation_timeout = tracker.update(
+            observation, wheel_reference, now_s=observation.time_s + 0.2
+        )
+        if cycle < 5:
+            check(observation_timeout["status"] == 3 and
+                  observation_timeout["action_written"] and
+                  observation_timeout["diagnostics"][
+                      "consecutive_observation_loss_cycles"
+                  ] == cycle and
+                  not observation_timeout["diagnostics"]["observation_loss_latched"] and
+                  np.allclose(observation_timeout["action"]["velocity_rad_s"][8:12], 0.0),
+                  "short observation loss writes wheel stop and counts without latching")
+        else:
+            check(observation_timeout["status"] == 15 and
+                  observation_timeout["status_name"] == "persistent_observation_loss" and
+                  observation_timeout["action_written"] and
+                  observation_timeout["diagnostics"]["observation_loss_latched"] and
+                  np.allclose(observation_timeout["action"]["velocity_rad_s"][8:12], 0.0),
+                  "persistent observation loss latches independent wheel-stop fault")
+    fresh_after_latch = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s
+    )
+    check(fresh_after_latch["status"] == 15 and
+          fresh_after_latch["action_written"] and
+          fresh_after_latch["diagnostics"]["observation_loss_latched"] and
+          np.allclose(fresh_after_latch["action"]["velocity_rad_s"][8:12], 0.0),
+          "persistent observation-loss fault stays latched without explicit reset")
+    tracker.reset()
+    obs_recovered = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s
+    )
+    check(obs_recovered["status"] == 0 and
+          obs_recovered["action_written"] and
+          not obs_recovered["diagnostics"]["observation_loss_latched"] and
+          obs_recovered["diagnostics"]["consecutive_observation_loss_cycles"] == 0 and
+          np.allclose(obs_recovered["action"]["velocity_rad_s"][8:12], 3.0),
+          "reset after observation-loss fault re-enables normal wheel target")
     for bad_config in (
         {"max_command_rate_rad_s": float("nan")},
         {"max_tracking_error_cycles": 2.9},
         {"max_reference_loss_cycles": 0},
+        {"max_observation_loss_cycles": 0},
         {"emergency_stop_requested": 2},
     ):
         try:
@@ -219,7 +263,7 @@ def test_joint_tracking_adapter_statuses() -> None:
             raise AssertionError(f"invalid tracking config accepted: {bad_config}")
     print(
         "PASS Python tracking adapter / ok + emergency hold/latch/reset + "
-        "stale keeps action + reference_unavailable hold + strict config"
+        "stale writes wheel-stop hold + observation loss latch/recovery + strict config"
     )
     tracker.close()
 
@@ -312,9 +356,10 @@ def test_three_dynamics_experiments() -> None:
     check(report["protection_order"] == [
         "emergency_hold", "persistent_ik_failure_hold",
         "short_reference_loss_recovery", "observation_timeout_hold",
+        "moving_observation_timeout", "observation_timeout_recovery",
         "emergency_with_stale_observation",
     ] and all(item["passed"] for item in protection.values()),
-          "all five 2-5 s dynamics protection scenarios pass")
+          "all seven 2-5 s dynamics protection scenarios pass")
     emergency_hold = protection["emergency_hold"]
     check(emergency_hold["hold_status_counts"] == {"emergency_stop": 151} and
           emergency_hold["action_written_hold_samples"] == 151 and
@@ -338,10 +383,38 @@ def test_three_dynamics_experiments() -> None:
           short["height_drop_during_hold_mm"] < 1.0,
           "short reference loss is recoverable and distinguished from persistent loss")
     timeout = protection["observation_timeout_hold"]
-    check(timeout["hold_status_counts"] == {"stale_observation": 101} and
-          timeout["action_not_written_hold_samples"] == 101 and
+    check(timeout["hold_status_counts"] == {
+              "persistent_observation_loss": 97, "stale_observation": 4
+          } and
+          timeout["action_written_hold_samples"] == 101 and
+          timeout["observation_loss_latched_at_end"] and
           timeout["height_drop_during_hold_mm"] < 1.0,
-          "observation timeout returns stale/no action and previous safe command holds height")
+          "observation timeout writes wheel stop, latches persistent fault at threshold, stable height")
+    moving_timeout = protection["moving_observation_timeout"]
+    check(moving_timeout["passed"] and
+          moving_timeout["hold_status_counts"] == {
+              "persistent_observation_loss": 147, "stale_observation": 4
+          } and
+          moving_timeout["action_written_hold_samples"] == 151 and
+          moving_timeout["observation_loss_latched_at_end"] and
+          abs(moving_timeout[
+              "max_abs_wheel_target_before_trigger_rad_s"
+          ] - 3.0) < 1e-12 and
+          moving_timeout["first_hold_wheel_target_rad_s"] == 0.0 and
+          abs(moving_timeout["fl_wheel_velocity_at_end_rad_s"]) < 0.05 and
+          abs(moving_timeout["forward_displacement_during_hold_mm"]) < 20.0 and
+          moving_timeout["height_drop_during_hold_mm"] < 10.0,
+          "moving observation timeout without emergency stops FL wheel ~0 and limits 3s displacement to ~2mm (old 868.96mm)")
+    observation_recovery = protection["observation_timeout_recovery"]
+    check(observation_recovery["passed"] and
+          observation_recovery["hold_status_counts"].get("stale_observation", 0) == 2 and
+          observation_recovery["hold_status_counts"].get("ok", 0) == 74 and
+          observation_recovery["action_written_hold_samples"] == 76 and
+          not observation_recovery["observation_loss_latched_at_end"] and
+          abs(observation_recovery["first_hold_wheel_target_rad_s"]) < 1e-12 and
+          observation_recovery["fl_wheel_velocity_at_end_rad_s"] > 2.0 and
+          observation_recovery["forward_displacement_during_hold_mm"] > 300.0,
+          "fresh observation after short timeout validates state, clears loss counter, re-enables wheel drive")
     stale_emergency = protection["emergency_with_stale_observation"]
     check(stale_emergency["hold_status_counts"] == {"emergency_stop": 101} and
           stale_emergency["action_written_hold_samples"] == 101 and
@@ -437,16 +510,19 @@ def test_three_dynamics_experiments() -> None:
     with protection_path.open(encoding="utf-8", newline="") as stream:
         protection_rows = list(csv.DictReader(stream))
     protection_counts = Counter(row["experiment"] for row in protection_rows)
-    check(len(protection_rows) == 830 and protection_counts == {
+    check(len(protection_rows) == 1157 and protection_counts == {
         "emergency_hold": 201, "persistent_ik_failure_hold": 201,
         "short_reference_loss_recovery": 126, "observation_timeout_hold": 151,
+        "moving_observation_timeout": 201, "observation_timeout_recovery": 126,
         "emergency_with_stale_observation": 151,
-    }, "protection CSV holds 830 per-cycle rows for five scenarios")
+    }, "protection CSV holds 1157 per-cycle rows for seven scenarios")
     protection_columns = set(protection_rows[0].keys())
     check({"time_s", "base_height", "tracking_status", "action_written",
            "hold_target_latched", "max_position_error_rad"}.issubset(protection_columns) and
           all(f"actual_joint_position_{i}" in protection_columns for i in range(8)) and
-          all(f"joint_torque_{i}" in protection_columns for i in range(8)),
+          all(f"joint_torque_{i}" in protection_columns for i in range(8)) and
+          {"base_position_x_m", "observation_loss_latched",
+           "consecutive_observation_loss_cycles"}.issubset(protection_columns),
           "protection CSV records height, joint changes, torques, action write flag/status")
 
     # 相同初始条件重复运行：全部实验产物逐字节一致。
@@ -469,10 +545,14 @@ def test_three_dynamics_experiments() -> None:
         "PASS dynamics protection / emergency height 404.901mm@1s,404.056mm@2s; "
         "persistent IK height drop "
         f"{persistent['height_drop_during_hold_mm']:.3f}mm and latched; "
-        "short loss recovers; stale+emergency wheel target 3→0 rad/s"
+        "short loss recovers; stale+emergency wheel target 3→0 rad/s; "
+        "moving timeout without emergency FL wheel "
+        f"{moving_timeout['fl_wheel_velocity_at_end_rad_s']:.6f} rad/s / "
+        f"displacement {moving_timeout['forward_displacement_during_hold_mm']:.3f}mm / "
+        "short observation timeout resumes"
     )
     print(
-        "PASS research data / 603-row CSV + 830-row protection CSV + report + 4 SVGs / "
+        "PASS research data / 603-row CSV + 1157-row protection CSV + report + 4 SVGs / "
         "finite fields + provenance separated / repeated run byte-identical"
     )
 

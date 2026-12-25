@@ -87,7 +87,23 @@ PROTECTION_SCENARIOS = (
         "trigger_s": 1.0,
         "recovery_s": None,
         "pre_wheel_speed_rad_s": 0.0,
-        "description": "normal stance 1 s, then stale observation 2 s without emergency",
+        "description": "normal stance 1 s, then persistent stale observation 2 s without emergency -> automatic stop/fault protection",
+    },
+    {
+        "name": "moving_observation_timeout",
+        "duration_s": 4.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 3.0,
+        "description": "drive at 3 rad/s for 1 s, then stale observation 3 s without emergency -> wheel stop protection",
+    },
+    {
+        "name": "observation_timeout_recovery",
+        "duration_s": 2.5,
+        "trigger_s": 1.0,
+        "recovery_s": 1.04,
+        "pre_wheel_speed_rad_s": 3.0,
+        "description": "drive at 3 rad/s, stale observation for 2 cycles, then fresh valid observation recovery",
     },
     {
         "name": "emergency_with_stale_observation",
@@ -267,9 +283,15 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
             )
             now_s = float(observation.time_s)
             stale_injected = False
-            if (
-                name in ("observation_timeout_hold", "emergency_with_stale_observation")
-                and time_s >= trigger_s - 1e-9
+            if name in (
+                "observation_timeout_hold", "moving_observation_timeout",
+                "emergency_with_stale_observation",
+            ) and time_s >= trigger_s - 1e-9:
+                now_s += 0.10 + 0.05
+                stale_injected = True
+            elif (
+                name == "observation_timeout_recovery"
+                and trigger_s - 1e-9 <= time_s < float(recovery_s) - 1e-9
             ):
                 now_s += 0.10 + 0.05
                 stale_injected = True
@@ -307,6 +329,8 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
                 "action_written": int(bool(result["action_written"])),
                 "reference_valid": int(reference_valid),
                 "stale_injected": int(stale_injected),
+                "base_position_x_m": float(observation.base_position_m[0]),
+                "base_position_y_m": float(observation.base_position_m[1]),
                 "base_height": float(observation.base_position_m[2]),
                 "base_tilt_rad": _tilt_rad(observation),
                 "roll": float(observation.roll_rad),
@@ -331,6 +355,12 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
                 ),
                 "hold_target_latched": int(diagnostics["hold_target_latched"]),
                 "reference_loss_latched": int(diagnostics["reference_loss_latched"]),
+                "observation_loss_latched": int(
+                    diagnostics["observation_loss_latched"]
+                ),
+                "consecutive_observation_loss_cycles": int(
+                    diagnostics["consecutive_observation_loss_cycles"]
+                ),
                 "tracking_error_latched": int(diagnostics["tracking_error_latched"]),
                 "emergency_stop_latched": int(
                     diagnostics["emergency_stop_latched"]
@@ -446,8 +476,24 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
             not any(row["reference_loss_latched"] for row in scenario_rows)
         ),
         "observation_timeout_hold": (
-            status_counts.get("stale_observation", 0) == len(hold_rows) and
-            all(row["action_written"] == 0 for row in hold_rows)
+            status_counts.get("stale_observation", 0) >= 1 and
+            last_status == "persistent_observation_loss" and
+            bool(hold_rows[-1]["observation_loss_latched"]) and
+            all(row["action_written"] == 1 for row in hold_rows)
+        ),
+        "moving_observation_timeout": (
+            status_counts.get("stale_observation", 0) >= 1 and
+            last_status == "persistent_observation_loss" and
+            bool(hold_rows[-1]["observation_loss_latched"]) and
+            all(row["action_written"] == 1 for row in hold_rows) and
+            first_target_wheel_speed == 0.0 and
+            abs(pre_target_wheel_speed - 3.0) < 1e-12
+        ),
+        "observation_timeout_recovery": (
+            status_counts.get("stale_observation", 0) >= 1 and
+            status_counts.get("ok", 0) >= 1 and
+            not any(row["observation_loss_latched"] for row in scenario_rows) and
+            all(row["action_written"] == 1 for row in hold_rows)
         ),
         "emergency_with_stale_observation": (
             first_status == "emergency_stop" and
@@ -483,6 +529,9 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         ),
         "hold_target_latched_ever": any(row["hold_target_latched"] for row in hold_rows),
         "reference_loss_latched_at_end": bool(hold_rows[-1]["reference_loss_latched"]),
+        "observation_loss_latched_at_end": bool(
+            hold_rows[-1]["observation_loss_latched"]
+        ),
         "tracking_error_latched_at_end": bool(hold_rows[-1]["tracking_error_latched"]),
         "emergency_stop_latched_at_end": bool(
             hold_rows[-1]["emergency_stop_latched"]
@@ -501,6 +550,13 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         "max_base_tilt_deg_during_hold": max_tilt_deg,
         "max_abs_wheel_target_before_trigger_rad_s": pre_target_wheel_speed,
         "first_hold_wheel_target_rad_s": first_target_wheel_speed,
+        "forward_displacement_during_hold_mm": (
+            float(hold_rows[-1]["base_position_x_m"]) -
+            float(trigger_row["base_position_x_m"])
+        ) * 1000.0,
+        "fl_wheel_velocity_at_end_rad_s": float(
+            hold_rows[-1]["wheel_velocity_0"]
+        ),
         "status_behavior_ok": bool(status_ok),
         "passed": bool(passed),
     }
