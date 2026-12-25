@@ -232,8 +232,14 @@ void test_tracking_state_persistence_and_protection() {
     RobotState invalid = state;
     invalid.valid = false;
     check(controller.update(invalid, reference, robot, tracking, action) ==
-              JointTrackingStatus::invalid_state && action.position_rad[0] == 77.0,
-          "invalid state returns nonzero without modifying action");
+              JointTrackingStatus::invalid_state &&
+          controller.diagnostics().action_written &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 1U &&
+          action.position_rad[0] == robot.default_joint_positions_rad[0] &&
+          action.velocity_rad_s[8] == 0.0,
+          "invalid state enters observation fault, writes trusted hold and zero wheels");
+    controller.reset();
+    action.position_rad[0] = 77.0;
     RobotState stale = state;
     stale.age_s = robot.observation_timeout_s + 0.01;
     check(controller.update(stale, reference, robot, tracking, action) ==
@@ -447,17 +453,20 @@ void test_joint_tracking_c_abi() {
     check(wheelleg_joint_tracking_update_observation(
               handle, &bad_observation, 0.0, &reference, &config,
               &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
-          action.position_rad[0] == 55.0 &&
           diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_STATE &&
-          diagnostics.action_written == 0U,
-          "C ABI observation.valid raw must be 0/1, action unchanged, diagnostic consistent");
+          diagnostics.action_written == 1U &&
+          diagnostics.consecutive_observation_loss_cycles == 1U &&
+          action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 && action.velocity_rad_s[11] == 0.0,
+          "C ABI raw invalid observation enters stop protection, zero wheels and diagnostic consistent");
+    const double stopped_position = action.position_rad[0];
     WheelLegJointTrackingReference bad_reference = reference;
     bad_reference.valid = 2U;
     check(wheelleg_joint_tracking_update_observation(
               handle, &observation, 0.0, &bad_reference, &config,
               &action, &diagnostics) ==
               WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
-          action.position_rad[0] == 55.0 &&
+          action.position_rad[0] == stopped_position &&
           diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE &&
           diagnostics.action_written == 0U,
           "C ABI reference.valid raw must be 0/1, action unchanged, diagnostic consistent");
@@ -470,6 +479,21 @@ void test_joint_tracking_c_abi() {
     check(diagnostics.last_status == WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG &&
           diagnostics.action_written == 0U,
           "invalid config raw diagnostic has explicit action_written=false");
+    // 独立急停C ABI：不传普通配置，只锁存急停。
+    check(wheelleg_joint_tracking_request_emergency_stop(nullptr) ==
+              WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT &&
+          wheelleg_joint_tracking_request_emergency_stop(handle) ==
+              WHEEL_LEG_JOINT_TRACKING_OK,
+          "independent C ABI emergency request accepts handle and rejects NULL");
+    action.velocity_rad_s[8] = 3.0;
+    check(wheelleg_joint_tracking_update_observation(
+              handle, &observation, 0.0, &reference, &config,
+              &action, &diagnostics) == WHEEL_LEG_JOINT_TRACKING_EMERGENCY_STOP &&
+          diagnostics.action_written == 1U &&
+          diagnostics.emergency_stop_latched == 1U &&
+          action.velocity_rad_s[8] == 0.0,
+          "independent emergency request latches and next update writes wheel stop");
+    wheelleg_joint_tracking_reset(handle);
 
     // 急停请求：输出安全保持；reset 后恢复。
     WheelLegJointTrackingConfig emergency = config;
@@ -759,8 +783,101 @@ void test_observation_loss_moving_stop_latch_and_recovery() {
               JointTrackingStatus::ok &&
           !controller.diagnostics().observation_loss_latched &&
           controller.diagnostics().consecutive_observation_loss_cycles == 0U &&
+          !controller.rearm_required() &&
+          action.velocity_rad_s[8] == 0.0 &&
+          controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::ok &&
           action.velocity_rad_s[8] == 3.0,
-          "explicit reset clears observation-loss fault and re-enables normal control");
+          "explicit reset completes same-pose rearm, keeps this cycle wheels0 then re-enables drive");
+}
+
+/// @brief 验证NaN无效观测同样自动停车，以及reset后限速平滑重使能而非永久command_rate_exceeded。
+void test_invalid_state_nan_and_smooth_rearm() {
+    const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
+    const RobotState base = make_state(robot);
+    const JointTrackingConfig tracking{};
+    JointReference wheel_reference = default_reference(robot);
+    for (std::size_t i = 8U; i < 12U; ++i) {
+        wheel_reference.velocity_rad_s[i] = 3.0;
+    }
+    RobotAction action{};
+    JointTrackingController controller{};
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::ok &&
+          action.velocity_rad_s[8] == 3.0,
+          "precondition drive target 3 rad/s before NaN sensor injection");
+    RobotState nan_state = base;
+    nan_state.joint_positions_rad[1] =
+        std::numeric_limits<double>::quiet_NaN();
+    check(controller.update(nan_state, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::invalid_state &&
+          controller.diagnostics().action_written &&
+          controller.diagnostics().consecutive_observation_loss_cycles == 1U &&
+          action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[9] == 0.0 &&
+          action.velocity_rad_s[10] == 0.0 && action.velocity_rad_s[11] == 0.0 &&
+          action.position_rad[0] == base.joint_positions_rad[0],
+          "NaN leg encoder invalid_state writes trusted hold/zero wheel stop");
+    for (uint32_t cycle = 2U; cycle <= tracking.max_observation_loss_cycles; ++cycle) {
+        const JointTrackingStatus expected = cycle < tracking.max_observation_loss_cycles
+            ? JointTrackingStatus::invalid_state
+            : JointTrackingStatus::persistent_observation_loss;
+        check(controller.update(
+                  nan_state, wheel_reference, robot, tracking, action) == expected &&
+              controller.diagnostics().action_written &&
+              action.velocity_rad_s[8] == 0.0 && action.velocity_rad_s[11] == 0.0,
+              "continuous NaN invalid observations escalate to persistent observation fault");
+    }
+    check(controller.diagnostics().observation_loss_latched &&
+          controller.diagnostics().consecutive_observation_loss_cycles ==
+              tracking.max_observation_loss_cycles,
+          "NaN invalid-state sequence shares observation-loss latch and count");
+    check(controller.update(
+              base, wheel_reference, robot, tracking, action) ==
+              JointTrackingStatus::persistent_observation_loss &&
+          action.velocity_rad_s[8] == 0.0,
+          "observation fault stays latched after fresh good observation until reset");
+
+    controller.reset();
+    check(controller.rearm_required(),
+          "fault reset requires smooth rearm rather than immediately accepting motion");
+    RobotState sagged = base;
+    for (std::size_t i = 0; i < 8U; ++i) {
+        sagged.joint_positions_rad[i] += 0.12;
+    }
+    RobotAction rearm_action{};
+    JointTrackingStatus rearm_status = JointTrackingStatus::invalid_state;
+    int rearm_cycles = 0;
+    for (int step = 0; step < 20; ++step) {
+        rearm_status = controller.update(
+            sagged, wheel_reference, robot, tracking, rearm_action);
+        if (rearm_status == JointTrackingStatus::ok) {
+            break;
+        }
+        check(rearm_status == JointTrackingStatus::rearm_in_progress &&
+              controller.rearm_required() &&
+              controller.diagnostics().action_written &&
+              rearm_action.velocity_rad_s[8] == 0.0 &&
+              rearm_action.position_rad[0] > base.joint_positions_rad[0] &&
+              rearm_action.position_rad[0] <
+                  robot.default_joint_positions_rad[0] + 0.12 + 1e-9 &&
+              controller.diagnostics().max_command_rate_rad_s <=
+                  tracking.max_command_rate_rad_s + 1e-9,
+              "reset rearm emits smooth bounded command with wheels0 until target");
+        ++rearm_cycles;
+    }
+    check(rearm_status == JointTrackingStatus::ok &&
+          rearm_cycles >= 1 && !controller.rearm_required() &&
+          std::abs(rearm_action.position_rad[0] -
+                   robot.default_joint_positions_rad[0]) < 1e-12 &&
+          rearm_action.velocity_rad_s[8] == 0.0,
+          "rearm reaches requested stand target with allowed rate and only then enables");
+    check(controller.update(
+              sagged, wheel_reference, robot, tracking, rearm_action) ==
+              JointTrackingStatus::ok &&
+          rearm_action.velocity_rad_s[8] == 3.0,
+          "normal motion succeeds immediately after completed rearm");
 }
 
 /// @brief 统计跟踪update的全局new次数，确认核心实时路径零动态分配。
@@ -824,6 +941,7 @@ int main() {
     test_joint_tracking_c_abi();
     test_hold_latch_emergency_stale_reference_and_rate();
     test_observation_loss_moving_stop_latch_and_recovery();
+    test_invalid_state_nan_and_smooth_rearm();
     test_tracking_zero_allocation();
     if (failures != 0) {
         std::fprintf(stderr, "FAIL: %d joint tracking assertions\n", failures);

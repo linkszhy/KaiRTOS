@@ -10,6 +10,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -158,6 +159,13 @@ def test_joint_tracking_adapter_statuses() -> None:
     wheel_velocities[8:12] = 3.0
     wheel_reference = tracker.make_reference(positions, wheel_velocities)
     tracker.reset()
+    rearm_completed = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s
+    )
+    check(rearm_completed["status"] == 0 and
+          rearm_completed["action_written"] and
+          np.allclose(rearm_completed["action"]["velocity_rad_s"][8:12], 0.0),
+          "reset from fault completes same-pose rearm with wheels0 on completion cycle")
     wheel_result = tracker.update(
         observation, wheel_reference, now_s=observation.time_s
     )
@@ -207,6 +215,28 @@ def test_joint_tracking_adapter_statuses() -> None:
           np.allclose(stale_emergency["action"]["velocity_rad_s"][8:12], 0.0) and
           np.allclose(stale_emergency["action"]["position_rad"][:8], positions[:8]),
           "emergency with stale observation bypasses stale and overwrites wheel target with zero")
+    # 独立急停接口不依赖普通配置；非法普通参数与急停同周期也不再被Python阻断。
+    tracker.reset()
+    tracker.request_emergency_stop()
+    independent_emergency = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s,
+        config={"max_command_rate_rad_s": 0.0},
+    )
+    check(independent_emergency["status"] == 11 and
+          independent_emergency["action_written"] and
+          independent_emergency["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(independent_emergency["action"]["velocity_rad_s"][8:12], 0.0),
+          "Python request_emergency_stop latches independently of normal config")
+    tracker.reset()
+    python_invalid_emergency = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s,
+        config={"max_command_rate_rad_s": 0.0, "emergency_stop_requested": True},
+    )
+    check(python_invalid_emergency["status"] == 11 and
+          python_invalid_emergency["action_written"] and
+          python_invalid_emergency["diagnostics"]["emergency_stop_latched"] and
+          np.allclose(python_invalid_emergency["action"]["velocity_rad_s"][8:12], 0.0),
+          "Python invalid normal config + emergency does not raise or block stop action")
     # 观测持续超时即使无急停也自动停车，达到阈值升级故障锁存；reset后可恢复。
     tracker.reset()
     tracker.update(observation, wheel_reference, now_s=observation.time_s)
@@ -246,8 +276,14 @@ def test_joint_tracking_adapter_statuses() -> None:
           obs_recovered["action_written"] and
           not obs_recovered["diagnostics"]["observation_loss_latched"] and
           obs_recovered["diagnostics"]["consecutive_observation_loss_cycles"] == 0 and
-          np.allclose(obs_recovered["action"]["velocity_rad_s"][8:12], 3.0),
-          "reset after observation-loss fault re-enables normal wheel target")
+          np.allclose(obs_recovered["action"]["velocity_rad_s"][8:12], 0.0),
+          "reset after observation-loss fault completes same-pose rearm wheels0")
+    obs_resumed = tracker.update(
+        observation, wheel_reference, now_s=observation.time_s
+    )
+    check(obs_resumed["status"] == 0 and
+          np.allclose(obs_resumed["action"]["velocity_rad_s"][8:12], 3.0),
+          "normal wheel target re-enabled next cycle after rearm completion")
     for bad_config in (
         {"max_command_rate_rad_s": float("nan")},
         {"max_tracking_error_cycles": 2.9},
@@ -266,6 +302,127 @@ def test_joint_tracking_adapter_statuses() -> None:
         "stale writes wheel-stop hold + observation loss latch/recovery + strict config"
     )
     tracker.close()
+
+
+def test_invalid_state_rearm_and_frozen_clock() -> None:
+    """验证NaN观测自动停车、reset平滑重使能，以及省略now_s时的单调冻结检测。"""
+    active_positions = np.zeros(12, dtype=np.float64)
+    for active_index, reference_index in enumerate(
+        ACTIVE_16DOF_REFERENCE_INDICES[:8]
+    ):
+        active_positions[reference_index] = DEFAULT_ACTIVE_LEG_POSITION_RAD[active_index]
+    observation = SimpleNamespace(
+        time_s=0.0,
+        base_position_m=np.array([0.0, 0.0, 0.42]),
+        base_quaternion_wxyz=np.array([1.0, 0.0, 0.0, 0.0]),
+        base_linear_velocity_mps=np.zeros(3),
+        base_angular_velocity_rad_s=np.zeros(3),
+        leg_joint_positions_rad=active_positions.copy(),
+        leg_joint_velocities_rad_s=np.zeros(12),
+        wheel_positions_rad=np.zeros(4),
+        wheel_velocities_rad_s=np.zeros(4),
+        joint_torques_nm=np.zeros(16),
+        wheel_contact_mask=15,
+        motor_saturated_mask=0,
+        age_s=0.0,
+    )
+    positions = np.zeros(12, dtype=np.float64)
+    positions[:8] = DEFAULT_ACTIVE_LEG_POSITION_RAD
+    velocities = np.zeros(12, dtype=np.float64)
+    velocities[8:12] = 3.0
+    controller = JointTrackingAdapter()
+    wheel_reference = controller.make_reference(positions, velocities)
+    check(controller.update(
+              observation, wheel_reference, now_s=observation.time_s
+          )["status"] == 0,
+          "precondition normal wheel drive before NaN injection")
+    nan_positions = np.array(observation.leg_joint_positions_rad, copy=True)
+    nan_positions[1] = np.nan
+    nan_observation = SimpleNamespace(**vars(observation))
+    nan_observation.leg_joint_positions_rad = nan_positions
+    invalid = controller.update(
+        nan_observation, wheel_reference, now_s=observation.time_s
+    )
+    check(invalid["status"] == 2 and
+          invalid["status_name"] == "invalid_state" and
+          invalid["action_written"] and
+          invalid["diagnostics"]["action_written"] and
+          invalid["diagnostics"]["consecutive_observation_loss_cycles"] == 1 and
+          np.allclose(invalid["action"]["velocity_rad_s"][8:12], 0.0) and
+          np.allclose(invalid["action"]["position_rad"][:8], positions[:8]),
+          "NaN leg encoder follows same observation-fault stop path as timeout")
+    for cycle in range(2, 6):
+        invalid = controller.update(
+            nan_observation, wheel_reference, now_s=observation.time_s
+        )
+        if cycle < 5:
+            check(invalid["status"] == 2 and invalid["action_written"] and
+                  not invalid["diagnostics"]["observation_loss_latched"],
+                  "repeated NaN invalid states count observation fault")
+        else:
+            check(invalid["status"] == 15 and invalid["action_written"] and
+                  invalid["diagnostics"]["observation_loss_latched"] and
+                  np.allclose(invalid["action"]["velocity_rad_s"][8:12], 0.0),
+                  "continuous NaN invalid states latch persistent observation fault")
+    check(controller.update(
+              observation, wheel_reference, now_s=observation.time_s
+          )["status"] == 15,
+          "fresh observation does not clear latched NaN-induced fault")
+
+    controller.reset()
+    sagged_positions = np.array(active_positions, copy=True)
+    for reference_index in ACTIVE_16DOF_REFERENCE_INDICES[:8]:
+        sagged_positions[reference_index] += 0.12
+    sagged = SimpleNamespace(**vars(observation))
+    sagged.leg_joint_positions_rad = sagged_positions
+    rearm_statuses = []
+    rearm_action = None
+    for _ in range(12):
+        rearm_result = controller.update(
+            sagged, wheel_reference, now_s=observation.time_s
+        )
+        rearm_statuses.append(rearm_result["status_name"])
+        rearm_action = rearm_result["action"]
+        if rearm_result["status"] == 0:
+            break
+        check(rearm_result["status"] == 16 and
+              rearm_result["action_written"] and
+              rearm_result["diagnostics"]["action_written"] and
+              np.allclose(rearm_action["velocity_rad_s"][8:12], 0.0) and
+              rearm_result["diagnostics"]["max_command_rate_rad_s"] <= 3.0 + 1e-9,
+              "post-reset rearm emits bounded smooth commands and keeps wheels stopped")
+    check(rearm_statuses[-1] == "ok" and "rearm_in_progress" in rearm_statuses and
+          "command_rate_exceeded" not in rearm_statuses and
+          rearm_action is not None and
+          np.allclose(rearm_action["position_rad"][:8], positions[:8]),
+          "reset rearm reaches stand target without command_rate_exceeded loop")
+    resumed = controller.update(
+        sagged, wheel_reference, now_s=observation.time_s
+    )
+    check(resumed["status"] == 0 and
+          np.allclose(resumed["action"]["velocity_rad_s"][8:12], 3.0),
+          "normal wheel motion re-enabled after smooth rearm completes")
+
+    clock_controller = JointTrackingAdapter()
+    with patch(
+        "hal.sim.wheelleg.joint_tracking.time.monotonic",
+        side_effect=[10.0, 10.02, 10.20],
+    ):
+        first_default = clock_controller.update(observation, wheel_reference)
+        second_default = clock_controller.update(observation, wheel_reference)
+        frozen_default = clock_controller.update(observation, wheel_reference)
+    check(first_default["status"] == 0 and second_default["status"] == 0 and
+          frozen_default["status"] == 3 and
+          frozen_default["action_written"] and
+          frozen_default["diagnostics"]["consecutive_observation_loss_cycles"] == 1 and
+          np.allclose(frozen_default["action"]["velocity_rad_s"][8:12], 0.0),
+          "omitting now_s uses independent monotonic age and detects frozen old observation")
+    clock_controller.close()
+    controller.close()
+    print(
+        "PASS Python invalid NaN observation / persistent latch / smooth rearm recovery / "
+        "monotonic frozen-observation detection"
+    )
 
 
 def test_three_dynamics_experiments() -> None:
@@ -356,10 +513,11 @@ def test_three_dynamics_experiments() -> None:
     check(report["protection_order"] == [
         "emergency_hold", "persistent_ik_failure_hold",
         "short_reference_loss_recovery", "observation_timeout_hold",
-        "moving_observation_timeout", "observation_timeout_recovery",
+        "moving_observation_timeout", "moving_nan_observation",
+        "observation_timeout_recovery", "post_fault_rearm_flow",
         "emergency_with_stale_observation",
     ] and all(item["passed"] for item in protection.values()),
-          "all seven 2-5 s dynamics protection scenarios pass")
+          "all nine 2-5 s dynamics protection scenarios pass")
     emergency_hold = protection["emergency_hold"]
     check(emergency_hold["hold_status_counts"] == {"emergency_stop": 151} and
           emergency_hold["action_written_hold_samples"] == 151 and
@@ -415,6 +573,33 @@ def test_three_dynamics_experiments() -> None:
           observation_recovery["fl_wheel_velocity_at_end_rad_s"] > 2.0 and
           observation_recovery["forward_displacement_during_hold_mm"] > 300.0,
           "fresh observation after short timeout validates state, clears loss counter, re-enables wheel drive")
+    moving_nan = protection["moving_nan_observation"]
+    check(moving_nan["passed"] and
+          moving_nan["hold_status_counts"] == {
+              "invalid_state": 4, "persistent_observation_loss": 147
+          } and
+          moving_nan["action_written_hold_samples"] == 151 and
+          moving_nan["observation_loss_latched_at_end"] and
+          moving_nan["nan_observation_injected_samples"] == 151 and
+          abs(moving_nan["fl_wheel_velocity_at_end_rad_s"]) < 0.05 and
+          abs(moving_nan["forward_displacement_during_hold_mm"]) < 20.0,
+          "moving NaN encoder invalid_state writes wheel stop, latches observation fault; no 868.96mm runaway")
+    rearm = protection["post_fault_rearm_flow"]
+    check(rearm["passed"] and
+          rearm["hold_status_counts"] == {
+              "ok": 124, "persistent_observation_loss": 46,
+              "rearm_in_progress": 2, "stale_observation": 4,
+          } and
+          rearm["rearm_completed"] and
+          rearm["rearm_completed_time_s"] is not None and
+          abs(rearm["rearm_completed_time_s"] - 2.04) < 1e-9 and
+          rearm["rearm_in_progress_cycles"] == 2 and
+          rearm["command_rate_exceeded_cycles"] == 0 and
+          rearm["max_command_rate_during_rearm_rad_s"] < 3.0 and
+          not rearm["observation_loss_latched_at_end"] and
+          rearm["fl_wheel_velocity_at_end_rad_s"] > 2.0 and
+          rearm["forward_displacement_during_hold_mm"] > 600.0,
+          "post-fault reset rearm smoothly reaches stance in2 cycles without command_rate loop then re-enables drive")
     stale_emergency = protection["emergency_with_stale_observation"]
     check(stale_emergency["hold_status_counts"] == {"emergency_stop": 101} and
           stale_emergency["action_written_hold_samples"] == 101 and
@@ -510,19 +695,21 @@ def test_three_dynamics_experiments() -> None:
     with protection_path.open(encoding="utf-8", newline="") as stream:
         protection_rows = list(csv.DictReader(stream))
     protection_counts = Counter(row["experiment"] for row in protection_rows)
-    check(len(protection_rows) == 1157 and protection_counts == {
+    check(len(protection_rows) == 1584 and protection_counts == {
         "emergency_hold": 201, "persistent_ik_failure_hold": 201,
         "short_reference_loss_recovery": 126, "observation_timeout_hold": 151,
-        "moving_observation_timeout": 201, "observation_timeout_recovery": 126,
+        "moving_observation_timeout": 201, "moving_nan_observation": 201,
+        "observation_timeout_recovery": 126, "post_fault_rearm_flow": 226,
         "emergency_with_stale_observation": 151,
-    }, "protection CSV holds 1157 per-cycle rows for seven scenarios")
+    }, "protection CSV holds 1584 per-cycle rows for nine scenarios")
     protection_columns = set(protection_rows[0].keys())
     check({"time_s", "base_height", "tracking_status", "action_written",
            "hold_target_latched", "max_position_error_rad"}.issubset(protection_columns) and
           all(f"actual_joint_position_{i}" in protection_columns for i in range(8)) and
           all(f"joint_torque_{i}" in protection_columns for i in range(8)) and
           {"base_position_x_m", "observation_loss_latched",
-           "consecutive_observation_loss_cycles"}.issubset(protection_columns),
+           "consecutive_observation_loss_cycles", "max_command_rate_rad_s",
+           "nan_observation_injected"}.issubset(protection_columns),
           "protection CSV records height, joint changes, torques, action write flag/status")
 
     # 相同初始条件重复运行：全部实验产物逐字节一致。
@@ -549,10 +736,12 @@ def test_three_dynamics_experiments() -> None:
         "moving timeout without emergency FL wheel "
         f"{moving_timeout['fl_wheel_velocity_at_end_rad_s']:.6f} rad/s / "
         f"displacement {moving_timeout['forward_displacement_during_hold_mm']:.3f}mm / "
-        "short observation timeout resumes"
+        "short observation timeout resumes / NaN invalid_state stop "
+        f"{moving_nan['fl_wheel_velocity_at_end_rad_s']:.6f} rad/s; "
+        f"post-fault rearm {rearm['rearm_in_progress_cycles']} cycles with zero command-rate errors"
     )
     print(
-        "PASS research data / 603-row CSV + 1157-row protection CSV + report + 4 SVGs / "
+        "PASS research data / 603-row CSV + 1584-row protection CSV + report + 4 SVGs / "
         "finite fields + provenance separated / repeated run byte-identical"
     )
 
@@ -564,6 +753,7 @@ def main() -> int:
         通过返回0，否则AssertionError。
     """
     test_joint_tracking_adapter_statuses()
+    test_invalid_state_rearm_and_frozen_clock()
     test_three_dynamics_experiments()
     print(
         "PASS wheelleg joint tracking and dynamics validation / "

@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import math
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,7 @@ JOINT_TRACKING_STATUS_NAMES = {
     13: "invalid_argument",
     14: "persistent_reference_loss",
     15: "persistent_observation_loss",
+    16: "rearm_in_progress",
 }
 
 DEFAULT_ACTIVE_LEG_POSITION_RAD = tuple(
@@ -139,6 +141,7 @@ class JointTrackingAdapter:
             "wheelleg_joint_tracking_create",
             "wheelleg_joint_tracking_destroy",
             "wheelleg_joint_tracking_reset",
+            "wheelleg_joint_tracking_request_emergency_stop",
             "wheelleg_joint_tracking_update_observation",
         )
         missing = [name for name in required if not hasattr(library, name)]
@@ -159,6 +162,10 @@ class JointTrackingAdapter:
         library.wheelleg_joint_tracking_destroy.restype = None
         library.wheelleg_joint_tracking_reset.argtypes = [ctypes.c_void_p]
         library.wheelleg_joint_tracking_reset.restype = ctypes.c_int
+        library.wheelleg_joint_tracking_request_emergency_stop.argtypes = [
+            ctypes.c_void_p
+        ]
+        library.wheelleg_joint_tracking_request_emergency_stop.restype = ctypes.c_int
         library.wheelleg_joint_tracking_update_observation.argtypes = [
             ctypes.c_void_p, ctypes.POINTER(_CObservation), ctypes.c_double,
             ctypes.POINTER(_CJointTrackingReference),
@@ -178,6 +185,10 @@ class JointTrackingAdapter:
         self._action = _CAction()
         self._diagnostics = _CJointTrackingDiagnostics()
         self._sequence = 0
+        self._emergency_latched = False
+        self._default_clock_anchor_monotonic_s: float | None = None
+        self._default_clock_anchor_observation_time_s = 0.0
+        self._default_clock_last_observation_time_s = float("-inf")
         self._default_config_c = _CJointTrackingConfig()
         if library.wheelleg_joint_tracking_default_config(
             ctypes.byref(self._default_config_c)
@@ -200,7 +211,7 @@ class JointTrackingAdapter:
             pass
 
     def reset(self) -> None:
-        """清除 C++ 跟踪历史/误差计数/保护与急停锁存。"""
+        """清除 C++ 跟踪历史/误差计数/保护与急停锁存；故障后下一有效观测走平滑重使能。"""
         if not self._handle:
             raise JointTrackingLibraryError("tracking controller is closed")
         status = int(self._lib.wheelleg_joint_tracking_reset(self._handle))
@@ -208,6 +219,25 @@ class JointTrackingAdapter:
             raise JointTrackingLibraryError(
                 f"reset failed: {JOINT_TRACKING_STATUS_NAMES.get(status, status)}"
             )
+        self._emergency_latched = False
+
+    def request_emergency_stop(self) -> None:
+        """独立锁存急停请求，不经过普通配置校验；下一周期必写腿保持/轮速0。
+
+        异常：
+            JointTrackingLibraryError: 控制器已关闭或底层返回非OK。
+        """
+        if not self._handle:
+            raise JointTrackingLibraryError("tracking controller is closed")
+        status = int(
+            self._lib.wheelleg_joint_tracking_request_emergency_stop(self._handle)
+        )
+        if status != 0:
+            raise JointTrackingLibraryError(
+                "request_emergency_stop failed: "
+                f"{JOINT_TRACKING_STATUS_NAMES.get(status, status)}"
+            )
+        self._emergency_latched = True
 
     def _make_config(self, overrides: dict | None = None) -> _CJointTrackingConfig:
         """读取C++默认配置并应用可选覆盖。
@@ -452,6 +482,32 @@ class JointTrackingAdapter:
             ).copy(),
         }
 
+    def _monotonic_now_for(self, observation_time_s: float) -> float:
+        """用独立推进的单调时钟为省略 now_s 的调用构造观测年龄基准。
+
+        参数：
+            observation_time_s: 本帧 observation.time_s，单位s。
+        返回：
+            observation 时钟系中的当前估计时刻；同时间戳重复/回退时只增加年龄、
+            不重置基准，使零 age_s 的冻结旧观测最终触发超时保护。
+        """
+        monotonic_now = time.monotonic()
+        if self._default_clock_anchor_monotonic_s is None:
+            self._default_clock_anchor_monotonic_s = monotonic_now
+            self._default_clock_anchor_observation_time_s = observation_time_s
+            self._default_clock_last_observation_time_s = observation_time_s
+        elif observation_time_s > self._default_clock_last_observation_time_s + 1e-12:
+            self._default_clock_anchor_monotonic_s = monotonic_now
+            self._default_clock_anchor_observation_time_s = observation_time_s
+            self._default_clock_last_observation_time_s = observation_time_s
+        else:
+            self._default_clock_last_observation_time_s = max(
+                self._default_clock_last_observation_time_s, observation_time_s
+            )
+        return self._default_clock_anchor_observation_time_s + (
+            monotonic_now - self._default_clock_anchor_monotonic_s
+        )
+
     def update(
         self,
         observation,
@@ -465,8 +521,10 @@ class JointTrackingAdapter:
         参数：
             observation: 当前 WheelLegObservation（由仿真 mj_step 后读取）。
             reference: make_reference 或 reference_from_trajectory_result 生成的参考。
-            now_s: 控制时刻，单位s；None 使用 observation.time_s + age_s。
-            config: 可选跟踪配置覆盖字典。
+            now_s: 独立推进的控制单调时刻，单位s；None 时适配器使用 time.monotonic()
+                检测同一时间戳观测冻结。物理循环仍应显式提供独立看门狗时钟。
+            config: 可选跟踪配置覆盖字典；合法 emergency_stop_requested 优先锁存，
+                即使同字典的其他普通跟踪参数非法也不会阻断急停。
         返回：
             含 status/status_name、action_written、action、diagnostics 的字典。
         """
@@ -475,10 +533,24 @@ class JointTrackingAdapter:
         self._sequence += 1
         self._fill_observation(observation)
         if now_s is None:
-            now_s = float(observation.time_s) + float(
-                getattr(observation, "age_s", 0.0)
+            now_s = self._monotonic_now_for(float(observation.time_s))
+        emergency_requested = False
+        if isinstance(config, dict):
+            emergency_flag = config.get("emergency_stop_requested", 0)
+            emergency_requested = emergency_flag is True or (
+                isinstance(emergency_flag, int) and
+                not isinstance(emergency_flag, bool) and emergency_flag == 1
             )
-        self._config = self._make_config(config)
+        emergency_requested = emergency_requested or self._emergency_latched
+        if emergency_requested:
+            self.request_emergency_stop()
+            try:
+                self._config = self._make_config(config)
+            except ValueError:
+                # 普通参数无效时仍以默认安全参数把已锁存的急停送到下一周期。
+                self._config = self._make_config({"emergency_stop_requested": True})
+        else:
+            self._config = self._make_config(config)
         status = int(self._lib.wheelleg_joint_tracking_update_observation(
             self._handle, ctypes.byref(self._observation), float(now_s),
             ctypes.byref(reference), ctypes.byref(self._config),

@@ -66,7 +66,7 @@ C++ `JointTrackingController` 不计算也不输出腿部额外 PD 力矩；它�
 3. 校验 `JointTrackingConfig` 有限正阈值和保护周期数（含 `max_reference_loss_cycles`、`max_observation_loss_cycles`）；
 4. 校验 `RobotState.valid=true`、12-DOF、采样时刻/年龄、四元数/机身量、关节位置/速度/力矩全部有限；年龄必须在 `±1e-9` 容差内非负；
 5. 若持续观测丢失已锁存，写腿部锁存保持/四轮0并返回 `persistent_observation_loss`，直到 `reset()`；
-6. 观测年龄 `age_s > observation_timeout_s`：**不再返回“不写动作”**，而是锁存上一有效指令/默认站姿保持目标并写轮速0停车动作；连续计数未达阈值返回 `stale_observation`，达到 `max_observation_loss_cycles` 升级 `persistent_observation_loss` 锁存；新有效观测在未锁存时清零计数并恢复正常控制；
+6. **无效/过期观测统一保护**：`!finite_tracking_state(state)`（`valid=false`、12-DOF长度/NaN/Inf/四元数等错误）与 `age_s > observation_timeout_s` 走同一观测故障路径；锁存上一有效指令/默认站姿保持目标并写轮速0，绝不读取损坏/过期状态的关节位置；连续计数未达阈值分别返回 `invalid_state` 或 `stale_observation`，达到 `max_observation_loss_cycles` 统一升级 `persistent_observation_loss` 锁存；新有效观测在未锁存时清零计数；
 7. 参考 `joint_count=12`、`valid=true`、全部活动位置/速度有限；
 8. 读取实际关节位置与速度，计算：
 
@@ -78,7 +78,8 @@ e_qd = qd_ref − qd_actual      （12 个主动关节）
 9. 检查腿部目标角在机械限位内；检查腿参考速度 ≤ min(tracking.max_joint_speed, joint.max_velocity)，轮目标速度 ≤ min(tracking.max_wheel_speed, joint.max_velocity)；
 10. 检查每关节指令变化率：`|q_ref,i − previous_command,i| / control_period_s ≤ min(max_command_rate_rad_s, max_joint_speed_rad_s, joint_i.max_velocity_rad_s)`。首个周期相对实际位置，之后相对上一有效指令；
 11. 检查持续误差：位置或速度误差超阈值累计 `consecutive_tracking_error_cycles`，达到保护周期数后锁存 `tracking_error_exceeded`；
-12. 成功生成 `RobotAction`：腿 `position_rad` = 参考角，轮 `velocity_rad_s` = 参考轮速；更新上一有效腿部指令、诊断。
+12. 若故障 `reset()` 置位重使能标志，则先执行 2.4.1 平滑限速站姿恢复；达到目标并满足误差检查才返回 `ok` 并恢复普通控制；
+13. 成功生成 `RobotAction`：腿 `position_rad` = 参考角，轮 `velocity_rad_s` = 参考轮速；更新上一有效腿部指令、诊断。
 
 ### 2.4 状态码与降级行为
 
@@ -86,7 +87,7 @@ e_qd = qd_ref − qd_actual      （12 个主动关节）
 |---:|---|---|
 | 0 | `ok` | 写正常 `RobotAction`，更新指令历史/诊断 |
 | 1 | `invalid_config` | 普通路径不写 action；若同周期合法急停请求/已锁存急停，急停路径优先并写停车动作 |
-| 2 | `invalid_state` | 不写 action |
+| 2 | `invalid_state` | 观测无效(valid=false/NaN/结构错误)也进入统一观测故障：写锁存腿保持/轮速0停车动作并累计观测丢失，短时可恢复；`action_written=1` |
 | 3 | `stale_observation` | 写一次锁存腿保持/四轮0停车动作；短时可恢复，`action_written=1` |
 | 4 | `invalid_reference` | 锁存一次可信保持目标并写保持动作，返回错误；短时可恢复 |
 | 5 | `reference_unavailable` | 上游轨迹/IK失败：使用上一有效指令/默认站姿锁存保持目标；连续未达阈值可恢复 |
@@ -99,7 +100,8 @@ e_qd = qd_ref − qd_actual      （12 个主动关节）
 | 12 | `numeric_error` | 锁存/复用保持目标并写安全保持动作 |
 | 13 | `invalid_argument` | C ABI 空句柄/空必需指针，不写 action |
 | 14 | `persistent_reference_loss` | 连续参考丢失达到 `max_reference_loss_cycles` 后锁存保持目标/保护，直到 `reset()` |
-| 15 | `persistent_observation_loss` | 连续观测超时达到 `max_observation_loss_cycles` 后锁存停车故障（腿保持/轮速0），直到 `reset()` |
+| 15 | `persistent_observation_loss` | 连续观测超时/无效达到 `max_observation_loss_cycles` 后锁存停车故障（腿保持/轮速0），直到 `reset()` |
+| 16 | `rearm_in_progress` | 故障reset后用三次平滑插值按限速恢复站姿，轮速0；达到目标且误差检查通过前不允许正常运动 |
 
 “一次性锁存保持目标”动作（P0 修复）：
 
@@ -112,9 +114,18 @@ e_qd = qd_ref − qd_actual      （12 个主动关节）
 
 **急停与非法配置解耦（本轮 P1 修复）**：先吸收急停请求并设置锁存，再进行普通 `JointTrackingConfig`/`RobotConfig` 合法性校验；如 `max_command_rate_rad_s=0.0` 与 `emergency_stop_requested=true` 同周期注入，仍返回 `emergency_stop`、锁存急停、`action_written=1`、写轮速0安全动作，不会返回 `invalid_config` 并丢掉急停请求。后续周期即使恢复正常配置也保持急停直到 `reset()`。
 
-**状态区分与优先级（P0 修复）**：成功校验配置后，急停在 `RobotState.valid/age` 校验之前处理；急停锁存后即使观测过期/无效，也强制写腿保持/轮速0，绝不保留旧轮速运动指令。短时参考丢失（`reference_unavailable`/`invalid_reference` 连续 `<max_reference_loss_cycles`）保持最后可信目标，可被后续有效参考恢复；达到阈值升级 `persistent_reference_loss` 并锁存；跟踪误差连续超阈值升级 `tracking_error_exceeded` 并锁存；急停是独立 `emergency_stop` 锁存。**仅观测超时（无急停）**：第一次即写轮速0/腿保持，连续未达阈值返回 `stale_observation`（可被下一个 fresh valid observation 恢复）；达到 `max_observation_loss_cycles` 后升级 `persistent_observation_loss` 并锁存到 `reset()`。这解决了“前周期轮速目标3 rad/s时，观测丢失但仍继续前进”的问题（旧实测3秒前进868.96mm；新实测约2.10mm并停止）。
+**状态区分与优先级（本轮 P0/P1/P2 修复）**：成功校验配置后，急停在普通 `RobotState.valid/age` 校验之前处理；急停锁存后即使观测过期/无效，也强制写腿保持/轮速0，绝不保留旧轮速运动指令。短时参考丢失（`reference_unavailable`/`invalid_reference` 连续 `<max_reference_loss_cycles`）保持最后可信目标，可被后续有效参考恢复；达到阈值升级 `persistent_reference_loss` 并锁存；跟踪误差连续超阈值升级 `tracking_error_exceeded` 并锁存；急停是独立 `emergency_stop` 锁存。**仅观测超时（无急停）或无效观测（valid=false/NaN/损坏编码器）**：第一次即写轮速0/腿保持，连续未达阈值分别返回 `stale_observation` 或 `invalid_state`（都可被下一个 fresh valid observation 恢复）；达到 `max_observation_loss_cycles` 后统一升级 `persistent_observation_loss` 并锁存到 `reset()`。这解决了“前周期轮速目标3 rad/s时，观测丢失但仍继续前进”的问题（旧实测3秒前进868.96mm；最新 new moving timeout 实测约 -2.47mm并停止；NaN注入同路径）。
 
-`reset()` 清空上一有效指令、一次性保持目标、误差/参考丢失连续计数、保护/急停/参考丢失锁存和诊断。`request_emergency_stop()` 可独立设置急停锁存；C ABI 用 `emergency_stop_requested` 字段等价实现。
+`reset()` 清空上一有效指令、一次性保持目标、误差/参考丢失/观测丢失计数、保护/急停/参考丢失锁存和诊断；若 reset 前存在急停/跟踪误差/参考/观测丢失锁存、保持目标或正在重使能，则置 `rearm_required=true`，不会立即接受运动。下一次有效观测起执行平滑重使能（见 2.4.1），不经过 `command_rate_exceeded` 反复拒绝，也不会直接跳变到默认站姿。`request_emergency_stop()` 及 C ABI `wheelleg_joint_tracking_request_emergency_stop()`/Python `request_emergency_stop()` 可独立锁存急停，不依赖普通配置。
+
+### 2.4.1 故障复位后的完整重使能流程
+
+1. 故障解除后显式 `reset()`；若此前有故障/保持/急停则 `rearm_required=true`；
+2. 等待有效且新鲜的观测；期间无效/过期观测仍走观测故障保护，不启动恢复；
+3. 首个有效周期同步当前实际关节角为每腿起点，请求站姿为终点；按每关节允许率 `min(v_command,v_tracking,v_joint)` 计算周期数，并用三次平滑插值 `s(u)=3u²−2u³` 生成离散轨迹（峰值斜率1.5，计算周期数时留1.6倍容量余量），所以每周期指令变化率不超过限制；
+4. 恢复期间四轮目标固定为0、腿部命令逐步接近站姿，状态 `rearm_in_progress=16`、`action_written=true`；
+5. 用位置/速度误差阈值持续检查姿态与关节误差；达到目标且本周期误差合格后才清除 `rearm_required` 并返回 `ok`；下一周期才接受正常轮速目标；
+6. 恢复期间再次出现急停/参考丢失/持续误差仍按对应保护处理，锁存需再次 `reset()`。
 
 ### 2.5 复用 TrajectoryStepResult
 
@@ -144,6 +155,8 @@ int wheelleg_joint_tracking_default_config(WheelLegJointTrackingConfig*);
 WheelLegJointTrackingController* wheelleg_joint_tracking_create(void);
 void wheelleg_joint_tracking_destroy(WheelLegJointTrackingController*);
 int wheelleg_joint_tracking_reset(WheelLegJointTrackingController*);
+int wheelleg_joint_tracking_request_emergency_stop(
+    WheelLegJointTrackingController*);
 int wheelleg_joint_tracking_update_observation(
     WheelLegJointTrackingController*, const WheelLegControllerObservation*,
     double now_s, const WheelLegJointTrackingReference*,
@@ -158,7 +171,10 @@ int wheelleg_joint_tracking_update_observation(
 - 所有可定位错误路径都递增 `update_count` 并同步 `last_status`：原始参考标志2等提前拒绝也记录 `invalid_reference`/`action_written=0`，诊断不再停留在旧`ok`；
 - **急停优先级**：合法急停请求与 `observation.valid=2`/`reference.valid=2`/过期观测同周期时，急停锁存并写停止保持，动作 `action_written=1`、轮速0；
 - `JointTrackingDiagnostics` 新增 `reference_loss_latched`、`hold_target_latched`、`consecutive_reference_loss_cycles`、`observation_loss_latched`、`consecutive_observation_loss_cycles`；配置新增 `max_reference_loss_cycles=5`、`max_observation_loss_cycles=5`；
-- **观测超时也是动作路径**：没有急停时，`stale_observation`/`persistent_observation_loss` 都写锁存保持动作和四轮0，并令 `action_written=1`；无效状态(`invalid_state`)和非法普通配置仍保持 `action_written=0`（合法急停例外，先走急停路径）；
+- **无效状态与超时统一为观测故障动作路径**：没有急停时，`invalid_state`/`stale_observation`/`persistent_observation_loss` 都写锁存保持动作和四轮0，并令 `action_written=1`；只有非法普通配置保持 `action_written=0`（合法急停例外，先走急停路径）；
+- 原始 `observation.valid>1` 不再提前不写动作，而是转换为无效 RobotState 送入同一观测故障停车路径；原始 `reference.valid=2` 仍在映射前拒绝且 `action_written=0`、原动作保持；
+- **独立急停 C ABI**：`wheelleg_joint_tracking_request_emergency_stop(handle)`只锁存急停，NULL返回`invalid_argument`，成功返回0；不经过普通配置校验，下一周期即使配置无效/观测无效也写轮速0保持；
+- **故障 reset 后重使能**：有故障历史时下一有效观测进入`rearm_in_progress=16`平滑限速恢复，达标后`ok`；无故障历史初始`reset`不启用重使能；
 - **非法普通配置不能吞掉急停**：C ABI把合法 `emergency_stop_requested=1` 与非法跟踪阈值一起传入时，C++优先锁存急停并用可信默认机器人配置生成停车动作，返回 `emergency_stop` 而不是 `invalid_config`；
 - `create` 只分配一个固定状态对象；`reset` 清历史/保持目标/锁存；`destroy` 释放。
 
@@ -170,10 +186,12 @@ int wheelleg_joint_tracking_update_observation(
 - `make_reference(position_rad, velocity_rad_s, valid=True)`：构造12主动槽参考；支持12或16长度输入；
 - `reference_from_trajectory_result(result, leg_index, wheel_velocities_rad_s, valid=True)`：从 `TrajectoryAdapter.step()` 的字典构造单腿参考；
 - `update(observation, reference, now_s=None, config=None)`：把 `WheelLegObservation` 映射到统一 C 观测（旧16稳定库布局→12主动槽，固定髋外展槽 → 0 占位），返回 `status/status_name/action_written/action/diagnostics`；
+- `now_s=None` 时使用独立 `time.monotonic()` 的单调经过时间：同一 `observation.time_s` 重复（或回退）只让年龄增长、不重置基准，因此零 `age_s` 的冻结旧观测最终触发自动停车；物理控制循环仍应显式传入独立持续推进的单调时刻并由 HAL/通信看门狗独立保护；
+- `request_emergency_stop()`：独立锁存急停；`update()` 对合法 `emergency_stop_requested=True/1` 先锁存急停，即使同字典其他普通参数非法也不抛`ValueError`，而是用安全默认配置下发轮速0保持；非法急停标志(如2)仍拒绝；
 - `action.position_rad[:8]` 再按 `ACTIVE_16DOF_REFERENCE_INDICES` 写回旧12腿位置槽，固定髋外展槽保持0；轮目标写 `velocity_rad_s[8..11]`，索引不错位；
-- `reset()`、`close()`、上下文析构释放句柄；`config` 严格校验有限正阈值、正整数周期数（含 `max_reference_loss_cycles`、`max_observation_loss_cycles`）、bool/0/1急停标志；
+- `reset()`、`close()`、上下文析构释放句柄；`config` 严格校验有限正阈值、正整数周期数（含 `max_reference_loss_cycles`、`max_observation_loss_cycles`）、bool/0/1急停标志；`reset()` 不清除 Python 的单调时钟基准，避免用同一冻结旧观测重新“变新鲜”；
 - 非零状态不抛异常（便于实验记录失败），`action_written` 直接来自 C++/C ABI 诊断，不依赖状态码列表；只有Python输入配置非法抛 `ValueError`；
-- 适配器加载时要求关节跟踪 ABI 版本3；旧v1/v2适配器会被明确拒绝。
+- 适配器加载时要求关节跟踪 ABI 版本3（并检查追加的request_emergency_stop符号）；旧v1/v2适配器会被明确拒绝，v3是向后兼容追加符号，未改变结构体布局。
 
 ## 4. 真实动力学执行链路
 
@@ -330,7 +348,7 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 
 ### 6.5 P0/P1/P2 审计修复的 2–5 s 动力学保护实验
 
-新增 `wheelleg_tracking_protection.csv`（1157控制周期）和报告 `protection_experiments`，全部真实 MuJoCo、原Kp/Kd/17N·m/50Hz不变：
+新增 `wheelleg_tracking_protection.csv`（1584控制周期）和报告 `protection_experiments`，全部真实 MuJoCo、原Kp/Kd/17N·m/50Hz不变：
 
 | 场景（触发1.0s） | 持续时间/保持 | 状态/动作写入 | 保持高度（触发→结束、最小） | 保持期最大关节变化 | 最大腿力矩 | 通过 |
 |---|---|---:|---:|---:|---:|---:|
@@ -338,8 +356,10 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | `persistent_ik_failure_hold` 持续IK失败 | 4s / 3s | 4周期`reference_unavailable`→147周期`persistent_reference_loss`，151写保持，锁存 | 417.917→417.658mm，最小417.356mm，最大下降0.561mm | 0.008710 rad | 4.4972 N·m | 是 |
 | `short_reference_loss_recovery` 短时2周期IK失败 | 2.5s | 2周期`reference_unavailable`后74周期`ok`，无锁存 | 最大下降0.561mm | 0.008710 rad | 4.4972 N·m | 是 |
 | `observation_timeout_hold` 仅观测超时无急停（静止） | 3s / 2s | 4周期`stale_observation`→97周期`persistent_observation_loss`，101写轮速0保持并锁存 | 417.917→417.626mm，最大下降0.561mm | 0.008710 rad | 4.4972 N·m | 是 |
-| `moving_observation_timeout` 先轮速3rad/s行驶1s，再过期观测3s且无急停 | 4s / 3s | 4周期`stale_observation`→147周期`persistent_observation_loss`，151写轮速0保持并锁存；触发前轮目标3→首保持周期0 | 419.759→417.743mm，最小414.075mm，最大下降5.684mm | 0.073586 rad | 6.0175 N·m | 是 |
+| `moving_observation_timeout` 先轮速3rad/s行驶1s，再过期观测3s且无急停 | 4s / 3s | 4周期`stale_observation`→147周期`persistent_observation_loss`，151写轮速0保持并锁存；触发前轮目标3→首保持周期0 | 419.759→417.743mm，最小414.075mm，最大下降5.884mm | 0.073586 rad | 6.0175 N·m | 是 |
+| `moving_nan_observation` 先轮速3rad/s行驶1s，再向一个活动腿部编码器持续注入NaN 3s且无急停 | 4s / 3s | 4周期`invalid_state`→147周期`persistent_observation_loss`，151写轮速0保持并锁存；NaN注入151周期 | 419.759→417.743mm，最小414.075mm，最大下降5.884mm | 0.073586 rad | 6.0175 N·m | 是 |
 | `observation_timeout_recovery` 先轮速3rad/s，过期观测2周期后恢复 | 2.5s | 2周期`stale_observation`写轮速0后74周期`ok`恢复控制；无锁存 | 最大下降4.383mm；结束时FL实际轮速2.9818 rad/s | 0.059327 rad | 5.4731 N·m | 是 |
+| `post_fault_rearm_flow` 观测超时锁存→reset→平滑重使能→恢复驱动 | 4.5s | 4`stale`+46`persistent_observation_loss`后reset；2周期`rearm_in_progress`→`ok`；`command_rate_exceeded=0` | 全段最大下降7.939mm，倾角0.812°；结束时FL轮速2.9766 rad/s | 保持段最大0.073586 rad；重使能最大率2.1419 rad/s | 7.5706 N·m | 是 |
 | `emergency_with_stale_observation` 触发前轮速3rad/s+过期观测+急停同周期 | 3s / 2s | 101周期`emergency_stop`，101写保持；触发前轮目标3→触发保持0rad/s | 419.759→417.034mm，最小414.075mm，最大下降5.684mm | 0.073586 rad | 6.0175 N·m | 是 |
 
 急停保持高度时间线（触发后）与审计对照目标一致：
@@ -348,7 +368,7 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 |---|---:|---:|---:|---:|---:|---:|
 | 新锁存策略高度 | 417.92mm | 408.90mm | 408.26mm | 402.18mm | 404.90mm | 404.06mm |
 
-旧实现是每周期读实际q作为新目标，重力偏差被目标跟随，1s后高度跌到约157.11mm/触发跌倒判据；新实现进入保持后锁存一次目标，后续恒持，1s约404.90mm、2s约404.06mm（最低401.54mm）。`persistent_ik_failure_hold` 用最后有效指令作为可信保持目标，全程高度约417–418mm；短时参考丢失可恢复。**本轮新增观测失效保护实测**：仅观测超时（无急停）也会写轮速0停车动作；`moving_observation_timeout` 在3秒保持结束时FL实际轮速仅 **0.000728 rad/s**、前向位移 **-2.098 mm**（旧审计值：2.967 rad/s、868.96 mm）；`observation_timeout_recovery` 的2周期短暂超时被下一个有效观测清除计数并重新使能，结束时FL实际轮速2.9818 rad/s、恢复期前向位移416.31 mm。达到阈值后的观测丢失锁存需 `reset()`，且上述所有场景无力矩饱和、无跌倒判据触发。
+旧实现是每周期读实际q作为新目标，重力偏差被目标跟随，1s后高度跌到约157.11mm/触发跌倒判据；新实现进入保持后锁存一次目标，后续恒持，1s约404.90mm、2s约404.06mm（最低401.54mm）。`persistent_ik_failure_hold` 用最后有效指令作为可信保持目标，全程高度约417–418mm；短时参考丢失可恢复。**修订后的观测故障保护实测**：仅观测超时（无急停）也会写轮速0停车动作；`moving_observation_timeout` 在3秒保持结束时FL实际轮速仅 **0.000773 rad/s**、前向位移 **-2.469 mm**（旧审计值：2.967 rad/s、868.96 mm）；`moving_nan_observation` 对活动编码器注入NaN 151周期，4周期`invalid_state`后锁存，3秒结束FL实际轮速同为0.000773 rad/s、位移-2.469mm，不再出现损坏传感器下的持续运动；`observation_timeout_recovery` 的2周期短暂超时被下一个有效观测清除计数并重新使能。**P2 重使能实测**：故障锁存后 `reset()` 再发默认站姿，旧实现连续51周期 `command_rate_exceeded`；新实现2周期 `rearm_in_progress`（最高指令变化率2.1419 rad/s <3）后 `ok`，无 `command_rate_exceeded`，结束时FL实际轮速2.9766 rad/s，全段前向位移706.5mm、最大倾角0.812°、最大腿力矩7.5706 N·m。达到阈值后的观测丢失锁存需 `reset()`，重使能期间轮速0；上述所有场景无力矩饱和、无跌倒判据触发。
 
 **非法配置 + 急停实测**：在原生/C ABI回归中绕过Python参数校验，注入 `max_command_rate_rad_s=0.0` 与 `emergency_stop_requested=true` 同周期，返回 `emergency_stop`、`emergency_stop_latched=1`、`action_written=1`、四轮目标0；后续正常配置不能解除，`reset()` 后恢复正常。
 
@@ -366,14 +386,17 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | 静态站立 | 251周期全部完成并记录完整稳定性指标 |
 | 固定机身抬轮 | 176周期完成，FL持续离地101周期，量化关节/轮心误差 |
 | 自由机身抬轮 | 176周期完成；未倾倒，FL全程接地→捕获 `goal_not_achieved` 原因与数据（同步接触真值） |
-| 保护长时动力学 | 7个2–5s场景全部通过：急停/持续IK/短时恢复/观测超时静止/行驶中观测超时/观测恢复/急停+超时；保持高度稳定 |
-| 观测失效自动停车 | 观测超时首次即写轮速0保持并`action_written=1`；持续丢失→`persistent_observation_loss`锁存；有效观测恢复短时计数；行驶中3秒位移从旧868.96mm降到-2.098mm |
+| 保护长时动力学 | 9个2–5s场景全部通过：急停/持续IK/短时恢复/观测超时静止/行驶中观测超时/行驶中NaN无效观测/观测恢复/故障reset重使能/急停+超时；保持高度稳定 |
+| 观测失效自动停车 | 无效状态(valid=false/NaN)与超时统一：首次即写轮速0保持并`action_written=1`；持续→`persistent_observation_loss`锁存；有效观测恢复短时计数；行驶中超时/NaN注入3秒位移均约-2.47mm（旧868.96mm） |
+| NaN无效编码器 | 活动腿部位置注入NaN 151周期→4`invalid_state`+147`persistent_observation_loss`，151写轮速0保持；结束时FL实际0.000773rad/s、位移-2.469mm |
 | 保持目标 | 进入保持锁存一次，后续不跟随实际q漂移；`hold_target_latched`可查 |
 | 急停独立性 | 观测过期/无效且急停同周期仍写轮速0停止动作，`action_written=1`；非法普通跟踪配置(rate=0)+急停同周期仍锁存急停并写停车动作，不返回`invalid_config` |
 | C ABI action_written | 由C++诊断显式给出而非Python按状态码猜测；原始参考标志2返回`invalid_reference`、`action_written=0`、原动作不变 |
 | 指令变化率统一 | 逐关节`min(v_command,v_tracking,v_joint)`；v_command=15/v_tracking=12/v_joint=12时13rad/s被拒绝 |
 | 接触时序/稳态窗口 | `observe()`先`mj_forward`；稳态改为static[4,5]s和lift保持[1.5,2.0]s |
-| 实验重复性 | 相同初始条件重跑：报告、603行主CSV、1157行保护CSV、4 SVG全部字节一致（SHA-256） |
+| 故障reset重使能 | 超时锁存后reset：2周期`rearm_in_progress`(最高2.1419rad/s <3)后`ok`，`command_rate_exceeded=0`，随后FL实际轮速2.9766rad/s；不再连续51周期拒绝 |
+| Python独立急停/时钟 | `request_emergency_stop()`与非法普通配置+急停同周期均返回急停/写轮速0；省略now_s用独立monotonic检测冻结旧观测（0.20s年龄→stale停车）；物理HAL仍需独立通信看门狗 |
+| 实验重复性 | 相同初始条件重跑：报告、603行主CSV、1584行保护CSV、4 SVG全部字节一致（SHA-256） |
 | 历史测试 | `run_wheelleg_simulation_tests.ps1 -Headless` 全量通过，见最终交付记录 |
 
 ## 7. 科研数据采集
@@ -383,8 +406,8 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 `results/`（生成产物不提交）：
 
 - `wheelleg_tracking.csv`：603个控制周期（静态251 + 固定抬轮176 + 自由抬轮176）每周期一行，字段用平铺向量列便于直接用 NumPy/Pandas/CSV读取；
-- `wheelleg_tracking_protection.csv`：1157个保护场景周期行（急停201、持续IK201、短时参考丢失126、静止观测超时151、行驶观测超时201、观测恢复126、急停+超时151），记录高度、base_position_x/y、实际关节位置/变化、执行器力矩、状态、`action_written`、保持/参考丢失/观测丢失锁存标志；
-- `wheelleg_tracking_report.json`：三实验+5保护场景指标、模型元数据、验收、字段来源；
+- `wheelleg_tracking_protection.csv`：1584个保护场景周期行（急停201、持续IK201、短时参考丢失126、静止观测超时151、行驶观测超时201、行驶NaN无效观测201、观测恢复126、故障reset重使能226、急停+超时151），记录高度、base_position_x/y、实际关节位置/变化、执行器力矩、状态、`action_written`、最大指令变化率、NaN注入标志、保持/参考丢失/观测丢失锁存标志；
+- `wheelleg_tracking_report.json`：三实验+9保护场景指标、模型元数据、验收、字段来源；
 - `wheelleg_tracking_positions.svg`：三实验 FL 轮心目标 Z vs FK实际 Z；
 - `wheelleg_tracking_errors.svg`：三实验最大8腿误差 + FL hip/knee误差；
 - `wheelleg_tracking_torques.svg`：三实验 FL hip/knee力矩；
@@ -460,17 +483,19 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 
 | 异常 | 处理与验证 |
 |---|---|
-| NaN/Inf 输入 | 状态NaN/Inf→`invalid_state`；参考NaN→`invalid_reference`；配置非有限→`invalid_config`或Python `ValueError` |
+| NaN/Inf 输入 | 状态NaN/Inf→`invalid_state`并进入观测故障停车(轮速0/可信保持/计数)；参考NaN→`invalid_reference`写保持；配置非有限→`invalid_config`或Python `ValueError`（合法急停优先） |
 | 观测超时（仅，无急停） | 首次即写锁存腿保持/四轮0并`action_written=1`，返回`stale_observation`；短时fresh观测恢复并清零计数；连续达到`max_observation_loss_cycles`升级`persistent_observation_loss`锁存到reset |
-| 行驶中观测丢失 | `moving_observation_timeout`真实动力学：预轮速3rad/s，3秒过期无急停→FL实际轮速0.000728rad/s、前向位移-2.098mm；`observation_timeout_recovery`短暂丢失后可恢复驱动 |
+| 行驶中观测丢失/NaN | `moving_observation_timeout`与`moving_nan_observation`：预轮速3rad/s，3秒过期或NaN注入且无急停→FL实际轮速0.000773rad/s、前向位移-2.469mm；NaN路径4周期invalid_state后锁存；`observation_timeout_recovery`短暂丢失后可恢复驱动 |
+| 故障reset重使能 | `post_fault_rearm_flow`真实动力学：超时锁存reset后2周期`rearm_in_progress`(最高率2.1419<3)后`ok`，`command_rate_exceeded=0`，随后FL实际2.9766rad/s；轮速在rearm阶段保持0 |
+| Python独立急停/单调时钟 | `request_emergency_stop`、非法普通配置+急停同周期经Python不抛ValueError并写轮速0；省略now_s重复旧观测在monotonic经过0.20s→stale停车；HAL仍需独立通信看门狗 |
 | 非法配置+急停同周期 | `max_command_rate_rad_s=0.0`且`emergency_stop_requested=true`：急停优先锁存、写轮速0、`action_written=1`、返回`emergency_stop`；不会丢请求，reset后恢复 |
 | 关节目标越限 | `joint_target_out_of_range`，写当前位置保持动作 |
 | 目标变化速度过大 | `command_rate_exceeded`，写当前位置保持动作；目标相对上一有效指令/首帧相对实际位置检查 |
 | 腿/轮目标速度过大 | 分别`joint_velocity_limit_exceeded`/`wheel_velocity_limit_exceeded`，安全保持 |
 | 跟踪误差持续过大 | 位置或速度误差连续超阈值达`max_tracking_error_cycles`→`tracking_error_exceeded`并锁存，安全保持；原有2周期、3周期测试验证 |
 | IK/轨迹求解失败 | `TrajectoryStepResult.status!=ok`→参考无效→短时`reference_unavailable`；达到`max_reference_loss_cycles`→`persistent_reference_loss`锁存；原生/Python+动力学保护测试覆盖 |
-| 2–5s保护动力学 | 7场景全部通过：急停(4s)、持续IK(4s)、短时参考恢复(2.5s)、观测超时静止(3s)、行驶观测超时(4s)、观测恢复(2.5s)、急停+超时(3s)；高度/关节变化/力矩/观测锁存写入保护CSV |
-| 急停请求 | 锁存`emergency_stop`；进入时锁存一次腿目标，后续恒持同一目标；四轮0；直到`reset()` |
+| 2–5s保护动力学 | 9场景全部通过：急停(4s)、持续IK(4s)、短时参考恢复(2.5s)、观测超时静止(3s)、行驶观测超时(4s)、行驶NaN无效观测(4s)、观测恢复(2.5s)、故障reset重使能(4.5s)、急停+超时(3s)；高度/关节变化/力矩/观测锁存/重使能写入保护CSV |
+| 急停请求 | 锁存`emergency_stop`；进入时锁存一次腿目标，后续恒持同一目标；四轮0；直到`reset()`；独立C ABI/Python `request_emergency_stop`不依赖普通配置 |
 | 短时/持续参考丢失 | 短时`reference_unavailable`保持上一有效指令并可恢复；连续达到阈值升级`persistent_reference_loss`锁存；`tracking_error_exceeded`单独锁存；三种与急停明确区分 |
 | 急停+过期观测 | 急停路径先于valid/age校验：过期/更坏观测同周期仍写腿保持/轮速0，`action_written=1`、诊断`emergency_stop`；旧3rad/s目标变0 |
 | C ABI原始整数/标志 | `observation.valid/reference.valid/emergency_stop_requested`必须0/1，原始2拒绝；C ABI空指针返回13；错误路径诊断`last_status`/`action_written`一致；原始参考2拒绝`action_written=0`原动作不变；与急停同周期时急停优先 |
@@ -478,7 +503,7 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 | 接触时序 | `WheelLegModel.observe()`先`mj_forward`；自由机身t=2.84s contact mask15、FL airborne0、RR83保持不变 |
 | reset/恢复 | reset清空参考历史/计数/保护/急停，随后正常参考成功 |
 | 核心实时路径 | C++ update 10000次全局operator new=0；无动态分配，无阻塞，`noexcept`；C ABI handle仅create分配一次 |
-| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1157行保护CSV及4 SVG SHA-256全部相同 |
+| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1584行保护CSV及4 SVG SHA-256全部相同 |
 
 ## 9. 构建与运行
 

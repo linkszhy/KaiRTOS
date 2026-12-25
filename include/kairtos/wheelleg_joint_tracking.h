@@ -41,6 +41,7 @@ extern "C" {
 #define WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT 13
 #define WHEEL_LEG_JOINT_TRACKING_PERSISTENT_REFERENCE_LOSS 14
 #define WHEEL_LEG_JOINT_TRACKING_PERSISTENT_OBSERVATION_LOSS 15
+#define WHEEL_LEG_JOINT_TRACKING_REARM_IN_PROGRESS 16
 
 typedef struct WheelLegJointTrackingConfig {
     double max_joint_speed_rad_s; /**< 腿部参考角速度上限，还与RobotConfig取较小值。 */
@@ -85,7 +86,7 @@ typedef struct WheelLegJointTrackingDiagnostics {
 
 typedef struct WheelLegJointTrackingController WheelLegJointTrackingController;
 
-/* 返回跟踪C ABI版本，当前3。 */
+/* 返回跟踪C ABI版本，当前3；request_emergency_stop为向后兼容追加符号。 */
 WHEEL_LEG_JOINT_TRACKING_API uint32_t wheelleg_joint_tracking_abi_version(void);
 
 /* 输出默认跟踪配置：腿12、轮13 rad/s，指令变化率3 rad/s，位置误差0.35 rad，
@@ -101,17 +102,27 @@ WHEEL_LEG_JOINT_TRACKING_API void wheelleg_joint_tracking_destroy(
     WheelLegJointTrackingController* controller
 );
 
-/* 清空参考历史、误差计数与保护/急停锁存；非零返回INVALID_ARGUMENT。 */
+/* 清空参考历史、误差计数与保护/急停锁存；若reset前处于故障/保持/急停，
+ * 下一有效观测须经三次平滑限速重使能(rearm_in_progress→ok)才恢复运动。
+ * 非零返回INVALID_ARGUMENT。 */
 WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_reset(
+    WheelLegJointTrackingController* controller
+);
+
+/* 独立急停入口：只锁存急停请求，不依赖普通跟踪配置或观测/参考有效性；
+ * 下一周期update即使传入非法普通配置、无效状态或过期观测也会输出腿保持/轮速0。
+ * controller为NULL返回INVALID_ARGUMENT；成功返回OK。 */
+WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_request_emergency_stop(
     WheelLegJointTrackingController* controller
 );
 
 /*
  * 原始观测入口：先用与统一控制器相同的 WheelLegStateEstimator 转RobotState，
  * 再执行配置/时效/参考/误差/限速/变化率/保护检查。now_s 为当前控制时刻。
- * 成功/参考或保护失败/观测超时写动作并在diagnostics.action_written显式标记；
- * 无效状态/无效配置失败不写动作且action_written=0。急停锁存后独立于配置/观测有效性，
- * 仍写腿保持/轮速0动作；观测超时也写腿保持/轮速0并累计持续丢失锁存；
+ * 成功/参考或保护失败/观测超时或无效状态写动作并在diagnostics.action_written显式标记；
+ * 无效状态也走观测故障保护：轮速0、腿保持最后可信指令/默认站姿并累计观测丢失计数；
+ * 仅无效普通配置不写动作(action_written=0)。急停锁存后独立于配置/观测有效性，
+ * 仍写腿保持/轮速0动作；故障reset后平滑限速重使能状态为REARM_IN_PROGRESS=16；
  * 所有可定位的错误路径同步diagnostics.last_status与update_count。
  */
 WHEEL_LEG_JOINT_TRACKING_API int wheelleg_joint_tracking_update_observation(

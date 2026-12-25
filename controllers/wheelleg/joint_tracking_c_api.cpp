@@ -201,13 +201,26 @@ int wheelleg_joint_tracking_reset(WheelLegJointTrackingController* controller) {
     return WHEEL_LEG_JOINT_TRACKING_OK;
 }
 
+/// @brief 独立锁存急停请求；不校验普通配置，下一周期必写腿保持/轮速0。
+/// @param controller 跟踪控制器；NULL返回INVALID_ARGUMENT。
+/// @return 成功返回OK，否则INVALID_ARGUMENT。
+int wheelleg_joint_tracking_request_emergency_stop(
+    WheelLegJointTrackingController* controller
+) {
+    if (controller == nullptr) {
+        return WHEEL_LEG_JOINT_TRACKING_INVALID_ARGUMENT;
+    }
+    controller->tracking.request_emergency_stop();
+    return WHEEL_LEG_JOINT_TRACKING_OK;
+}
+
 /// @brief 原始观测→估计器→JointTrackingController 的 C ABI 周期入口。
 /// @param controller 跟踪控制器句柄。
 /// @param observation 统一控制器 C 原始观测（16槽旧布局，按 joint_count=12填活动槽）。
 /// @param now_s 当前控制时刻，单位s；用于观测年龄。
 /// @param reference 12-DOF关节/轮参考。
 /// @param config 跟踪约束/阈值/急停请求。
-/// @param action 成功/参考或保护类失败时写入；配置/状态/过期类失败保持不变。
+/// @param action 成功/参考或保护类失败、无效/过期观测和急停时写入；仅无效普通配置保持不变。
 /// @param diagnostics 最近一次诊断输出。
 /// @return WHEEL_LEG_JOINT_TRACKING_*状态。
 int wheelleg_joint_tracking_update_observation(
@@ -231,14 +244,13 @@ int wheelleg_joint_tracking_update_observation(
         return WHEEL_LEG_JOINT_TRACKING_INVALID_CONFIG;
     }
     const bool emergency_requested = config->emergency_stop_requested == 1U;
-    if (!emergency_requested &&
-        (observation->valid > 1U || reference->valid > 1U)) {
-        const JointTrackingStatus rejected = observation->valid > 1U
-            ? JointTrackingStatus::invalid_state
-            : JointTrackingStatus::invalid_reference;
-        (void)controller->tracking.record_rejected_update(rejected);
+    // 原始无效观测不提前返回：转成无效RobotState送入同一观测故障停车路径。
+    // 只有观测本身有效(valid<=1)但原始参考标志非法时才在映射前拒绝且不写动作。
+    if (!emergency_requested && observation->valid <= 1U && reference->valid > 1U) {
+        (void)controller->tracking.record_rejected_update(
+            JointTrackingStatus::invalid_reference);
         from_cpp_diagnostics(controller->tracking.diagnostics(), *diagnostics);
-        return static_cast<int>(rejected);
+        return WHEEL_LEG_JOINT_TRACKING_INVALID_REFERENCE;
     }
     const RobotConfig robot = kairtos::wheelleg::make_wheelleg_12dof_config();
     const RobotObservation raw = to_cpp_observation(*observation);

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -98,12 +99,29 @@ PROTECTION_SCENARIOS = (
         "description": "drive at 3 rad/s for 1 s, then stale observation 3 s without emergency -> wheel stop protection",
     },
     {
+        "name": "moving_nan_observation",
+        "duration_s": 4.0,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "pre_wheel_speed_rad_s": 3.0,
+        "description": "drive at 3 rad/s for 1 s, then inject NaN into one leg encoder observation for 3 s without emergency -> wheel stop protection",
+    },
+    {
         "name": "observation_timeout_recovery",
         "duration_s": 2.5,
         "trigger_s": 1.0,
         "recovery_s": 1.04,
         "pre_wheel_speed_rad_s": 3.0,
         "description": "drive at 3 rad/s, stale observation for 2 cycles, then fresh valid observation recovery",
+    },
+    {
+        "name": "post_fault_rearm_flow",
+        "duration_s": 4.5,
+        "trigger_s": 1.0,
+        "recovery_s": None,
+        "fault_clear_s": 2.0,
+        "pre_wheel_speed_rad_s": 0.0,
+        "description": "stale observation triggers persistent fault; explicit reset at 2 s then smooth rate-limited rearm and re-enable 3 rad/s drive",
     },
     {
         "name": "emergency_with_stale_observation",
@@ -257,19 +275,47 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
         samples = int(round(duration_s / TRACKING_PERIOD_S)) + 1
         last_action = None
         emergency_sent = False
+        fault_clear_s = scenario.get("fault_clear_s")
+        reset_done = False
+        rearm_completed = False
         for sample in range(samples):
             time_s = sample * TRACKING_PERIOD_S
             observation = model.observe()
+            nan_observation_injected = False
+            if (
+                name == "moving_nan_observation"
+                and time_s >= trigger_s - 1e-9
+            ):
+                corrupted_positions = np.array(
+                    observation.leg_joint_positions_rad, dtype=np.float64
+                ).copy()
+                corrupted_positions[1] = np.nan
+                observation = replace(
+                    observation, leg_joint_positions_rad=corrupted_positions
+                )
+                nan_observation_injected = True
             if time_s < trigger_s - 1e-9:
                 phase = "pre_trigger"
             elif recovery_s is not None and time_s >= float(recovery_s) - 1e-9:
                 phase = "recovery"
+            elif (
+                fault_clear_s is not None
+                and time_s >= float(fault_clear_s) - 1e-9
+            ):
+                phase = "rearmed" if rearm_completed else "rearm"
             else:
                 phase = "hold"
             positions = np.zeros(12, dtype=np.float64)
             positions[:8] = default_positions
             velocities = np.zeros(12, dtype=np.float64)
             velocities[8:12] = pre_wheel_speed
+            if (
+                name == "post_fault_rearm_flow"
+                and fault_clear_s is not None
+                and time_s >= float(fault_clear_s) - 1e-9
+                and rearm_completed
+            ):
+                velocities[8:12] = 3.0
             reference_valid = True
             if name == "persistent_ik_failure_hold" and time_s >= trigger_s - 1e-9:
                 reference_valid = False
@@ -295,6 +341,13 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
             ):
                 now_s += 0.10 + 0.05
                 stale_injected = True
+            elif (
+                name == "post_fault_rearm_flow"
+                and fault_clear_s is not None
+                and trigger_s - 1e-9 <= time_s < float(fault_clear_s) - 1e-9
+            ):
+                now_s += 0.10 + 0.05
+                stale_injected = True
             config = None
             if (
                 name in ("emergency_hold", "emergency_with_stale_observation")
@@ -302,9 +355,22 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
             ):
                 config = {"emergency_stop_requested": True}
                 emergency_sent = True
+            if (
+                name == "post_fault_rearm_flow"
+                and fault_clear_s is not None
+                and time_s >= float(fault_clear_s) - 1e-9
+                and not reset_done
+            ):
+                tracker.reset()
+                reset_done = True
             result = tracker.update(
                 observation, reference, now_s=now_s, config=config
             )
+            if (
+                name == "post_fault_rearm_flow"
+                and reset_done and result["status"] == 0
+            ):
+                rearm_completed = True
             diagnostics = result["diagnostics"]
             if result["action_written"]:
                 last_action = result["action"]
@@ -329,6 +395,7 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
                 "action_written": int(bool(result["action_written"])),
                 "reference_valid": int(reference_valid),
                 "stale_injected": int(stale_injected),
+                "nan_observation_injected": int(nan_observation_injected),
                 "base_position_x_m": float(observation.base_position_m[0]),
                 "base_position_y_m": float(observation.base_position_m[1]),
                 "base_height": float(observation.base_position_m[2]),
@@ -346,6 +413,12 @@ def _run_protection_scenarios(model: WheelLegModel) -> list[dict]:
                 ),
                 "max_velocity_error_rad_s": float(
                     diagnostics["max_velocity_error_rad_s"]
+                ),
+                "max_command_rate_rad_s": float(
+                    diagnostics["max_command_rate_rad_s"]
+                ),
+                "max_command_step_rad": float(
+                    diagnostics["max_command_step_rad"]
                 ),
                 "consecutive_reference_loss_cycles": int(
                     diagnostics["consecutive_reference_loss_cycles"]
@@ -459,6 +532,24 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
     )
     last_status = hold_rows[-1]["tracking_status"]
     first_status = hold_rows[0]["tracking_status"]
+    fault_clear_s = spec.get("fault_clear_s")
+    post_clear_rows = [
+        row for row in scenario_rows
+        if fault_clear_s is not None
+        and row["time_s"] >= float(fault_clear_s) - 1e-9
+    ]
+    rearm_completed_at = next(
+        (row["time_s"] for row in post_clear_rows if row["tracking_status"] == "ok"),
+        None,
+    )
+    rearm_completed = rearm_completed_at is not None
+    rearm_in_progress_cycles = sum(
+        row["tracking_status"] == "rearm_in_progress" for row in post_clear_rows
+    )
+    max_rearm_command_rate = max(
+        (float(row["max_command_rate_rad_s"]) for row in post_clear_rows),
+        default=0.0,
+    )
     status_ok = {
         "emergency_hold": (
             first_status == "emergency_stop" and
@@ -489,11 +580,28 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
             first_target_wheel_speed == 0.0 and
             abs(pre_target_wheel_speed - 3.0) < 1e-12
         ),
+        "moving_nan_observation": (
+            status_counts.get("invalid_state", 0) >= 1 and
+            last_status == "persistent_observation_loss" and
+            bool(hold_rows[-1]["observation_loss_latched"]) and
+            all(row["action_written"] == 1 for row in hold_rows) and
+            first_target_wheel_speed == 0.0 and
+            abs(pre_target_wheel_speed - 3.0) < 1e-12
+        ),
         "observation_timeout_recovery": (
             status_counts.get("stale_observation", 0) >= 1 and
             status_counts.get("ok", 0) >= 1 and
             not any(row["observation_loss_latched"] for row in scenario_rows) and
             all(row["action_written"] == 1 for row in hold_rows)
+        ),
+        "post_fault_rearm_flow": (
+            status_counts.get("stale_observation", 0) >= 1 and
+            status_counts.get("persistent_observation_loss", 0) >= 1 and
+            rearm_in_progress_cycles >= 1 and
+            rearm_completed and
+            status_counts.get("command_rate_exceeded", 0) == 0 and
+            not bool(hold_rows[-1]["observation_loss_latched"]) and
+            bool(hold_rows[-1]["emergency_stop_latched"]) is False
         ),
         "emergency_with_stale_observation": (
             first_status == "emergency_stop" and
@@ -556,6 +664,17 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
         ) * 1000.0,
         "fl_wheel_velocity_at_end_rad_s": float(
             hold_rows[-1]["wheel_velocity_0"]
+        ),
+        "fault_clear_time_s": spec.get("fault_clear_s"),
+        "rearm_completed": rearm_completed,
+        "rearm_completed_time_s": rearm_completed_at,
+        "rearm_in_progress_cycles": int(rearm_in_progress_cycles),
+        "max_command_rate_during_rearm_rad_s": max_rearm_command_rate,
+        "command_rate_exceeded_cycles": int(
+            status_counts.get("command_rate_exceeded", 0)
+        ),
+        "nan_observation_injected_samples": int(
+            sum(row["nan_observation_injected"] for row in hold_rows)
         ),
         "status_behavior_ok": bool(status_ok),
         "passed": bool(passed),

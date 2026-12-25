@@ -32,6 +32,7 @@ enum class JointTrackingStatus : std::uint8_t {
     invalid_argument = 13,        ///< C ABI 空句柄/空必需指针。
     persistent_reference_loss = 14, ///< 参考持续不可用超过 max_reference_loss_cycles，锁存保持直到 reset。
     persistent_observation_loss = 15, ///< 观测持续超时超过 max_observation_loss_cycles，锁存停车保护直到 reset。
+    rearm_in_progress = 16,         ///< reset 后正在执行限速平滑站姿恢复轨迹，尚未允许正常运动。
 };
 
 /// 跟踪约束、误差阈值和保护参数；数值单位均为机器人统一 SI 单位。
@@ -109,8 +110,11 @@ public:
     /// @return 急停请求当前是否锁存。
     bool emergency_stop_latched() const noexcept;
 
+    /// @return 故障 reset 后是否需要下一有效观测启动限速平滑站姿重使能。
+    bool rearm_required() const noexcept;
+
     /// 记录C ABI在映射/转换前拒绝的输入并同步诊断；不写动作、不改变已有保护锁存。
-    /// @param status C ABI返回的明确状态（如invalid_reference/invalid_state/invalid_config）。
+    /// @param status C ABI返回的明确状态（如invalid_reference/invalid_config）。
     /// @return 原样返回 status，便于 return controller->tracking.record_rejected_update(status)。
     JointTrackingStatus record_rejected_update(JointTrackingStatus status) noexcept;
 
@@ -119,9 +123,9 @@ public:
     /// @param reference 12-DOF 关节/轮目标参考。
     /// @param config 12-DOF RobotConfig；腿 position、轮 velocity 模式。
     /// @param tracking 跟踪约束、误差阈值和保护参数。
-    /// @param action 成功、参考/限位/保护类失败、观测超时和急停时写完整安全动作（含轮速0）；
-    ///               仅无效配置/无效状态失败时保持调用者传入的 action 不变；诊断action_written明确标记。
-    /// @return ok 或明确失败状态；不会抛出异常，核心路径无动态分配。
+    /// @param action 成功、参考/限位/保护类失败、观测超时/无效状态和急停时写完整安全动作（含轮速0）；
+    ///               仅无效配置失败时保持调用者传入的 action 不变；诊断action_written明确标记。
+    /// @return ok、rearm_in_progress 或明确失败状态；不会抛出异常，核心路径无动态分配。
     JointTrackingStatus update(
         const RobotState& state,
         const JointReference& reference,
@@ -191,15 +195,21 @@ private:
     JointTrackingDiagnostics diagnostics_{}; ///< 最近一次调用的诊断。
     std::array<double, kMaxJointCount> last_command_position_rad_{}; ///< 上一有效腿部指令角。
     std::array<double, kMaxJointCount> held_position_rad_{}; ///< 一次性锁存的保持目标角。
+    std::array<double, kMaxJointCount> rearm_start_position_rad_{}; ///< 重使能起点（实际关节角）。
+    std::array<double, kMaxJointCount> rearm_target_position_rad_{}; ///< 重使能终点（请求站姿角）。
     std::uint32_t consecutive_error_cycles_ = 0U; ///< 连续跟踪误差超阈值周期数。
     std::uint32_t consecutive_reference_loss_cycles_ = 0U; ///< 连续参考丢失周期数。
     std::uint32_t consecutive_observation_loss_cycles_ = 0U; ///< 连续观测超时周期数。
+    std::uint32_t rearm_elapsed_cycles_ = 0U; ///< 当前重使能平滑轨迹已执行周期数。
+    std::uint32_t rearm_total_cycles_ = 0U; ///< 当前重使能平滑轨迹总周期数。
     bool has_last_command_ = false; ///< 是否已有可比较的上一腿部指令。
     bool has_held_target_ = false; ///< 是否已锁存保持目标。
     bool tracking_error_latched_ = false; ///< 跟踪误差保护锁存。
     bool emergency_stop_latched_ = false; ///< 急停锁存。
     bool reference_loss_latched_ = false; ///< 持续参考丢失锁存。
     bool observation_loss_latched_ = false; ///< 持续观测丢失锁存。
+    bool rearm_required_ = false; ///< 故障reset后需要显式平滑重使能。
+    bool rearm_active_ = false; ///< 已收到有效观测并启动重使能轨迹。
 };
 
 }  // namespace kairtos::wheelleg
