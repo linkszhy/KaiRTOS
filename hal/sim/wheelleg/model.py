@@ -98,6 +98,8 @@ class WheelLegObservation:
     wheel_center_model_residual_m: np.ndarray | None = None  # (4,) 路径A与B几何中心位置残差范数。
     wheel_contact_flags: np.ndarray | None = None     # (4,) 与wheel_contact_mask bit0..3一致的独立接触标志。
     ground_z_m: float = 0.0                           # 地面平面世界z，单位m。
+    wheel_fk_available: bool = False                   # D11路径A是否可用；16DOF参考模型明确不可用。
+    wheel_fk_profile: str | None = None                # 路径A对应profile；当前仅"12dof"，否则None。
 
     @property
     def tilt_rad(self) -> float:
@@ -449,26 +451,34 @@ class WheelLegModel:
             if bit2 and body1 not in self._robot_body_ids:
                 wheel_contact_mask |= bit2
 
-        # D11路径A：仅用实际关节角做正运动学(含碰撞圆柱中心偏移)，再用当前机身
-        # 位姿将其变换到世界系。路径B独立读取MuJoCo编译几何geom_xpos作真值。
-        active_leg_angles = np.array(
-            [
-                leg_positions[index]
-                for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]
-            ],
-            dtype=np.float64,
-        )
-        # 一次批量8角度FK完成四腿，避免每帧4次ctypes调用的开销。
-        if self._kinematics is None:
-            self._kinematics = KinematicsAdapter()
-        wheel_center_body = self._kinematics.forward(active_leg_angles)
-        base_position = np.asarray(
-            self.data.qpos[
-                self._base_qpos_adr:self._base_qpos_adr + 3
-            ],
-            dtype=np.float64,
-        )
-        wheel_center_world = base_position + (rotation @ wheel_center_body.T).T
+        # D11路径A只对12-DOF固定髋外展模型成立：实际关节角→C++平面2-DOF FK
+        # (含碰撞圆柱中心偏移)→当前机身位姿变换。16-DOF参考模型有活动髋外展，
+        # 不能套用该FK；此时明确标记路径A不可用，避免返回错误的运动学预测。
+        wheel_center_body = None
+        wheel_center_world = None
+        wheel_fk_available = self.profile == PROFILE_12DOF
+        if wheel_fk_available:
+            active_leg_angles = np.array(
+                [
+                    leg_positions[index]
+                    for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]
+                ],
+                dtype=np.float64,
+            )
+            # 一次批量8角度FK完成四腿，避免每帧4次ctypes调用的开销。
+            if self._kinematics is None:
+                self._kinematics = KinematicsAdapter()
+            wheel_center_body = self._kinematics.forward(active_leg_angles)
+            base_position = np.asarray(
+                self.data.qpos[
+                    self._base_qpos_adr:self._base_qpos_adr + 3
+                ],
+                dtype=np.float64,
+            )
+            wheel_center_world = base_position + (
+                rotation @ wheel_center_body.T
+            ).T
+        # 路径B不依赖12-DOF FK，对16-DOF参考模型同样可用的MuJoCo几何真值。
         geom_ids = self._wheel_collision_geom_ids
         geom_center_world = np.asarray(
             self.data.geom_xpos[geom_ids], dtype=np.float64
@@ -487,13 +497,17 @@ class WheelLegModel:
             np.maximum(0.0, 1.0 - axis_z_abs * axis_z_abs)
         )
         ground_z = float(self.data.geom_xpos[self._floor_geom_id, 2])
-        lowest_a = wheel_center_world[:, 2] - vertical_extent
         lowest_b = geom_center_world[:, 2] - vertical_extent
-        wheel_ground_gap = lowest_a - ground_z
         geom_ground_gap = lowest_b - ground_z
-        model_residual = np.linalg.norm(
-            wheel_center_world - geom_center_world, axis=1
-        )
+        if wheel_center_world is not None:
+            lowest_a = wheel_center_world[:, 2] - vertical_extent
+            wheel_ground_gap = lowest_a - ground_z
+            model_residual = np.linalg.norm(
+                wheel_center_world - geom_center_world, axis=1
+            )
+        else:
+            wheel_ground_gap = None
+            model_residual = None
         wheel_contact_flags = np.array(
             [(int(wheel_contact_mask) >> index) & 1 for index in range(4)],
             dtype=np.int64,
@@ -530,6 +544,8 @@ class WheelLegModel:
             wheel_center_model_residual_m=model_residual,
             wheel_contact_flags=wheel_contact_flags,
             ground_z_m=ground_z,
+            wheel_fk_available=wheel_fk_available,
+            wheel_fk_profile="12dof" if wheel_fk_available else None,
         )
 
     def policy_observation(

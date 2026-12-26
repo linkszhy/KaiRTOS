@@ -1867,6 +1867,8 @@ def run_observation_sync_probe() -> dict:
                 stepped_first.wheel_contact_flags
             )) == int(stepped_first.wheel_contact_mask)
         ),
+        "wheel_fk_available": bool(stepped_first.wheel_fk_available),
+        "wheel_fk_profile": stepped_first.wheel_fk_profile,
         "max_fk_geom_center_residual_mm": float(
             np.max(stepped_first.wheel_center_model_residual_m) * 1000.0
         ),
@@ -1880,6 +1882,44 @@ def run_observation_sync_probe() -> dict:
         "stepped_wheel_ground_gap_mm": [
             float(value) * 1000.0 for value in stepped_first.wheel_ground_gap_m
         ],
+    }
+
+
+def run_16dof_observation_probe() -> dict:
+    """验证16DOF参考模型不误用12DOF FK，并仍提供其MuJoCo几何真值。
+
+    返回：
+        设置FL髋外展0.2rad后的profile、FK可用性、路径A空值状态、
+        路径B轮心/轮地间隙/接触真值的探针字典。
+    """
+    model = WheelLegModel(profile="16dof_reference")
+    joint_id = model._joint_ids["fl_hip_abduction_joint"]
+    qpos_adr = int(model.model.jnt_qposadr[joint_id])
+    model.data.qpos[qpos_adr] = 0.2
+    observation = model.observe()
+    return {
+        "profile": model.profile,
+        "dof": model.dof,
+        "fl_hip_abduction_rad": float(model.data.qpos[qpos_adr]),
+        "wheel_fk_available": bool(observation.wheel_fk_available),
+        "wheel_fk_profile": observation.wheel_fk_profile,
+        "path_a_is_null": bool(
+            observation.wheel_center_body_m is None and
+            observation.wheel_center_world_m is None and
+            observation.wheel_ground_gap_m is None and
+            observation.wheel_center_model_residual_m is None
+        ),
+        "truth_centers_finite": bool(np.isfinite(
+            observation.wheel_geom_center_world_m
+        ).all()),
+        "truth_gaps_finite": bool(np.isfinite(
+            observation.wheel_geom_ground_gap_m
+        ).all()),
+        "truth_ground_gap_mm": [
+            float(value) * 1000.0 for value in observation.wheel_geom_ground_gap_m
+        ],
+        "contact_mask": int(observation.wheel_contact_mask),
+        "contact_flags": [int(value) for value in observation.wheel_contact_flags],
     }
 
 
@@ -2391,6 +2431,13 @@ def main() -> int:
         if name == "contact_probe":
             probe = run_observation_sync_probe()
             (directory / "contact_probe.json").write_text(
+                json.dumps(probe, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            return 0
+        if name == "abduction_probe":
+            probe = run_16dof_observation_probe()
+            (directory / "abduction_probe.json").write_text(
                 json.dumps(probe, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )

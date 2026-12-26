@@ -586,6 +586,8 @@ powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1 -He
 
 CI 仍 `make -j2 check`、`make compare`、`make wheelleg-experiment`、`make wheelleg-kinematics-test`。
 
+**新环境/空构建目录依赖**：`make wheelleg-experiment` 显式依赖 `$(WHEEL_LEG_CONTROLLER_LIB) wheelleg-kinematics-lib`；`make wheelleg-sim` 同样依赖两个动态库；`wheelleg-controller-test` 也补上 `wheelleg-kinematics-lib`。Windows `start_wheelleg.ps1` 不论 `-Controller` 选 unified/reference/cpp，都会先构建或复用 `libwheelleg_kinematics.dll`，再按需构建控制器 DLL；D11 `observe()` 首次计算路径A时才加载该运动学库。因此从空 `build/` 直接运行实验或启动查看器，不会因原先只建速度控制器库而报“未找到正运动学动态库”。
+
 ## 10. D11：接触状态观测与动力学分析
 
 ### 10.1 观测时间同步复核
@@ -615,6 +617,8 @@ CI 仍 `make -j2 check`、`make compare`、`make wheelleg-experiment`、`make wh
 - `wheel_geom_center_world_m`：**路径B**。独立读取MuJoCo编译碰撞圆柱的`geom_xpos`世界系几何中心，是仿真真值；
 - `wheel_center_model_residual_m`：两条路径同一物理参考点的三维位置残差范数。必须比较“轮碰撞圆柱几何中心”，不能拿轮轴原点与几何中心直接比较，否则会引入约40.7mm系统性误差；
 - `wheel_center_world_m`/`wheel_center_body_m`形状均为(4,3)，统一轮序FL/FR/RL/RR=0/1/2/3。
+
+**模型类型严格区分**：路径A的C++ FK是固定髋外展的12-DOF平面二连杆模型，只对`profile=="12dof"`计算并令`wheel_fk_available=true`、`wheel_fk_profile="12dof"`。16-DOF参考模型的髋外展可活动，若套用12-DOF FK会忽略外展角；因此16-DOF下`wheel_fk_available=false`、`wheel_fk_profile=None`，并明确将`wheel_center_body_m/wheel_center_world_m/wheel_ground_gap_m/wheel_center_model_residual_m`设为`None`，不输出错误残差/间隙。**路径B不依赖12-DOF FK，仍对16-DOF可用**：`wheel_geom_center_world_m`、`wheel_geom_ground_gap_m`、`wheel_contact_flags`继续从MuJoCo几何真值输出。实测16-DOF FL髋外展0.2rad时，旧错误12DOF FK会给出约80.48mm残差/错误负间隙；修复后路径A明确不可用，MuJoCo几何真值FL轮地间隙为`+24.935846mm`、contact mask14（FL离地），与独立测试一致。
 
 实测三实验603周期全部有限，路径A/B最大残差约`1.111e-12 mm`（`contact_probe`约`6.94e-14 mm`），证明坐标系与几何常数一致。
 
@@ -659,6 +663,7 @@ CSV新增四轮全部记录：`wheel_world_x_m_i`、`wheel_world_y_m_i`、`wheel
 - 四轮世界坐标、间隙、残差全有限；路径A/B残差<1e-6mm；`wheel_contact_i`逐周期等于mask；
 - 固定/自由抬轮稳态严格25帧且t=1.52–2.00s；静态最后1s共51帧；RMSE按新定义更新；
 - 固定与自由实验均生成轮地间隙；自由事件完整、五阶段/四子图SVG和JSON写入并通过解析；
+- `abduction_probe`：16DOF参考模型FL髋外展0.2rad，`wheel_fk_available=false`/路径A四字段均为None，路径B几何真值仍有限且FL间隙+24.9358mm、mask14；明确不复用12DOF FK；
 - 主603周期数据、保护1785周期数据及报告、5个SVG重复运行SHA-256一致；原有10项基础运动实验（Phase-1）及10项保护场景全部通过。
 
 ## 11. 限制与后续

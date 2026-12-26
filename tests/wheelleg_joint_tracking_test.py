@@ -513,6 +513,8 @@ def test_observation_sync_probe() -> None:
           probe["actuator_torques_same_time"],
           "observe is non-advancing and consecutive reads of one state are identical")
     check(probe["new_wheel_fields_all_finite"] and
+          probe["wheel_fk_available"] and
+          probe["wheel_fk_profile"] == "12dof" and
           probe["wheel_world_shape"] == [4, 3] and
           probe["wheel_ground_gap_shape"] == [4] and
           probe["contact_flags_match_mask"] and
@@ -523,6 +525,37 @@ def test_observation_sync_probe() -> None:
     print(
         "PASS D11 observation sync / non-advancing observe / repeated-read identical / "
         f"FK-geom residual {probe['max_fk_geom_center_residual_mm']:.3e} mm"
+    )
+
+
+def test_16dof_observation_probe() -> None:
+    """验证16DOF参考模型不复用12DOF FK，但保留可用的MuJoCo几何真值。"""
+    with tempfile.TemporaryDirectory(
+        prefix="wheelleg_abduction_probe_", dir=str(ROOT / "build")
+    ) as temp_name:
+        completed = subprocess.run(
+            [sys.executable, "-m", "hal.sim.wheelleg.tracking_experiments",
+             "--worker", "abduction_probe", temp_name],
+            cwd=str(ROOT), text=True, capture_output=True, check=False,
+        )
+        check(completed.returncode == 0,
+              f"abduction probe worker failed: {completed.stdout}\n{completed.stderr}")
+        probe = json.loads(
+            (Path(temp_name) / "abduction_probe.json").read_text(encoding="utf-8")
+        )
+    check(probe["profile"] == "16dof_reference" and probe["dof"] == 16 and
+          abs(probe["fl_hip_abduction_rad"] - 0.2) < 1e-12 and
+          not probe["wheel_fk_available"] and
+          probe["wheel_fk_profile"] is None and
+          probe["path_a_is_null"],
+          "16DOF observation explicitly marks 12DOF path-A FK unavailable (no wrong residual/gap)")
+    check(probe["truth_centers_finite"] and probe["truth_gaps_finite"] and
+          abs(probe["truth_ground_gap_mm"][0] - 24.93584647) < 1e-6 and
+          probe["contact_mask"] == 14 and probe["contact_flags"] == [0, 1, 1, 1],
+          "16DOF MuJoCo geometry truth still gives FL gap ~24.94mm and mask14 at abduction0.2rad")
+    print(
+        "PASS D11 16DOF profile / 12DOF FK marked unavailable / "
+        f"MuJoCo truth FL gap {probe['truth_ground_gap_mm'][0]:.3f} mm / mask14"
     )
 
 
@@ -1024,6 +1057,7 @@ def main() -> int:
     test_joint_tracking_adapter_statuses()
     test_invalid_state_rearm_and_frozen_clock()
     test_observation_sync_probe()
+    test_16dof_observation_probe()
     test_three_dynamics_experiments()
     print(
         "PASS wheelleg joint tracking and dynamics validation / "

@@ -89,7 +89,7 @@ $(WHEEL_LEG_ARCHITECTURE_TEST): tests/wheelleg_controller_architecture_test.cpp 
 		tests/wheelleg_controller_architecture_test.cpp $(WHEEL_LEG_CONTROLLER_OBJECTS) \
 		-lm -o $@
 
-wheelleg-controller-test: $(WHEEL_LEG_CONTROLLER_TEST) $(WHEEL_LEG_ARCHITECTURE_TEST) $(WHEEL_LEG_CONTROLLER_LIB)
+wheelleg-controller-test: $(WHEEL_LEG_CONTROLLER_TEST) $(WHEEL_LEG_ARCHITECTURE_TEST) $(WHEEL_LEG_CONTROLLER_LIB) wheelleg-kinematics-lib
 	./$(WHEEL_LEG_CONTROLLER_TEST)
 	./$(WHEEL_LEG_ARCHITECTURE_TEST)
 	$(PYTHON) tests/wheelleg_controller_test.py
@@ -97,7 +97,7 @@ wheelleg-controller-test: $(WHEEL_LEG_CONTROLLER_TEST) $(WHEEL_LEG_ARCHITECTURE_
 	$(PYTHON) tests/wheelleg_acceptance_test.py
 	$(PYTHON) tests/wheelleg_visual_session_test.py
 
-wheelleg-experiment: $(WHEEL_LEG_CONTROLLER_LIB)
+wheelleg-experiment: $(WHEEL_LEG_CONTROLLER_LIB) wheelleg-kinematics-lib
 	$(PYTHON) -m hal.sim.wheelleg.experiments --output results/wheelleg_phase1
 
 -include $(WHEEL_LEG_CONTROLLER_OBJECTS:.o=.d)

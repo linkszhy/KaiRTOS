@@ -49,7 +49,7 @@ check: c-test all wheelleg-controller-test wheelleg-kinematics-test
 clean:
 	rm -rf build
 
-wheelleg-sim:
+wheelleg-sim: $(WHEEL_LEG_CONTROLLER_LIB) wheelleg-kinematics-lib
 	$(PYTHON) -m hal.sim.wheelleg --viewer
 
 wheelleg-check: wheelleg-controller-test wheelleg-kinematics-test

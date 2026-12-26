@@ -8,7 +8,7 @@
 脚本做这些事：
 1. 找到系统 Python，创建项目自己的 .venv 虚拟环境；
 2. 首次运行时安装 requirements.txt 里的 MuJoCo 依赖；
-3. 如选择 -Controller cpp，构建或复用 C++ 控制器 DLL；
+3. 构建或复用 C++ 12-DOF 正运动学 DLL 与控制器 DLL（D11 observe 需要运动学库）；
 4. 启动 python -m hal.sim.wheelleg --viewer。
 不会修改全局 Python 环境。
 #>
@@ -104,6 +104,15 @@ if ($LASTEXITCODE -ne 0) {
 
 # 选择 C++ 控制器时先增量构建 DLL；构建失败不会回退成另一套算法，避免误把
 # reference 的结果当作 C++ 控制器的实验数据。
+# D11 的 WheelLegModel.observe() 首次读取轮心几何时按需加载运动学库；即使选择
+# reference 控制器也需要它，因此两个动态库都在启动前显式准备。
+$KinematicsBuilder = Join-Path $PSScriptRoot 'build_wheelleg_kinematics.ps1'
+Write-Host '检查 C++ 12-DOF 正运动学动态库 ...'
+& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $KinematicsBuilder
+if ($LASTEXITCODE -ne 0) {
+    Stop-WithError 'C++ 正运动学动态库构建失败，请先修复上面的 g++ 错误。'
+}
+
 if ($Controller -ne 'reference') {
     $Builder = Join-Path $PSScriptRoot 'build_wheelleg_controller.ps1'
     Write-Host '检查 C++ 控制器动态库 ...'
