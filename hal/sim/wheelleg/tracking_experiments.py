@@ -832,17 +832,26 @@ def _summarize_protection(rows: list[dict], spec: dict) -> dict:
     }
 
 
-def _write_dashboard_svg(path: Path, title: str, panels: list[dict]) -> None:
+def _write_dashboard_svg(
+    path: Path,
+    title: str,
+    panels: list[dict],
+    *,
+    subtitle: str | None = None,
+    phase_bands: list[dict] | None = None,
+) -> None:
     """绘制每面板独立时间轴的多面板SVG曲线报告。
 
-    参数：
-        path: 输出SVG路径。
-        title: 总标题。
-        panels: 每项含 title、ylabel、times、series(label/color/values/dash)，可选 hlines。
+        参数：
+            path: 输出SVG路径。
+            title: 总标题。
+            panels: 每项含 title、ylabel、times、series(label/color/values/dash)，可选 hlines。
+            subtitle: 可选副标题，用于标注关键事件时刻。
+            phase_bands: 可选轨迹阶段色带（start/end/label/color），在四子图上方共享标记。
     """
     width = 1180
     panel_height = 235
-    top_margin = 58
+    top_margin = 58 + (10 if subtitle else 0) + (26 if phase_bands else 0)
     bottom_margin = 38
     left, right = 92, 34
     plot_width = width - left - right
@@ -854,6 +863,33 @@ def _write_dashboard_svg(path: Path, title: str, panels: list[dict]) -> None:
         f'<text x="{width/2}" y="30" text-anchor="middle" '
         f'font-family="sans-serif" font-size="21" fill="#111">{title}</text>',
     ]
+    if subtitle:
+        elements.append(
+            f'<text x="{width/2}" y="49" text-anchor="middle" '
+            f'font-family="sans-serif" font-size="12" fill="#475569">{subtitle}</text>'
+        )
+    if phase_bands:
+        band_times = np.asarray(panels[0]["times"], dtype=np.float64)
+        band_x_min = float(np.min(band_times))
+        band_x_max = float(np.max(band_times))
+        band_y = top_margin - 22
+        for band_index, band in enumerate(phase_bands):
+            band_x0 = left + (float(band["start"]) - band_x_min) / (
+                band_x_max - band_x_min
+            ) * plot_width
+            band_x1 = left + (float(band["end"]) - band_x_min) / (
+                band_x_max - band_x_min
+            ) * plot_width
+            band_color = band.get("color", "#e2e8f0" if band_index % 2 == 0 else "#f1f5f9")
+            elements.append(
+                f'<rect x="{band_x0:.2f}" y="{band_y}" width="{band_x1 - band_x0:.2f}" '
+                f'height="16" fill="{band_color}" stroke="#94a3b8" stroke-width="0.6"/>'
+            )
+            elements.append(
+                f'<text x="{(band_x0 + band_x1) / 2:.2f}" y="{band_y + 12}" '
+                'text-anchor="middle" font-family="sans-serif" font-size="9" '
+                f'fill="#334155">{band["label"]}</text>'
+            )
     for panel_index, panel in enumerate(panels):
         panel_top = top_margin + panel_index * panel_height
         plot_height = panel_height - 72
@@ -911,11 +947,42 @@ def _write_dashboard_svg(path: Path, title: str, panels: list[dict]) -> None:
                 f'x2="{x_pixel:.2f}" y2="{panel_top + 26 + plot_height}" '
                 'stroke="#eef2f7" stroke-width="1"/>'
             )
+        if phase_bands:
+            boundaries = sorted({
+                float(band[key]) for band in phase_bands for key in ("start", "end")
+            })
+            for boundary in boundaries:
+                if boundary < x_min - 1e-12 or boundary > x_max + 1e-12:
+                    continue
+                x_pixel = x_coord(boundary)
+                elements.append(
+                    f'<line x1="{x_pixel:.2f}" y1="{panel_top + 26}" '
+                    f'x2="{x_pixel:.2f}" y2="{panel_top + 26 + plot_height}" '
+                    'stroke="#64748b" stroke-width="1" stroke-dasharray="3 3"/>'
+                )
         for series in panel["series"]:
-            points = " ".join(
-                f'{x_coord(float(t)):.2f},{y_coord(float(v)):.2f}'
-                for t, v in zip(times, series["values"])
-            )
+            series_times = np.asarray(times, dtype=np.float64)
+            series_values = np.asarray(series["values"], dtype=np.float64)
+            if series.get("step"):
+                step_points = [
+                    f'{x_coord(float(series_times[0])):.2f},'
+                    f'{y_coord(float(series_values[0])):.2f}'
+                ]
+                for index in range(1, len(series_times)):
+                    step_points.append(
+                        f'{x_coord(float(series_times[index])):.2f},'
+                        f'{y_coord(float(series_values[index - 1])):.2f}'
+                    )
+                    step_points.append(
+                        f'{x_coord(float(series_times[index])):.2f},'
+                        f'{y_coord(float(series_values[index])):.2f}'
+                    )
+                points = " ".join(step_points)
+            else:
+                points = " ".join(
+                    f'{x_coord(float(t)):.2f},{y_coord(float(v)):.2f}'
+                    for t, v in zip(times, series["values"])
+                )
             dash = f' stroke-dasharray="{series["dash"]}"' if series.get("dash") else ""
             elements.append(
                 f'<polyline points="{points}" fill="none" stroke="{series["color"]}" '
@@ -1116,6 +1183,34 @@ def _run_experiment(
             ],
             dtype=np.float64,
         )
+        # D11接触观测：路径A(FK+机身位姿)、路径B(MuJoCo geom_xpos)、
+        # 实际碰撞圆柱朝向轮地间隙与独立接触标志全部来自同一已同步时刻。
+        wheel_world_a = np.asarray(
+            observation.wheel_center_world_m, dtype=np.float64
+        ).copy()
+        wheel_geom_world_b = np.asarray(
+            observation.wheel_geom_center_world_m, dtype=np.float64
+        ).copy()
+        wheel_gap_a_m = np.asarray(
+            observation.wheel_ground_gap_m, dtype=np.float64
+        ).copy()
+        wheel_gap_b_m = np.asarray(
+            observation.wheel_geom_ground_gap_m, dtype=np.float64
+        ).copy()
+        wheel_model_residual_mm = np.asarray(
+            observation.wheel_center_model_residual_m, dtype=np.float64
+        ).copy() * 1000.0
+        wheel_contact_flags = np.asarray(
+            observation.wheel_contact_flags, dtype=np.int64
+        ).copy()
+        independent_contact_mask = sum(
+            int(flag) << index
+            for index, flag in enumerate(wheel_contact_flags)
+        )
+        if independent_contact_mask != int(observation.wheel_contact_mask):
+            raise RuntimeError(
+                "wheel_contact_flags are inconsistent with wheel_contact_mask"
+            )
         wheel_errors_mm = np.linalg.norm(
             actual_wheel_positions - target_wheel_positions, axis=1
         ) * 1000.0
@@ -1173,6 +1268,9 @@ def _run_experiment(
             "nonfinite_output_count": int(nonfinite_output),
             "fl_constrained_wheel_error_mm": fl_xz_error_mm,
             "max_wheel_center_error_mm": float(wheel_errors_mm.max()),
+            "max_wheel_ground_gap_mm": float(wheel_gap_a_m.max() * 1000.0),
+            "min_wheel_ground_gap_mm": float(wheel_gap_a_m.min() * 1000.0),
+            "max_wheel_model_residual_mm": float(wheel_model_residual_mm.max()),
         }
         for index in range(8):
             row[f"target_joint_position_{index}"] = float(target_positions[index])
@@ -1195,6 +1293,24 @@ def _run_experiment(
                 row[f"actual_wheel_position_{axis}_{index}"] = float(
                     actual_wheel_positions[index, axis_index]
                 )
+                # D11强制CSV字段：路径A(FK+机身位姿)世界系轮心坐标，单位m。
+                row[f"wheel_world_{axis}_m_{index}"] = float(
+                    wheel_world_a[index, axis_index]
+                )
+                # 独立MuJoCo碰撞几何真值路径B及A-B残差，同样平铺便于审计。
+                row[f"wheel_geom_world_{axis}_m_{index}"] = float(
+                    wheel_geom_world_b[index, axis_index]
+                )
+            row[f"wheel_ground_gap_mm_{index}"] = float(
+                wheel_gap_a_m[index] * 1000.0
+            )
+            row[f"wheel_geom_ground_gap_mm_{index}"] = float(
+                wheel_gap_b_m[index] * 1000.0
+            )
+            row[f"wheel_model_residual_mm_{index}"] = float(
+                wheel_model_residual_mm[index]
+            )
+            row[f"wheel_contact_{index}"] = int(wheel_contact_flags[index])
         rows.append(row)
         if result["action_written"]:
             # 旧12腿位置槽位：固定髋外展0占位，8个活动腿按参考索引填充。
@@ -1236,13 +1352,17 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
             times <= steady_window[1] + 1e-9
         )
     else:
-        # 抬轮实验稳态取真实保持阶段 1.5–2.0 s，而不是包含0.5 s下降的最后1 s。
+        # 抬轮实验按实际轨迹阶段 hold_lifted 严格筛选25帧；不能仅用闭区间
+        # [1.5,2.0]时间筛选，因为t=1.5仍属于lift阶段，会多算1帧。
         steady_window = [1.5, 2.0]
         steady_phase = "hold_lifted"
-        steady_mask = (times >= steady_window[0] - 1e-9) & (
-            times <= steady_window[1] + 1e-9
+        steady_mask = np.array(
+            [row["phase"] == steady_phase for row in rows], dtype=bool
         )
     steady_errors = error_matrix[steady_mask]
+    if not np.any(steady_mask):
+        raise RuntimeError(f"experiment has no steady-state samples: {steady_phase}")
+    steady_times = times[steady_mask]
     steady_rmse = float(np.sqrt(np.mean(steady_errors ** 2)))
     steady_mean = np.mean(steady_errors, axis=0)
     torque_matrix = np.array(
@@ -1265,6 +1385,34 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         for wheel in range(4)
     ]
     airborne_samples = [count - value for value in contact_samples]
+    wheel_contact_flags_match_mask = all(
+        sum(
+            int(row[f"wheel_contact_{wheel}"]) << wheel
+            for wheel in range(4)
+        ) == int(row["wheel_contact_mask"])
+        for row in rows
+    )
+    wheel_world_finite = all(
+        math.isfinite(float(row[f"wheel_world_{axis}_m_{wheel}"]))
+        for row in rows
+        for wheel in range(4)
+        for axis in ("x", "y", "z")
+    ) and all(
+        math.isfinite(float(row[f"wheel_ground_gap_mm_{wheel}"]))
+        for row in rows
+        for wheel in range(4)
+    )
+    wheel_model_residual_values = np.array(
+        [
+            row[f"wheel_model_residual_mm_{wheel}"]
+            for row in rows for wheel in range(4)
+        ],
+        dtype=np.float64,
+    )
+    wheel_gap_values_mm = np.array(
+        [row[f"wheel_ground_gap_mm_{wheel}"] for row in rows for wheel in range(4)],
+        dtype=np.float64,
+    )
     fl_contacts = [bool(int(mask) & 1) for mask in contact_masks]
     longest_fl_airborne_run = 0
     current_airborne_run = 0
@@ -1334,6 +1482,9 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         "control_period_s": TRACKING_PERIOD_S,
         "steady_state_phase": steady_phase,
         "steady_state_window_s": steady_window,
+        "steady_state_sample_count": int(np.count_nonzero(steady_mask)),
+        "steady_state_start_time_s": float(steady_times[0]),
+        "steady_state_end_time_s": float(steady_times[-1]),
         "joint_position_rmse_rad": joint_rmse,
         "max_joint_tracking_error_rad": float(np.max(np.abs(error_matrix))),
         "steady_state_rmse_rad": steady_rmse,
@@ -1341,6 +1492,16 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         "max_wheel_center_tracking_error_mm": float(
             max(row["max_wheel_center_error_mm"] for row in rows)
         ),
+        "max_wheel_model_residual_mm": float(
+            wheel_model_residual_values.max()
+        ),
+        "mean_wheel_model_residual_mm": float(
+            wheel_model_residual_values.mean()
+        ),
+        "min_wheel_ground_gap_mm": float(wheel_gap_values_mm.min()),
+        "max_wheel_ground_gap_mm": float(wheel_gap_values_mm.max()),
+        "wheel_contact_flags_match_mask": bool(wheel_contact_flags_match_mask),
+        "wheel_world_coordinates_finite": bool(wheel_world_finite),
         "max_fl_wheel_center_tracking_error_mm": float(
             max(row["wheel_center_error_mm_0"] for row in rows)
         ),
@@ -1405,6 +1566,320 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         "outcome": outcome,
         "fell": fell,
         "failure_reason": failure_reason,
+    }
+
+
+def _build_contact_analysis(rows: list[dict]) -> dict:
+    """从自由机身逐周期数据定位接触事件并生成失败过程分析。
+
+    参数：
+        rows: free_lift 实验的完整逐周期行（D11含轮世界坐标、间隙和独立接触标志）。
+    返回：
+        含五个轨迹阶段、关键事件、指标定义、定性结论及SVG路径的报告字典。
+    """
+    if not rows or rows[0]["experiment"] != "free_lift":
+        raise ValueError("contact analysis requires free_lift rows")
+    phase_bands = []
+    for name, start, duration, _from_m, _to_m in PHASES:
+        phase_rows = [row for row in rows if row["phase"] == name]
+        if not phase_rows:
+            raise RuntimeError(f"trajectory phase has no samples: {name}")
+        phase_bands.append({
+            "name": name,
+            "nominal_start_s": float(start),
+            "nominal_end_s": float(start + duration),
+            "first_sample_time_s": float(phase_rows[0]["time_s"]),
+            "last_sample_time_s": float(phase_rows[-1]["time_s"]),
+            "sample_count": len(phase_rows),
+        })
+
+    initial_target_z = float(rows[0]["target_wheel_position_z_0"])
+    retract_index = next(
+        (
+            index for index, row in enumerate(rows)
+            if float(row["target_wheel_position_z_0"]) > initial_target_z + 1e-9
+        ),
+        None,
+    )
+    rr_liftoff_index = None
+    previous_contact = int(rows[0]["wheel_contact_3"])
+    for index, row in enumerate(rows):
+        current_contact = int(row["wheel_contact_3"])
+        if index > 0 and previous_contact == 1 and current_contact == 0:
+            rr_liftoff_index = index
+            break
+        previous_contact = current_contact
+    rr_recontact_index = None
+    if rr_liftoff_index is not None:
+        previous_contact = 0
+        for index in range(rr_liftoff_index + 1, len(rows)):
+            current_contact = int(rows[index]["wheel_contact_3"])
+            if previous_contact == 0 and current_contact == 1:
+                rr_recontact_index = index
+                break
+            previous_contact = current_contact
+    max_tilt_index = max(
+        range(len(rows)), key=lambda index: float(rows[index]["base_tilt_rad"])
+    )
+    if retract_index is None or rr_liftoff_index is None or rr_recontact_index is None:
+        raise RuntimeError(
+            "contact analysis could not locate all required free-lift events"
+        )
+
+    retract_row = rows[retract_index]
+    liftoff_row = rows[rr_liftoff_index]
+    recontact_row = rows[rr_recontact_index]
+    tilt_row = rows[max_tilt_index]
+    fl_airborne_samples = sum(
+        1 - int(row["wheel_contact_0"]) for row in rows
+    )
+    rr_airborne_samples = sum(
+        1 - int(row["wheel_contact_3"]) for row in rows
+    )
+    max_tilt_deg = math.degrees(float(tilt_row["base_tilt_rad"]))
+    events = {
+        "fl_retraction_start": {
+            "time_s": float(retract_row["time_s"]),
+            "sample": int(retract_row["sample"]),
+            "phase": retract_row["phase"],
+            "target_z_change_mm": (
+                float(retract_row["target_wheel_position_z_0"]) -
+                initial_target_z
+            ) * 1000.0,
+            "description": "FL目标轮心高度首次高于初始站姿（开始收腿）",
+        },
+        "rr_first_liftoff": {
+            "time_s": float(liftoff_row["time_s"]),
+            "sample": int(liftoff_row["sample"]),
+            "phase": liftoff_row["phase"],
+            "ground_gap_mm": float(liftoff_row["wheel_ground_gap_mm_3"]),
+            "description": "身体倾斜卸载使右后轮首次失去 MuJoCo 接触",
+        },
+        "max_body_tilt": {
+            "time_s": float(tilt_row["time_s"]),
+            "sample": int(tilt_row["sample"]),
+            "phase": tilt_row["phase"],
+            "tilt_deg": max_tilt_deg,
+            "roll_deg": math.degrees(float(tilt_row["roll"])),
+            "pitch_deg": math.degrees(float(tilt_row["pitch"])),
+            "description": "自由机身最大系综倾角时刻",
+        },
+        "rr_recontact": {
+            "time_s": float(recontact_row["time_s"]),
+            "sample": int(recontact_row["sample"]),
+            "phase": recontact_row["phase"],
+            "ground_gap_mm": float(recontact_row["wheel_ground_gap_mm_3"]),
+            "description": "右后轮在下降阶段首次重新接触地面",
+        },
+    }
+    narrative = (
+        f"FL目标在 t={events['fl_retraction_start']['time_s']:.2f}s 首次开始上移，"
+        f"但FL离地样本数为 {fl_airborne_samples}；"
+        f"RR在 t={events['rr_first_liftoff']['time_s']:.2f}s 首次离地"
+        f"（共{rr_airborne_samples}周期），机身倾角在 "
+        f"t={events['max_body_tilt']['time_s']:.2f}s 达到 {max_tilt_deg:.2f}°，"
+        f"随后RR在 t={events['rr_recontact']['time_s']:.2f}s 重新接地。"
+        "因此指令是抬起左前轮，但自由机身发生姿态耦合和载荷转移，"
+        "实际卸载到右后轮；不能把FL轮心目标误差当作离地成功。"
+    )
+    return {
+        "schema": 1,
+        "experiment": "free_lift",
+        "question": "Why does commanding the FL wheel to lift unload the RR wheel instead?",
+        "phase_bands": phase_bands,
+        "events": events,
+        "metrics": {
+            "fl_airborne_samples": int(fl_airborne_samples),
+            "rr_airborne_samples": int(rr_airborne_samples),
+            "max_base_tilt_deg": max_tilt_deg,
+            "sample_count": len(rows),
+        },
+        "definitions": {
+            "wheel_world": "路径A: FK(actual joints,含中心偏移)+机身位姿的世界系轮心",
+            "wheel_geom_world": "路径B: MuJoCo编译碰撞圆柱geom_xpos世界系真值",
+            "wheel_ground_gap_mm": (
+                "轮胎圆柱最低点z减地面z；含圆柱实际世界朝向与半长，非仅中心高度减半径"
+            ),
+            "wheel_contact": (
+                "独立于几何间隙的MuJoCo碰撞标志；mask bit0..3=FL/FR/RL/RR"
+            ),
+            "wheel_center_error": "目标轮心与FK实际轮心的运动学偏差，不等于离地高度或接触",
+        },
+        "narrative": narrative,
+        "source_csv": "results/wheelleg_tracking.csv",
+        "artifacts": {
+            "svg": "results/wheelleg_contact_analysis.svg",
+            "report": "results/wheelleg_contact_report.json",
+        },
+    }
+
+
+def run_observation_sync_probe() -> dict:
+    """在独立子进程中复核observe不推进时间、重复读取一致及数据同刻来源。
+
+    返回：
+        含时间/状态是否被observe改变、重复观察逐字段一致、新几何字段有限性、
+        FK与几何真值残差及接触标志一致性的探针字典。
+    """
+    model = WheelLegModel()
+    compared_fields = (
+        "base_position_m", "base_quaternion_wxyz",
+        "base_linear_velocity_mps", "base_angular_velocity_rad_s",
+        "leg_joint_positions_rad", "leg_joint_velocities_rad_s",
+        "wheel_positions_rad", "wheel_velocities_rad_s", "joint_torques_nm",
+        "wheel_center_body_m", "wheel_center_world_m", "wheel_ground_gap_m",
+        "wheel_geom_center_world_m", "wheel_geom_ground_gap_m",
+        "wheel_center_model_residual_m", "wheel_contact_flags",
+    )
+    scalar_fields = (
+        "time_s", "roll_rad", "pitch_rad", "yaw_rad", "wheel_contact_mask",
+        "motor_saturated_mask", "ground_z_m",
+    )
+
+    def snapshot(observation) -> dict:
+        """复制一次观测用于严格重复性比较。
+
+        参数：
+            observation: model.observe返回的WheelLegObservation。
+        返回：
+            数组与标量的独立副本字典。
+        """
+        return {
+            **{
+                name: np.asarray(getattr(observation, name)).copy()
+                for name in compared_fields
+            },
+            **{name: getattr(observation, name) for name in scalar_fields},
+        }
+
+    time_before = float(model.data.time)
+    qpos_before = model.data.qpos.copy()
+    qvel_before = model.data.qvel.copy()
+    first = model.observe()
+    first_snapshot = snapshot(first)
+    time_after_observe = float(model.data.time)
+    state_time_unchanged = bool(np.array_equal(qpos_before, model.data.qpos) and
+                                np.array_equal(qvel_before, model.data.qvel))
+    second = model.observe()
+    second_snapshot = snapshot(second)
+    repeated_equal = all(
+        np.array_equal(first_snapshot[name], second_snapshot[name])
+        for name in compared_fields
+    ) and all(first_snapshot[name] == second_snapshot[name] for name in scalar_fields)
+
+    for _ in range(10):
+        model.step()
+    stepped_time_before = float(model.data.time)
+    stepped_qpos_before = model.data.qpos.copy()
+    stepped_qvel_before = model.data.qvel.copy()
+    stepped_first = model.observe()
+    stepped_first_snapshot = snapshot(stepped_first)
+    stepped_time_after = float(model.data.time)
+    stepped_state_unchanged = bool(
+        np.array_equal(stepped_qpos_before, model.data.qpos) and
+        np.array_equal(stepped_qvel_before, model.data.qvel)
+    )
+    stepped_second = model.observe()
+    stepped_second_snapshot = snapshot(stepped_second)
+    stepped_repeated_equal = all(
+        np.array_equal(stepped_first_snapshot[name], stepped_second_snapshot[name])
+        for name in compared_fields
+    ) and all(
+        stepped_first_snapshot[name] == stepped_second_snapshot[name]
+        for name in scalar_fields
+    )
+    new_fields = (
+        stepped_first.wheel_center_body_m,
+        stepped_first.wheel_center_world_m,
+        stepped_first.wheel_ground_gap_m,
+        stepped_first.wheel_geom_center_world_m,
+        stepped_first.wheel_geom_ground_gap_m,
+        stepped_first.wheel_center_model_residual_m,
+    )
+    physics_same_time = bool(
+        abs(float(stepped_first.time_s) - float(model.data.time)) < 1e-12 and
+        np.array_equal(
+            np.asarray(stepped_first.base_position_m),
+            model.data.qpos[model._base_qpos_adr:model._base_qpos_adr + 3],
+        ) and np.array_equal(
+            np.asarray(stepped_first.wheel_geom_center_world_m),
+            model.data.geom_xpos[model._wheel_collision_geom_ids],
+        )
+    )
+    base_qpos = model.data.qpos[
+        model._base_qpos_adr:model._base_qpos_adr + 7
+    ]
+    active_leg_mask = model._leg_qpos_adr >= 0
+    active_leg_dof_mask = model._leg_dof_adr >= 0
+    leg_state_same_time = bool(
+        np.array_equal(
+            np.asarray(stepped_first.base_quaternion_wxyz),
+            base_qpos[3:7],
+        ) and
+        np.array_equal(
+            np.asarray(stepped_first.leg_joint_positions_rad)[active_leg_mask],
+            model.data.qpos[model._leg_qpos_adr[active_leg_mask]],
+        ) and
+        np.array_equal(
+            np.asarray(stepped_first.leg_joint_velocities_rad_s)[
+                active_leg_dof_mask
+            ],
+            model.data.qvel[model._leg_dof_adr[active_leg_dof_mask]],
+        )
+    )
+    expected_torques = np.zeros(len(stepped_first.joint_torques_nm), dtype=np.float64)
+    for active_order, reference_index in enumerate(model.reference_actuator_indices):
+        actuator_id = model._actuator_ids[model.actuator_names[active_order]]
+        expected_torques[reference_index] = float(
+            model.data.actuator_force[actuator_id]
+        )
+    torques_same_time = bool(np.array_equal(
+        np.asarray(stepped_first.joint_torques_nm), expected_torques
+    ))
+    return {
+        "time_before_observe_s": time_before,
+        "time_after_observe_s": time_after_observe,
+        "observe_does_not_advance_time": bool(
+            time_before == time_after_observe and
+            stepped_time_before == stepped_time_after
+        ),
+        "observe_does_not_modify_qpos_qvel": bool(
+            state_time_unchanged and stepped_state_unchanged
+        ),
+        "repeat_observation_identical_at_rest": bool(repeated_equal),
+        "repeat_observation_identical_after_steps": bool(stepped_repeated_equal),
+        "observed_time_matches_physics_time": physics_same_time,
+        "base_pose_joint_state_same_time": leg_state_same_time,
+        "actuator_torques_same_time": torques_same_time,
+        "new_wheel_fields_all_finite": bool(
+            all(np.isfinite(np.asarray(field)).all() for field in new_fields)
+        ),
+        "wheel_world_shape": list(np.asarray(
+            stepped_first.wheel_center_world_m
+        ).shape),
+        "wheel_ground_gap_shape": list(np.asarray(
+            stepped_first.wheel_ground_gap_m
+        ).shape),
+        "contact_mask": int(stepped_first.wheel_contact_mask),
+        "contact_flags": [int(value) for value in stepped_first.wheel_contact_flags],
+        "contact_flags_match_mask": bool(
+            sum(int(value) << index for index, value in enumerate(
+                stepped_first.wheel_contact_flags
+            )) == int(stepped_first.wheel_contact_mask)
+        ),
+        "max_fk_geom_center_residual_mm": float(
+            np.max(stepped_first.wheel_center_model_residual_m) * 1000.0
+        ),
+        "max_ground_gap_path_residual_mm": float(
+            np.max(np.abs(
+                np.asarray(stepped_first.wheel_ground_gap_m) -
+                np.asarray(stepped_first.wheel_geom_ground_gap_m)
+            )) * 1000.0
+        ),
+        "stepped_time_s": float(stepped_first.time_s),
+        "stepped_wheel_ground_gap_mm": [
+            float(value) * 1000.0 for value in stepped_first.wheel_ground_gap_m
+        ],
     }
 
 
@@ -1614,6 +2089,130 @@ def run_tracking_experiments(
         "Wheel-leg dynamics: base tilt and height (simulation truth)",
         attitude_panels,
     )
+    contact_report = _build_contact_analysis(rows_by_name["free_lift"])
+    contact_events = contact_report["events"]
+    contact_subtitle = (
+        "Events (free lift): "
+        f"FL retract start {contact_events['fl_retraction_start']['time_s']:.2f}s | "
+        f"RR liftoff {contact_events['rr_first_liftoff']['time_s']:.2f}s | "
+        f"max tilt {contact_events['max_body_tilt']['tilt_deg']:.2f}deg @ "
+        f"{contact_events['max_body_tilt']['time_s']:.2f}s | "
+        f"RR recontact {contact_events['rr_recontact']['time_s']:.2f}s"
+    )
+    contact_phase_bands = [
+        {
+            "label": band["name"],
+            "start": band["nominal_start_s"],
+            "end": band["nominal_end_s"],
+        }
+        for band in contact_report["phase_bands"]
+    ]
+    contact_rows = rows_by_name["free_lift"]
+    contact_times = times_by_name["free_lift"]
+    contact_panels = [
+        {
+            "title": "A: FL target vs actual body-frame wheel-center height",
+            "ylabel": "mm",
+            "times": contact_times,
+            "series": [
+                {
+                    "label": "FL target z (base frame)",
+                    "color": "#1d4ed8",
+                    "values": [
+                        float(row["target_wheel_position_z_0"]) * 1000.0
+                        for row in contact_rows
+                    ],
+                },
+                {
+                    "label": "FL actual FK z (base frame)",
+                    "color": "#dc2626",
+                    "dash": "6 5",
+                    "values": [
+                        float(row["actual_wheel_position_z_0"]) * 1000.0
+                        for row in contact_rows
+                    ],
+                },
+            ],
+        },
+        {
+            "title": "B: four-wheel world ground clearance (cylinder lowest point)",
+            "ylabel": "gap (mm)",
+            "times": contact_times,
+            "series": [
+                {
+                    "label": label,
+                    "color": color,
+                    "dash": dash,
+                    "values": [
+                        float(row[f"wheel_ground_gap_mm_{wheel}"])
+                        for row in contact_rows
+                    ],
+                }
+                for wheel, (label, color, dash) in enumerate((
+                    ("FL", "#1d4ed8", None),
+                    ("FR", "#dc2626", "6 4"),
+                    ("RL", "#047857", "2 3"),
+                    ("RR", "#d97706", None),
+                ))
+            ],
+            "hlines": [{
+                "value": 0.0, "label": "ground z", "color": "#64748b",
+            }],
+        },
+        {
+            "title": "C: four-wheel independent contact flags (FL/FR/RL/RR lanes 3/2/1/0)",
+            "ylabel": "lane + 0.8*contact",
+            "times": contact_times,
+            "series": [
+                {
+                    "label": label,
+                    "color": color,
+                    "dash": dash,
+                    "step": True,
+                    "values": [
+                        3.0 - wheel + 0.8 * int(row[f"wheel_contact_{wheel}"])
+                        for row in contact_rows
+                    ],
+                }
+                for wheel, (label, color, dash) in enumerate((
+                    ("FL", "#1d4ed8", None),
+                    ("FR", "#dc2626", "6 4"),
+                    ("RL", "#047857", "2 3"),
+                    ("RR", "#d97706", None),
+                ))
+            ],
+        },
+        {
+            "title": "D: base attitude roll and pitch (simulation truth)",
+            "ylabel": "deg",
+            "times": contact_times,
+            "series": [
+                {
+                    "label": "roll",
+                    "color": "#7c3aed",
+                    "values": [math.degrees(row["roll"]) for row in contact_rows],
+                },
+                {
+                    "label": "pitch",
+                    "color": "#059669",
+                    "dash": "6 5",
+                    "values": [math.degrees(row["pitch"]) for row in contact_rows],
+                },
+            ],
+        },
+    ]
+    _write_dashboard_svg(
+        directory / "wheelleg_contact_analysis.svg",
+        "D11 wheel-leg contact observation and free-body lift failure analysis",
+        contact_panels,
+        subtitle=contact_subtitle,
+        phase_bands=contact_phase_bands,
+    )
+    contact_report_path = directory / "wheelleg_contact_report.json"
+    contact_report_path.write_text(
+        json.dumps(contact_report, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
     total_position_violations = sum(
         item["joint_command_position_violations"] for item in experiments.values()
     )
@@ -1646,6 +2245,7 @@ def run_tracking_experiments(
             "joint_position_error", "joint_velocity", "target_joint_velocity",
             "wheel_velocity", "target_wheel_velocity", "target_wheel_position",
             "actual_wheel_position", "wheel_center_error_mm",
+            "wheel_center_body_m", "wheel_center_world_m", "wheel_ground_gap_m",
             "fl_constrained_wheel_error_mm", "tracking_status",
         ],
         "future_hardware_can_estimate_from_motor_current_or_torque_sensor": [
@@ -1654,10 +2254,15 @@ def run_tracking_experiments(
         ],
         "simulation_truth_only_not_directly_measurable": [
             "base_height", "roll", "pitch", "base_tilt_rad", "wheel_contact_mask",
+            "wheel_contact_i", "wheel_geom_center_world_m",
+            "wheel_geom_ground_gap_m", "wheel_model_residual_mm_i",
         ],
         "notes": (
             "actual_joint_position/velocity are simulated encoder equivalents; "
-            "actual_wheel_position is FK from actual joint angles relative to base_link; "
+            "wheel_center_body_m is FK from actual joint angles with the 40.7mm "
+            "collision-cylinder center offsets; wheel_center_world_m transforms it with base pose; "
+            "wheel_geom_center_world_m from MuJoCo geom_xpos is an independent truth path; "
+            "ground gap uses actual cylinder axis/half-length; contact flag is independent sim truth; "
             "joint_torque here is MuJoCo actuator_force; base attitude/contact are sim truth."
         ),
     }
@@ -1676,6 +2281,36 @@ def run_tracking_experiments(
         "protection_regression_passed": all(
             item["passed"] for item in protection_experiments.values()
         ),
+        "steady_state_hold_lifted_sample_counts": {
+            "fixed_lift": experiments["fixed_lift"]["steady_state_sample_count"],
+            "free_lift": experiments["free_lift"]["steady_state_sample_count"],
+        },
+        "steady_state_hold_lifted_exactly_25": (
+            experiments["fixed_lift"]["steady_state_sample_count"] == 25 and
+            experiments["free_lift"]["steady_state_sample_count"] == 25
+        ),
+        "wheel_world_coordinates_all_finite": all(
+            item["wheel_world_coordinates_finite"]
+            for item in experiments.values()
+        ),
+        "wheel_contact_flags_consistent_with_mask": all(
+            item["wheel_contact_flags_match_mask"]
+            for item in experiments.values()
+        ),
+        "fk_geom_wheel_center_max_residual_mm": max(
+            item["max_wheel_model_residual_mm"]
+            for item in experiments.values()
+        ),
+        "wheel_ground_gap_range_mm": [
+            min(item["min_wheel_ground_gap_mm"] for item in experiments.values()),
+            max(item["max_wheel_ground_gap_mm"] for item in experiments.values()),
+        ],
+        "contact_analysis_events_complete": all(
+            key in contact_report["events"] for key in (
+                "fl_retraction_start", "rr_first_liftoff",
+                "max_body_tilt", "rr_recontact",
+            )
+        ),
         "history_regression": (
             "external: run_wheelleg_simulation_tests.ps1 -Headless / make check"
         ),
@@ -1686,6 +2321,7 @@ def run_tracking_experiments(
         "experiment_order": ["static_stance", "fixed_lift", "free_lift"],
         "protection_experiments": protection_experiments,
         "protection_order": [spec["name"] for spec in PROTECTION_SCENARIOS],
+        "contact_analysis": contact_report,
         "model": model_metadata,
         "acceptance": acceptance,
         "data_provenance": data_provenance,
@@ -1704,6 +2340,12 @@ def run_tracking_experiments(
             "roll": "rad sim truth", "pitch": "rad sim truth",
             "base_tilt_rad": "rad sim truth z-axis tilt",
             "wheel_contact_mask": "bit0..3 FL/FR/RL/RR sim truth",
+            "wheel_world_{x,y,z}_m_i": "m pathA FK+base pose world wheel-cylinder center i=0..3",
+            "wheel_geom_world_{x,y,z}_m_i": "m pathB MuJoCo geom_xpos truth center i=0..3",
+            "wheel_ground_gap_mm_i": "mm pathA center with actual cylinder orientation lowest z-ground",
+            "wheel_geom_ground_gap_mm_i": "mm pathB MuJoCo geometry truth ground gap",
+            "wheel_model_residual_mm_i": "mm ||pathA-pathB|| center residual",
+            "wheel_contact_i": "0/1 independent contact flag bit i; equals wheel_contact_mask",
             "torque_saturation": "0/1 sim truth actuator limit proxy",
         },
         "artifacts": {
@@ -1714,6 +2356,8 @@ def run_tracking_experiments(
             "torques_svg": "results/wheelleg_tracking_torques.svg",
             "base_attitude_svg": "results/wheelleg_tracking_base_attitude.svg",
             "protection_csv": "results/wheelleg_tracking_protection.csv",
+            "contact_analysis_svg": "results/wheelleg_contact_analysis.svg",
+            "contact_report": "results/wheelleg_contact_report.json",
         },
         "passed": bool(
             total_position_violations == 0 and total_speed_violations == 0 and
@@ -1721,7 +2365,11 @@ def run_tracking_experiments(
             acceptance["static_stance_completed"] and
             acceptance["fixed_body_lift_completed"] and
             acceptance["free_body_lift_completed_or_failure_captured"] and
-            acceptance["protection_regression_passed"]
+            acceptance["protection_regression_passed"] and
+            acceptance["steady_state_hold_lifted_exactly_25"] and
+            acceptance["wheel_world_coordinates_all_finite"] and
+            acceptance["wheel_contact_flags_consistent_with_mask"] and
+            acceptance["contact_analysis_events_complete"]
         ),
     }
     report_path = directory / "wheelleg_tracking_report.json"
@@ -1740,6 +2388,13 @@ def main() -> int:
     if len(sys.argv) >= 4 and sys.argv[1] == "--worker":
         name = sys.argv[2]
         directory = Path(sys.argv[3])
+        if name == "contact_probe":
+            probe = run_observation_sync_probe()
+            (directory / "contact_probe.json").write_text(
+                json.dumps(probe, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            return 0
         if name == "protection":
             model = WheelLegModel()
             selected_names = tuple(sys.argv[4:]) or None

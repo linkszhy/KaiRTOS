@@ -301,6 +301,7 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | 最大关节跟踪误差 | `0.1016651 rad` |
 | 稳态窗口（最后1 s，4–5 s）RMSE | `0.0582763 rad` |
 | 稳态最大绝对平均误差 | `0.0867353 rad` |
+| 稳态样本数 / 实际起止 | `51` / `4.00–5.00 s` |
 | 最大轮心跟踪误差（4轮3D） | `24.7111 mm` |
 | FL 轮心 XZ 误差 | `24.1916 mm` |
 | 最大机身倾角 | `0.544129°` |
@@ -318,8 +319,9 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | 轨迹/IK成功 | 176/176；176/176 跟踪 `ok` |
 | 关节位置 RMSE（8腿） | `0.0409593 rad` |
 | 最大关节跟踪误差 | `0.0798785 rad` |
-| 稳态窗口（保持阶段1.5–2.0 s）RMSE | `0.0391907 rad` |
-| 稳态最大绝对平均误差（保持阶段） | `0.0677347 rad` |
+| 稳态窗口（phase=`hold_lifted`，1.5–2.0 s）RMSE | `0.0391931 rad` |
+| 稳态最大绝对平均误差（保持阶段） | `0.0677401 rad` |
+| 稳态样本数 / 实际起止 | `25` / `1.52–2.00 s` |
 | 最大轮心跟踪误差（4轮3D） | `13.9610 mm` |
 | FL 轮心全3D / XZ误差 | `11.9033 / 11.9028 mm` |
 | 最大机身倾角 | `0.000973°`（weld固定） |
@@ -340,8 +342,9 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | 轨迹/IK成功 | 176/176；176/176 跟踪 `ok`（未触发保护） |
 | 关节位置 RMSE（8腿） | `0.0821022 rad` |
 | 最大关节跟踪误差 | `0.2333380 rad`（仍低于0.35阈值） |
-| 稳态窗口（保持阶段1.5–2.0 s）RMSE | `0.0959968 rad` |
-| 稳态最大绝对平均误差（保持阶段） | `0.1841415 rad` |
+| 稳态窗口（phase=`hold_lifted`，1.5–2.0 s）RMSE | `0.0966231 rad` |
+| 稳态最大绝对平均误差（保持阶段） | `0.1875633 rad` |
+| 稳态样本数 / 实际起止 | `25` / `1.52–2.00 s` |
 | 最大轮心跟踪误差（4轮3D） | `51.7157 mm` |
 | FL 轮心全3D / XZ误差 | `51.7157 / 51.7155 mm` |
 | 最大机身倾角 | `22.1690°` |
@@ -424,10 +427,13 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | C ABI action_written/保护优先级 | 由C++诊断显式给出；无主动急停时观测故障优先于非法参考；原始参考标志2返回`invalid_reference`并写保持/轮速0(`action_written=1`)；只有指针/无效普通配置可`action_written=false`且HAL须独立停车 |
 | 停车性能指标 | 2ms遥测：NaN前冲44.315mm@260ms、机身稳定2.596s、轮速2.104s；独立急停前冲40.402mm@236ms、机身2.576s、轮速2.134s |
 | 指令变化率统一 | 逐关节`min(v_command,v_tracking,v_joint)`；v_command=15/v_tracking=12/v_joint=12时13rad/s被拒绝 |
-| 接触时序/稳态窗口 | `observe()`先`mj_forward`；稳态改为static[4,5]s和lift保持[1.5,2.0]s |
+| 接触时序/稳态窗口 | `observe()`先`mj_forward`且不推进时间；D11复核重复读取一致；抬轮稳态按`phase=="hold_lifted"`严格25帧，t=1.52–2.00s；static仍最后1s共51帧 |
+| D11 四轮世界坐标与几何真值 | 路径A FK+机身位姿(含约40.7mm碰撞圆柱偏心)与路径B MuJoCo geom_xpos独立交叉验证；三实验全603周期最大3D残差`1.111e-12 mm`，轮地间隙范围`-8.097…95.558mm` |
+| D11 轮地间隙与接触独立 | `wheel_ground_gap_m`按实际圆柱朝向/半径0.1m/半长0.015m求最低点z减地面z；四轮`wheel_contact_i`逐周期等于mask bit，共603×4一致；正间隙不等于接触判据 |
+| D11 接触分析报告 | `results/wheelleg_contact_analysis.svg`四子图、五阶段色带/边界与4事件注记；`wheelleg_contact_report.json`关键事件与失败过程解释；固定/自由均输出间隙 |
 | 故障reset重使能 | 超时锁存后reset：2周期`rearm_in_progress`(最高2.1419rad/s <3)后`ok`，`command_rate_exceeded=0`，随后FL实际轮速2.9766rad/s；不再连续51周期拒绝 |
 | Python独立急停/时钟 | `request_emergency_stop()`与非法普通配置+急停同周期均返回急停/写轮速0；省略now_s用独立monotonic检测冻结旧观测（0.20s年龄→stale停车）；物理HAL仍需独立通信看门狗 |
-| 实验重复性/顺序无关 | 相同初始条件重跑：报告、603行主CSV、1785行保护CSV、4 SVG全部字节一致；每场景独立控制器，`moving_nan_observation`单独子进程与十场景整套运行摘要逐项相等、首帧目标均为声明值 |
+| 实验重复性/顺序无关 | 相同初始条件重跑：报告、603行主CSV、1785行保护CSV、5 SVG（含接触分析）全部字节一致；每场景独立控制器，`moving_nan_observation`单独子进程与十场景整套运行摘要逐项相等、首帧目标均为声明值 |
 | 恢复中动态收紧限速 | 从3rad/s中途收紧到0.5rad/s：每个`rearm_in_progress`周期实际变化率≤当前限速，剩余轨迹自动重规划并最终`ok` |
 | Python急停损坏输入 | 急停+`max_command_rate_rad_s=None`、急停+15元素力矩数组均不再抛异常，同周期`emergency_stop`、`action_written=1`、轮速0；已锁存急停优先于原始非法参考 |
 | 历史测试 | `run_wheelleg_simulation_tests.ps1 -Headless` 全量通过，见最终交付记录 |
@@ -440,7 +446,10 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 
 - `wheelleg_tracking.csv`：603个控制周期（静态251 + 固定抬轮176 + 自由抬轮176）每周期一行，字段用平铺向量列便于直接用 NumPy/Pandas/CSV读取；
 - `wheelleg_tracking_protection.csv`：1785个保护场景周期行（急停201、持续IK201、短时参考丢失126、静止观测超时151、行驶观测超时201、行驶NaN无效观测201、观测恢复126、故障reset重使能226、急停+超时151、行驶中独立急停201），记录高度、base_position_x/y、实际关节位置/变化、执行器力矩、状态、`action_written`、最大指令变化率、NaN注入标志、保持/参考丢失/观测丢失锁存标志；
-- `wheelleg_tracking_report.json`：三实验+9保护场景指标、模型元数据、验收、字段来源；每个保护场景摘要含`first_frame_wheel_target_rad_s`用于检查无跨实验状态残留；
+- `wheelleg_tracking_report.json`：三实验+10保护场景指标、模型元数据、验收、字段来源及`contact_analysis`；每个保护场景摘要含`first_frame_wheel_target_rad_s`用于检查无跨实验状态残留；
+- `wheelleg_tracking.csv`新增D11接触字段：四轮`wheel_world_{x,y,z}_m_i`（路径A）、`wheel_ground_gap_mm_i`、`wheel_contact_i`，及独立真值`wheel_geom_world_{x,y,z}_m_i`、`wheel_geom_ground_gap_mm_i`、`wheel_model_residual_mm_i`；四轮全部记录；
+- `wheelleg_contact_report.json`：自由机身失败过程的五阶段样本数、关键事件（FL开始收腿0.52s、RR首次离地1.04s、最大倾角1.70s、RR重新接触2.70s）、指标定义和结论；
+- `wheelleg_contact_analysis.svg`：D11四子图接触状态报告（A FL目标/实际机身系高度、B四轮世界系轮地间隙、C四轮独立接触状态、D Roll/Pitch），共享五个轨迹阶段色带/边界和4个事件注释；
 - `wheelleg_tracking_positions.svg`：三实验 FL 轮心目标 Z vs FK实际 Z；
 - `wheelleg_tracking_errors.svg`：三实验最大8腿误差 + FL hip/knee误差；
 - `wheelleg_tracking_torques.svg`：三实验 FL hip/knee力矩；
@@ -478,6 +487,7 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 - `actual_joint_position*`、`joint_velocity*`、`joint_position_error*`（编码器等价+控制器）
 - `wheel_velocity*`（轮编码器）
 - `actual_wheel_position*`（编码器 q + 已知几何 FK，相对 base_link；不是世界绝对位置）
+- `wheel_center_body_m`、`wheel_center_world_m`、`wheel_ground_gap_m`（D11路径A：编码器FK+机身IMU/姿态估计后的世界轮心与轮地间隙；含碰撞圆柱中心偏移和实际圆柱朝向）
 - 状态/保护字段
 
 **实物可通过电机电流/力矩估计/驱动器饱和标志近似得到（本仿真取 MuJoCo actuator_force）：**
@@ -488,6 +498,7 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 
 - `base_height`、`roll`、`pitch`、`base_tilt_rad`（本实验由 MuJoCo qpos 四元数真值给出；未来控制器需要状态估计）
 - `wheel_contact_mask`（MuJoCo接触真值；实物需接触/电流/视觉等估计）
+- `wheel_geom_center_world_m`、`wheel_geom_ground_gap_m`、`wheel_contact_i`、`wheel_model_residual_mm_i`（D11路径B几何真值与A/B一致性验证，仅仿真真值侧）
 
 注意：`joint_torque`/`torque_saturation` 在 CSV 中保留任务要求字段名，但报告明确标为仿真执行器量/未来电流或力矩传感代理，不能当作现成硬件直接测量结果；`actual_wheel_position` 的原型是编码器+几何派生，不是外部实测精度。
 
@@ -495,10 +506,14 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 
 - `joint_position_rmse_rad`：全实验所有周期、8个腿关节的 `mean(e_q²)` 平方根（rad）；
 - `max_joint_tracking_error_rad`：全实验所有周期/8腿 `max |e_q|`（rad）；
-- `steady_state_phase` / `steady_state_window_s`：static为`[4.0,5.0]s`，抬轮为真实保持阶段`[1.5,2.0]s`（不再把0.5s下降混进稳态）；
-- `steady_state_rmse_rad`：上述稳态窗口的关节位置 RMSE；
+- `steady_state_phase` / `steady_state_window_s`：static为`[4.0,5.0]s`，抬轮为标称保持阶段`[1.5,2.0]s`；**抬轮稳态实际按 `phase=="hold_lifted"` 严格筛选25帧**，不再用闭区间时间筛进t=1.50的lift帧；
+- `steady_state_sample_count` / `steady_state_start_time_s` / `steady_state_end_time_s`：实际样本数及首末采样时刻（static 51、4.00–5.00s；lift 25、1.52–2.00s）；
+- `steady_state_rmse_rad`：上述稳态样本的关节位置 RMSE（固定0.0391931rad、自由0.0966231rad）；
 - `steady_state_max_abs_mean_error_rad`：稳态窗口每关节时间平均误差绝对值的最大值；
 - `max_wheel_center_tracking_error_mm`：每周期四轮 `‖actual_wheel_position − target_wheel_position‖₂` 的最大值（3D，mm）；
+- `wheel_world_{x,y,z}_m_i` / `wheel_ground_gap_mm_i`：D11路径A（FK实际关节+碰撞圆柱中心偏移→机身位姿变换→世界系轮心；间隙按实际圆柱朝向/半长取最低点z减地面z）；
+- `wheel_geom_world_{x,y,z}_m_i` / `wheel_geom_ground_gap_mm_i`：D11路径B（MuJoCo `geom_xpos`/`geom_xmat`独立仿真真值）；
+- `wheel_model_residual_mm_i`：路径A与B轮心3D位置残差范数；`wheel_contact_i`：与`wheel_contact_mask`逐bit一致的独立接触标志；
 - `max_fl_constrained_wheel_error_mm`：FL XZ 两轴误差范数最大值（对应 Day 6 自由Y约束）；
 - `max_base_tilt_rad/deg`：`acos(clamp(1−2(qx²+qy²),−1,1))` 最大机身z轴世界倾角；
 - `max_joint_torque_nm` / `max_wheel_torque_nm`：所有周期的腿/轮 `abs(actuator_force)` 最大值；
@@ -536,12 +551,12 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 | 急停请求 | 锁存`emergency_stop`；进入时锁存一次腿目标，后续恒持同一目标；四轮0；直到`reset()`；独立C ABI/Python `request_emergency_stop`不依赖普通配置 |
 | 短时/持续参考丢失 | 短时`reference_unavailable`保持上一有效指令并可恢复；连续达到阈值升级`persistent_reference_loss`锁存；`tracking_error_exceeded`单独锁存；三种与急停明确区分 |
 | 急停+过期观测 | 急停路径先于valid/age校验：过期/更坏观测同周期仍写腿保持/轮速0，`action_written=1`、诊断`emergency_stop`；旧3rad/s目标变0 |
-| C ABI原始整数/标志 | `observation.valid/reference.valid/emergency_stop_requested`必须0/1，原始2拒绝；C ABI空指针返回13；错误路径诊断`last_status`/`action_written`一致；原始参考2拒绝`action_written=0`原动作不变；与急停同周期时急停优先 |
+| C ABI原始整数/标志 | `observation.valid/reference.valid/emergency_stop_requested`必须0/1；原始无效观测/参考不再提前不写动作，而走C++对应故障保持并`action_written=1`；C ABI空指针返回13；错误路径诊断一致；与急停同周期时急停优先。仅无效普通配置等无法生成动作路径`action_written=false`，须HAL独立停车 |
 | 指令变化率统一 | 逐关节实际允许率=min(v_command,v_tracking,v_joint)；原生13rad/s测试在v_command15/v_tracking12/v_joint12下必须拒绝 |
 | 接触时序 | `WheelLegModel.observe()`先`mj_forward`；自由机身t=2.84s contact mask15、FL airborne0、RR83保持不变 |
 | reset/恢复 | reset清空参考历史/计数/保护/急停，随后正常参考成功 |
 | 核心实时路径 | C++ update 10000次全局operator new=0；无动态分配，无阻塞，`noexcept`；C ABI handle仅create分配一次 |
-| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1785行保护CSV及4 SVG SHA-256全部相同 |
+| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1785行保护CSV及5 SVG（含接触分析）SHA-256全部相同 |
 
 ## 9. 构建与运行
 
@@ -558,7 +573,8 @@ make wheelleg-kinematics-test
 4. Python FK/MuJoCo 交叉验证与 IK；
 5. Python轨迹实验；
 6. Python三项真实动力学实验（内部三个隔离子进程）+ 保护长时实验（独立子进程）；
-7. 重新生成 `results/wheelleg_tracking.*` 与 `results/wheelleg_tracking_protection.csv`。
+7. 隔离`contact_probe`复核observe时间同步/重复读取；
+8. 重新生成`results/wheelleg_tracking.*`、`results/wheelleg_tracking_protection.csv`、`results/wheelleg_contact_report.json`与`results/wheelleg_contact_analysis.svg`。
 
 Windows：
 
@@ -570,7 +586,82 @@ powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1 -He
 
 CI 仍 `make -j2 check`、`make compare`、`make wheelleg-experiment`、`make wheelleg-kinematics-test`。
 
-## 10. 限制与后续
+## 10. D11：接触状态观测与动力学分析
+
+### 10.1 观测时间同步复核
+
+`WheelLegModel.observe()`先执行不推进物理的`mj_forward(model,data)`，随后在同一个调用内读取机身位置/四元数、活动关节位置/速度、轮速、接触、执行器力矩、仿真时间和D11几何量。独立子进程`contact_probe`验证：
+
+- `observe()`前后`data.time`不变、`qpos/qvel`逐元素不变；
+- 同一状态连续读取两次，全部旧字段和D11字段完全一致（静止及推进到0.02s后都验证）；
+- 观测`time_s`等于`data.time`，机身位姿/关节状态/执行器力矩分别等于同一时刻的qpos/qvel/actuator_force，路径B轮心等于同一时刻`geom_xpos`；
+- 全程单次`observe()`不推进时间，自由机身实验t=2.84s仍为mask15，FL airborne0、RR83。
+
+### 10.2 稳态统计按真实轨迹阶段
+
+抬轮实验稳态样本严格按`phase=="hold_lifted"`筛选，恰好25帧，实际时间1.52–2.00s；不再用闭区间`[1.5,2.0]`把t=1.50属于lift的一帧混入。静态站立仍为最后1秒51帧（4.00–5.00s）。报告增加`steady_state_sample_count`、`steady_state_start_time_s`、`steady_state_end_time_s`。
+
+| 实验 | 样本数 | 实际起止 | 稳态RMSE | 稳态最大绝对平均误差 |
+|---|---:|---:|---:|---:|
+| static_stance | 51 | 4.00–5.00s | `0.0582763 rad` | `0.0867353 rad` |
+| fixed_lift | 25 | 1.52–2.00s | `0.0391931 rad` | `0.0677401 rad` |
+| free_lift | 25 | 1.52–2.00s | `0.0966231 rad` | `0.1875633 rad` |
+
+### 10.3 两条独立轮心世界坐标路径
+
+`WheelLegObservation`新增：
+
+- `wheel_center_body_m` / `wheel_center_world_m`：**路径A**。用实际活动关节角调用同一C++正运动学`forward_leg`，几何参数`wheel_to_center`已包含轮碰撞圆柱相对轮轴的偏心（各腿约40.7mm，前后/左右符号不同）；再用当前机身四元数和位置变换到世界系。它是编码器+姿态估计可派生的运动学预测；
+- `wheel_geom_center_world_m`：**路径B**。独立读取MuJoCo编译碰撞圆柱的`geom_xpos`世界系几何中心，是仿真真值；
+- `wheel_center_model_residual_m`：两条路径同一物理参考点的三维位置残差范数。必须比较“轮碰撞圆柱几何中心”，不能拿轮轴原点与几何中心直接比较，否则会引入约40.7mm系统性误差；
+- `wheel_center_world_m`/`wheel_center_body_m`形状均为(4,3)，统一轮序FL/FR/RL/RR=0/1/2/3。
+
+实测三实验603周期全部有限，路径A/B最大残差约`1.111e-12 mm`（`contact_probe`约`6.94e-14 mm`），证明坐标系与几何常数一致。
+
+### 10.4 轮地间隙与接触是不同物理量
+
+`wheel_ground_gap_m`（路径A中心）与`wheel_geom_ground_gap_m`（路径B真值中心）都使用碰撞圆柱实际世界朝向：
+
+```text
+a = 圆柱局部z轴旋转到世界系后的单位轴
+e = half_length*|a_z| + radius*sqrt(1-a_z^2)
+gap = center_z - e - floor_z
+```
+
+当前模型`radius=0.1m`、`half_length=0.015m`、`floor_z=0`；自由/固定实验均输出四轮间隙。几何间隙范围`-8.097…95.558mm`：负值是接触法向压缩/穿透深度，不能反过来用“gap<=0”替代仿真接触标志。`wheel_contact_i`独立来自`wheel_contact_mask`的bit i，603×4周期全部与mask一致。
+
+三个量明确区分：
+
+| 量 | 含义 | 本任务记录 |
+|---|---|---|
+| Wheel Center Error | 目标轮心与FK实际轮心的运动学偏差 | 旧`wheel_center_error_mm`，不等于离地 |
+| Ground Clearance | 轮胎碰撞圆柱最低点到地面的距离 | `wheel_ground_gap_mm_i`及几何真值 |
+| Wheel Contact | MuJoCo碰撞检测是否产生接触 | `wheel_contact_i`与mask bit |
+
+CSV新增四轮全部记录：`wheel_world_x_m_i`、`wheel_world_y_m_i`、`wheel_world_z_m_i`、`wheel_ground_gap_mm_i`、`wheel_contact_i`，另加路径B真值`wheel_geom_world_*`/`wheel_geom_ground_gap_mm_i`和A-B残差`wheel_model_residual_mm_i`。路径A是仿真真值之外的编码器/姿态可派生量，路径B/接触/间隙真值仍仅仿真可验证，未来实机需视觉/接触/IMU等估计。
+
+### 10.5 自由机身失败过程的接触分析
+
+`results/wheelleg_contact_analysis.svg`含四个标注子图：A FL目标/实际机身系高度；B四轮世界系轮地间隙；C四轮独立接触状态（分四lane避免重叠）；D Roll/Pitch（deg）。顶部色带和所有面板虚线边界标出五个轨迹阶段，副标题标出关键事件：
+
+| 事件 | 时刻 | 阶段 | 证据 |
+|---|---:|---|---|
+| FL开始收腿 | `0.52 s` | lift | `target_wheel_position_z_0`首次高于初始站姿 |
+| RR首次离地 | `1.04 s` | lift | RR接触标志1→0，间隙转为正（首次约0.152mm） |
+| 最大机身倾角 | `1.70 s` | hold_lifted | `22.169°`（roll −17.538°、pitch 13.779°） |
+| RR重新接触 | `2.70 s` | lower | RR接触标志0→1；此前RR共离地83周期 |
+
+`results/wheelleg_contact_report.json`同时记录五阶段实际样本时间/帧数（26/50/25/50/25）、事件样本、指标定义、答案解释：指令是收FL，但自由机身发生姿态耦合/载荷转移，FL全程0周期离地，先卸载RR并使其离地83周期；不能仅凭FL轮心跟踪误差小判断抬轮成功。这也解释了“为什么指令抬左前，却离右后”的核心问题：控制的是轮心相对机身目标，接触/离地由世界系几何与整机动力学共同决定。
+
+### 10.6 D11测试与验收
+
+- `observe()`不推进仿真时间；(静止及步进后)连续读取同态得到完全相同旧/新字段；TIME/POS/QUAT/关节/力矩/几何真值同刻一致；
+- 四轮世界坐标、间隙、残差全有限；路径A/B残差<1e-6mm；`wheel_contact_i`逐周期等于mask；
+- 固定/自由抬轮稳态严格25帧且t=1.52–2.00s；静态最后1s共51帧；RMSE按新定义更新；
+- 固定与自由实验均生成轮地间隙；自由事件完整、五阶段/四子图SVG和JSON写入并通过解析；
+- 主603周期数据、保护1785周期数据及报告、5个SVG重复运行SHA-256一致；原有10项基础运动实验（Phase-1）及10项保护场景全部通过。
+
+## 11. 限制与后续
 
 - 本日是真实 MuJoCo 动力学 **低层位置伺服下的上层跟踪/保护/数据采集**，不是学习控制器、不是硬件实测；
 - 自由机身抬轮未让 FL 持续离地是重要的真实结论：下一步需要机身高度/姿态控制（Day 8/9）、重心调整/多腿协同或轨迹重新规划，而不是调大Kp或力矩上限掩盖；

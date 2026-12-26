@@ -109,7 +109,7 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 |---|---|
 | [constants.py](constants.py) | 上游名称、12-DOF 活动映射、稳定旧布局和仿真常量 |
 | [derive_12dof.py](derive_12dof.py) | 从原始 MJCF 生成 `mjcf_12dof/`（只删髋外展铰链/执行器） |
-| [model.py](model.py) | 默认加载 12-DOF 模型；保留 16-DOF profile、执行器配置、观测、接触/力矩/饱和位图 |
+| [model.py](model.py) | 默认加载 12-DOF 模型；保留 16-DOF profile、执行器配置、观测、接触/力矩/饱和位图 | D11：observe不推进时间；FK+机身位姿路径A世界轮心(含40.7mm碰撞中心偏移)、MuJoCo geom_xpos路径B真值、实际圆柱朝向轮地间隙、独立接触flags、残差；同态重复读取一致。
 | [cpp_controller.py](cpp_controller.py) | v0.1 旧 C ABI 适配，保留对照 |
 | [unified_controller.py](unified_controller.py) | 新统一 C ABI 适配：原始观测、状态估计、动作、诊断与句柄生命周期 |
 | [kinematics.py](kinematics.py) | FK/微分/逆运动学 C ABI 适配：轮心坐标 `(4,3)`、雅可比 `(4,3,2)`、轮心速度 `(4,3)`，以及单腿/整机 IK 与 `KinematicsSolveError` 状态 |

@@ -489,8 +489,45 @@ def test_invalid_state_rearm_and_frozen_clock() -> None:
     )
 
 
+def test_observation_sync_probe() -> None:
+    """在隔离子进程复核observe不推进时间、重复读取一致和新增几何字段。"""
+    with tempfile.TemporaryDirectory(
+        prefix="wheelleg_contact_probe_", dir=str(ROOT / "build")
+    ) as temp_name:
+        completed = subprocess.run(
+            [sys.executable, "-m", "hal.sim.wheelleg.tracking_experiments",
+             "--worker", "contact_probe", temp_name],
+            cwd=str(ROOT), text=True, capture_output=True, check=False,
+        )
+        check(completed.returncode == 0,
+              f"contact probe worker failed: {completed.stdout}\n{completed.stderr}")
+        probe = json.loads(
+            (Path(temp_name) / "contact_probe.json").read_text(encoding="utf-8")
+        )
+    check(probe["observe_does_not_advance_time"] and
+          probe["observe_does_not_modify_qpos_qvel"] and
+          probe["repeat_observation_identical_at_rest"] and
+          probe["repeat_observation_identical_after_steps"] and
+          probe["observed_time_matches_physics_time"] and
+          probe["base_pose_joint_state_same_time"] and
+          probe["actuator_torques_same_time"],
+          "observe is non-advancing and consecutive reads of one state are identical")
+    check(probe["new_wheel_fields_all_finite"] and
+          probe["wheel_world_shape"] == [4, 3] and
+          probe["wheel_ground_gap_shape"] == [4] and
+          probe["contact_flags_match_mask"] and
+          probe["max_fk_geom_center_residual_mm"] < 1e-6 and
+          probe["max_ground_gap_path_residual_mm"] < 1e-6 and
+          abs(probe["stepped_time_s"] - 0.02) < 1e-12,
+          "D11 wheel geometry paths finite, consistent, and aligned to same stepped time")
+    print(
+        "PASS D11 observation sync / non-advancing observe / repeated-read identical / "
+        f"FK-geom residual {probe['max_fk_geom_center_residual_mm']:.3e} mm"
+    )
+
+
 def test_three_dynamics_experiments() -> None:
-    """运行三项实验并验证指标、失败捕获、科研CSV、SVG、provenance和重复性。"""
+    """运行三项实验并验证T2稳态、T3/T4接触几何、T5报告、provenance和重复性。"""
     report = run_tracking_experiments()
     results_dir = ROOT / "results"
     check(report["passed"] is True, "tracking experiment report must pass")
@@ -533,6 +570,19 @@ def test_three_dynamics_experiments() -> None:
           free["steady_state_phase"] == "hold_lifted" and
           free["steady_state_window_s"] == [1.5, 2.0],
           "steady-state window uses actual hold stage for lift experiments")
+    check(static["steady_state_sample_count"] == 51 and
+          abs(static["steady_state_start_time_s"] - 4.0) < 1e-9 and
+          abs(static["steady_state_end_time_s"] - 5.0) < 1e-9 and
+          fixed["steady_state_sample_count"] == 25 and
+          abs(fixed["steady_state_start_time_s"] - 1.52) < 1e-9 and
+          abs(fixed["steady_state_end_time_s"] - 2.0) < 1e-9 and
+          free["steady_state_sample_count"] == 25 and
+          abs(free["steady_state_start_time_s"] - 1.52) < 1e-9 and
+          abs(free["steady_state_end_time_s"] - 2.0) < 1e-9 and
+          abs(static["steady_state_rmse_rad"] - 0.058276302879004996) < 1e-12 and
+          abs(fixed["steady_state_rmse_rad"] - 0.039193135125578225) < 1e-12 and
+          abs(free["steady_state_rmse_rad"] - 0.09662306623944242) < 1e-12,
+          "T2 lift hold_lifted strictly 25 frames t=1.52..2.00; static still last1s; RMSE matches phase definition")
     check(static["max_joint_tracking_error_rad"] < 0.2 and
           fixed["max_joint_tracking_error_rad"] < 0.2 and
           static["joint_position_rmse_rad"] < 0.1 and
@@ -558,6 +608,43 @@ def test_three_dynamics_experiments() -> None:
           free["wheel_airborne_samples"][0] <= 5 and
           free["wheel_airborne_samples"][3] > 50,
           "free body tilt/unloading and wheel contact ground truth captured")
+    check(all(experiment["wheel_world_coordinates_finite"] and
+              experiment["wheel_contact_flags_match_mask"] and
+              experiment["max_wheel_model_residual_mm"] < 1e-6
+              for experiment in (static, fixed, free)) and
+          fixed["max_wheel_ground_gap_mm"] > 80.0 and
+          free["max_wheel_ground_gap_mm"] > 90.0 and
+          fixed["min_wheel_ground_gap_mm"] < 0.0 and
+          free["min_wheel_ground_gap_mm"] < 0.0,
+          "T3/T4 finite four-wheel geometry, FK-geom residual <1e-6mm, positive airborne gaps and contact flags consistent")
+    check(report["acceptance"]["steady_state_hold_lifted_exactly_25"] and
+          report["acceptance"]["wheel_world_coordinates_all_finite"] and
+          report["acceptance"]["wheel_contact_flags_consistent_with_mask"] and
+          report["acceptance"]["fk_geom_wheel_center_max_residual_mm"] < 1e-6 and
+          report["acceptance"]["contact_analysis_events_complete"],
+          "D11 acceptance fields confirm steady-window, geometry and contact analysis")
+    contact_analysis = report["contact_analysis"]
+    events = contact_analysis["events"]
+    check([band["name"] for band in contact_analysis["phase_bands"]] == [
+              "hold_stance", "lift", "hold_lifted", "lower", "recover_stance",
+          ] and
+          [band["sample_count"] for band in contact_analysis["phase_bands"]] == [
+              26, 50, 25, 50, 25,
+          ],
+          "T5 contact report marks five phases with actual sample counts")
+    check(abs(events["fl_retraction_start"]["time_s"] - 0.52) < 1e-9 and
+          events["fl_retraction_start"]["phase"] == "lift" and
+          abs(events["rr_first_liftoff"]["time_s"] - 1.04) < 1e-9 and
+          events["rr_first_liftoff"]["phase"] == "lift" and
+          abs(events["max_body_tilt"]["time_s"] - 1.70) < 1e-9 and
+          abs(events["max_body_tilt"]["tilt_deg"] - 22.1690249285314) < 1e-9 and
+          abs(events["rr_recontact"]["time_s"] - 2.70) < 1e-9 and
+          events["rr_recontact"]["phase"] == "lower" and
+          contact_analysis["metrics"]["fl_airborne_samples"] == 0 and
+          contact_analysis["metrics"]["rr_airborne_samples"] == 83 and
+          "FL" in contact_analysis["narrative"] and
+          "RR" in contact_analysis["narrative"],
+          "T5 events: FL retract0.52s, RR liftoff1.04s, max tilt22.17deg@1.70s, RR recontact2.70s")
     check(all(experiment["torque_saturation_samples"] == 0 and
               experiment["torque_saturation_sample_ratio"] == 0.0 and
               experiment["max_joint_torque_nm"] < 17.0
@@ -720,7 +807,15 @@ def test_three_dynamics_experiments() -> None:
     check("base_height" in provenance["simulation_truth_only_not_directly_measurable"] and
           "wheel_contact_mask" in
           provenance["simulation_truth_only_not_directly_measurable"] and
+          "wheel_geom_center_world_m" in
+          provenance["simulation_truth_only_not_directly_measurable"] and
+          "wheel_geom_ground_gap_m" in
+          provenance["simulation_truth_only_not_directly_measurable"] and
           "actual_joint_position" in
+          provenance["future_hardware_controller_observable_or_encoder_derived"] and
+          "wheel_center_world_m" in
+          provenance["future_hardware_controller_observable_or_encoder_derived"] and
+          "wheel_ground_gap_m" in
           provenance["future_hardware_controller_observable_or_encoder_derived"] and
           "joint_torque" in
           provenance["future_hardware_can_estimate_from_motor_current_or_torque_sensor"],
@@ -735,9 +830,20 @@ def test_three_dynamics_experiments() -> None:
         "time_s", "base_height", "roll", "pitch", "wheel_contact_mask",
         "torque_saturation", "experiment", "tracking_status",
         "max_position_error_rad", "max_velocity_error_rad_s",
+        "wheel_ground_gap_mm_0", "wheel_world_x_m_0",
+        "wheel_geom_world_z_m_0", "wheel_model_residual_mm_0",
+        "wheel_contact_0",
     }
     check(required_columns.issubset(fieldnames),
           "CSV has scalar research fields")
+    for index in range(4):
+        check(all(name in fieldnames for name in (
+            f"wheel_world_x_m_{index}", f"wheel_world_y_m_{index}",
+            f"wheel_world_z_m_{index}", f"wheel_ground_gap_mm_{index}",
+            f"wheel_contact_{index}", f"wheel_geom_world_x_m_{index}",
+            f"wheel_geom_ground_gap_mm_{index}",
+            f"wheel_model_residual_mm_{index}",
+        )), f"CSV has mandatory D11 contact fields for wheel {index}")
     for prefix in (
         "target_joint_position_", "actual_joint_position_",
         "joint_position_error_", "joint_velocity_", "joint_torque_",
@@ -773,6 +879,21 @@ def test_three_dynamics_experiments() -> None:
                       f"CSV finite {prefix}{index}")
         check(all(math.isfinite(float(row[f"wheel_velocity_{i}"])) for i in range(4)),
               "CSV finite wheel velocities")
+        for index in range(4):
+            for field_name in (
+                f"wheel_world_x_m_{index}", f"wheel_world_y_m_{index}",
+                f"wheel_world_z_m_{index}", f"wheel_ground_gap_mm_{index}",
+                f"wheel_geom_world_x_m_{index}", f"wheel_geom_world_y_m_{index}",
+                f"wheel_geom_world_z_m_{index}",
+                f"wheel_geom_ground_gap_mm_{index}",
+                f"wheel_model_residual_mm_{index}",
+            ):
+                check(math.isfinite(float(row[field_name])),
+                      f"CSV finite D11 {field_name}")
+            check(int(row[f"wheel_contact_{index}"]) ==
+                  ((int(row["wheel_contact_mask"]) >> index) & 1) and
+                  float(row[f"wheel_model_residual_mm_{index}"]) < 1e-6,
+                  f"CSV wheel {index} contact flag equals mask and geometry residual bounded")
         check(int(row["wheel_contact_mask"]) in range(16) and
               int(row["torque_saturation"]) in (0, 1),
               "CSV contact mask/saturation valid")
@@ -782,6 +903,7 @@ def test_three_dynamics_experiments() -> None:
         "wheelleg_tracking_protection.csv",
         "wheelleg_tracking_positions.svg", "wheelleg_tracking_errors.svg",
         "wheelleg_tracking_torques.svg", "wheelleg_tracking_base_attitude.svg",
+        "wheelleg_contact_analysis.svg", "wheelleg_contact_report.json",
     )
     before = _artifact_hashes(results_dir, names)
     title_expectations = {
@@ -796,10 +918,34 @@ def test_three_dynamics_experiments() -> None:
         check(root.tag.endswith("svg") and expected in text and
               text.count("<polyline") >= 6,
               f"SVG parses and has curves: {name}")
+    contact_svg_path = results_dir / "wheelleg_contact_analysis.svg"
+    contact_svg_text = contact_svg_path.read_text(encoding="utf-8")
+    contact_svg_root = ET.fromstring(contact_svg_text)
+    check(contact_svg_root.tag.endswith("svg") and
+          contact_svg_text.count("<polyline") >= 12 and
+          all(marker in contact_svg_text for marker in (
+              "A: FL target vs actual body-frame wheel-center height",
+              "B: four-wheel world ground clearance",
+              "C: four-wheel independent contact flags",
+              "D: base attitude roll and pitch",
+              "hold_stance", "lift", "hold_lifted", "lower", "recover_stance",
+              "FL retract start 0.52s", "RR liftoff 1.04s",
+              "max tilt 22.17deg @ 1.70s", "RR recontact 2.70s",
+          )),
+          "T5 contact SVG has four labeled panels, five phase bands and four event annotations")
     report_disk = json.loads(
         (results_dir / "wheelleg_tracking_report.json").read_text(encoding="utf-8")
     )
     check(report_disk == report, "written JSON report equals returned report")
+    contact_report_disk = json.loads(
+        (results_dir / "wheelleg_contact_report.json").read_text(encoding="utf-8")
+    )
+    check(contact_report_disk == report["contact_analysis"] and
+          report["artifacts"]["contact_analysis_svg"] ==
+          "results/wheelleg_contact_analysis.svg" and
+          report["artifacts"]["contact_report"] ==
+          "results/wheelleg_contact_report.json",
+          "T5 contact report JSON equals nested report and artifact paths are declared")
     protection_path = results_dir / "wheelleg_tracking_protection.csv"
     with protection_path.open(encoding="utf-8", newline="") as stream:
         protection_rows = list(csv.DictReader(stream))
@@ -829,6 +975,8 @@ def test_three_dynamics_experiments() -> None:
     check(report_again == report and before == after,
           "same initial conditions reproduce identical report and byte artifacts")
     print(
+        "PASS D11 T2 steady-state / fixed/free hold_lifted strictly25 samples; free RMSE "
+        f"{free['steady_state_rmse_rad']:.6f} rad; "
         "PASS dynamics experiments / static251 + fixed176 + free176 all tracking ok / "
         f"static RMSE {static['joint_position_rmse_rad']:.4f} rad max torque "
         f"{static['max_joint_torque_nm']:.3f} Nm / fixed max joint error "
@@ -856,7 +1004,13 @@ def test_three_dynamics_experiments() -> None:
         "emergency40.402mm@236ms body2.576s wheel2.134s"
     )
     print(
-        "PASS research data / 603-row CSV + 1785-row protection CSV + report + 4 SVGs / "
+        "PASS D11 T3/T4/T5 contact observation / FK-geom residual "
+        f"{report['acceptance']['fk_geom_wheel_center_max_residual_mm']:.3e} mm / "
+        "4 wheel world coords+gaps+contacts / five phases and events "
+        "FL retract0.52s RR liftoff1.04s max tilt22.17deg@1.70s RR recontact2.70s"
+    )
+    print(
+        "PASS research data / 603-row CSV + 1785-row protection CSV + report + 5 SVGs / "
         "finite fields + provenance separated / repeated run byte-identical"
     )
 
@@ -869,6 +1023,7 @@ def main() -> int:
     """
     test_joint_tracking_adapter_statuses()
     test_invalid_state_rearm_and_frozen_clock()
+    test_observation_sync_probe()
     test_three_dynamics_experiments()
     print(
         "PASS wheelleg joint tracking and dynamics validation / "

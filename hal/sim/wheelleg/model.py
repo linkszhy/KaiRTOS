@@ -47,6 +47,7 @@ from .constants import (
     WHEEL_JOINT_NAMES,
     WHEEL_VELOCITY_KD,
 )
+from .kinematics import KinematicsAdapter
 
 
 def _required_id(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:
@@ -89,6 +90,14 @@ class WheelLegObservation:
     wheel_contact_mask: int = 0                      # bit0..3 = FL、FR、RL、RR 轮是否与任意外部 geom（地面/台阶/平台）接触。
     motor_saturated_mask: int = 0                    # 旧 16 执行器布局的力矩饱和位图，按各执行器实际 forcerange 判断。
     age_s: float = 0.0                               # 该观测距离当前控制时刻的年龄，单位 s；真值读取为 0。
+    wheel_center_body_m: np.ndarray | None = None     # (4,3) FK路径A：base_link系轮碰撞圆柱几何中心。
+    wheel_center_world_m: np.ndarray | None = None    # (4,3) FK+机身位姿路径A的世界系几何中心。
+    wheel_ground_gap_m: np.ndarray | None = None      # (4,) 路径A轮心+实际圆柱朝向的最低点到地面距离。
+    wheel_geom_center_world_m: np.ndarray | None = None  # (4,3) 路径B：MuJoCo geom_xpos真值几何中心。
+    wheel_geom_ground_gap_m: np.ndarray | None = None    # (4,) 路径B几何真值最低点到地面距离。
+    wheel_center_model_residual_m: np.ndarray | None = None  # (4,) 路径A与B几何中心位置残差范数。
+    wheel_contact_flags: np.ndarray | None = None     # (4,) 与wheel_contact_mask bit0..3一致的独立接触标志。
+    ground_z_m: float = 0.0                           # 地面平面世界z，单位m。
 
     @property
     def tilt_rad(self) -> float:
@@ -205,11 +214,32 @@ class WheelLegModel:
             actuator_id = self._actuator_ids[self.actuator_names[active_order]]
             self._actuator_ref_index_by_id[actuator_id] = reference_index
         self._wheel_contact_bit_by_body = {}
+        wheel_collision_geom_ids = []
         for leg_index, leg in enumerate(("fl", "fr", "rl", "rr")):
             body_id = _required_id(
                 self.model, mujoco.mjtObj.mjOBJ_BODY, f"{leg}_wheel_Link"
             )
             self._wheel_contact_bit_by_body[body_id] = 1 << leg_index
+            candidates = [
+                int(geom_id)
+                for geom_id in np.nonzero(self.model.geom_bodyid == body_id)[0]
+                if int(self.model.geom_type[geom_id]) ==
+                int(mujoco.mjtGeom.mjGEOM_CYLINDER)
+            ]
+            if len(candidates) != 1:
+                raise ValueError(
+                    f"{leg}_wheel_Link must have exactly one collision cylinder"
+                )
+            wheel_collision_geom_ids.append(candidates[0])
+        self._wheel_collision_geom_ids = np.asarray(
+            wheel_collision_geom_ids, dtype=np.int64
+        )
+        self._floor_geom_id = _required_id(
+            self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"
+        )
+        # D11路径A：首次observe时再加载FK动态库，避免仅构造/重载MuJoCo模型时
+        # 提前载入共享库干扰DLL重载回归。
+        self._kinematics = None
         # 预计算属于本机器人本体树的 body；轮接触判定应接受任何外部 geom
         # （地面、台阶、平台、其他物体），只排除机器人自己的 link 互碰。
         self._robot_body_ids: set[int] = set()
@@ -419,6 +449,56 @@ class WheelLegModel:
             if bit2 and body1 not in self._robot_body_ids:
                 wheel_contact_mask |= bit2
 
+        # D11路径A：仅用实际关节角做正运动学(含碰撞圆柱中心偏移)，再用当前机身
+        # 位姿将其变换到世界系。路径B独立读取MuJoCo编译几何geom_xpos作真值。
+        active_leg_angles = np.array(
+            [
+                leg_positions[index]
+                for index in ACTIVE_16DOF_REFERENCE_INDICES[:8]
+            ],
+            dtype=np.float64,
+        )
+        # 一次批量8角度FK完成四腿，避免每帧4次ctypes调用的开销。
+        if self._kinematics is None:
+            self._kinematics = KinematicsAdapter()
+        wheel_center_body = self._kinematics.forward(active_leg_angles)
+        base_position = np.asarray(
+            self.data.qpos[
+                self._base_qpos_adr:self._base_qpos_adr + 3
+            ],
+            dtype=np.float64,
+        )
+        wheel_center_world = base_position + (rotation @ wheel_center_body.T).T
+        geom_ids = self._wheel_collision_geom_ids
+        geom_center_world = np.asarray(
+            self.data.geom_xpos[geom_ids], dtype=np.float64
+        ).copy()
+        geom_rotation = np.asarray(
+            self.data.geom_xmat[geom_ids], dtype=np.float64
+        ).reshape(4, 3, 3)
+        # 圆柱局部z轴在世界系的方向；最低点=c_z-h*|a_z|-r*sqrt(1-a_z^2)。
+        cylinder_axis_world = geom_rotation[:, :, 2]
+        axis_z_abs = np.abs(cylinder_axis_world[:, 2])
+        radius = np.asarray(self.model.geom_size[geom_ids, 0], dtype=np.float64)
+        half_length = np.asarray(
+            self.model.geom_size[geom_ids, 1], dtype=np.float64
+        )
+        vertical_extent = half_length * axis_z_abs + radius * np.sqrt(
+            np.maximum(0.0, 1.0 - axis_z_abs * axis_z_abs)
+        )
+        ground_z = float(self.data.geom_xpos[self._floor_geom_id, 2])
+        lowest_a = wheel_center_world[:, 2] - vertical_extent
+        lowest_b = geom_center_world[:, 2] - vertical_extent
+        wheel_ground_gap = lowest_a - ground_z
+        geom_ground_gap = lowest_b - ground_z
+        model_residual = np.linalg.norm(
+            wheel_center_world - geom_center_world, axis=1
+        )
+        wheel_contact_flags = np.array(
+            [(int(wheel_contact_mask) >> index) & 1 for index in range(4)],
+            dtype=np.int64,
+        )
+
         return WheelLegObservation(
             time_s=float(self.data.time),
             base_position_m=self.data.qpos[
@@ -442,6 +522,14 @@ class WheelLegModel:
             wheel_contact_mask=int(wheel_contact_mask),
             motor_saturated_mask=int(saturated_mask),
             age_s=0.0,
+            wheel_center_body_m=wheel_center_body,
+            wheel_center_world_m=wheel_center_world,
+            wheel_ground_gap_m=wheel_ground_gap,
+            wheel_geom_center_world_m=geom_center_world,
+            wheel_geom_ground_gap_m=geom_ground_gap,
+            wheel_center_model_residual_m=model_residual,
+            wheel_contact_flags=wheel_contact_flags,
+            ground_z_m=ground_z,
         )
 
     def policy_observation(
