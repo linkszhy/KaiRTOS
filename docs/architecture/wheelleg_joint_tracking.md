@@ -433,7 +433,7 @@ MuJoCo `set_action()` 接受稳定旧 12 腿位置槽 `(FL abd,FL hip,FL knee, �
 | D11 接触分析报告 | `results/wheelleg_contact_analysis.svg`四子图、五阶段色带/边界与4事件注记；`wheelleg_contact_report.json`关键事件与失败过程解释；固定/自由均输出间隙 |
 | 故障reset重使能 | 超时锁存后reset：2周期`rearm_in_progress`(最高2.1419rad/s <3)后`ok`，`command_rate_exceeded=0`，随后FL实际轮速2.9766rad/s；不再连续51周期拒绝 |
 | Python独立急停/时钟 | `request_emergency_stop()`与非法普通配置+急停同周期均返回急停/写轮速0；省略now_s用独立monotonic检测冻结旧观测（0.20s年龄→stale停车）；物理HAL仍需独立通信看门狗 |
-| 实验重复性/顺序无关 | 相同初始条件重跑：报告、603行主CSV、1785行保护CSV、5 SVG（含接触分析）全部字节一致；每场景独立控制器，`moving_nan_observation`单独子进程与十场景整套运行摘要逐项相等、首帧目标均为声明值 |
+| 实验重复性/顺序无关 | 相同初始条件重跑：报告、603行主CSV、1785行保护CSV、10 SVG（D11五项+D12五组）全部字节一致；每场景独立控制器，`moving_nan_observation`单独子进程与十场景整套运行摘要逐项相等、首帧目标均为声明值 |
 | 恢复中动态收紧限速 | 从3rad/s中途收紧到0.5rad/s：每个`rearm_in_progress`周期实际变化率≤当前限速，剩余轨迹自动重规划并最终`ok` |
 | Python急停损坏输入 | 急停+`max_command_rate_rad_s=None`、急停+15元素力矩数组均不再抛异常，同周期`emergency_stop`、`action_written=1`、轮速0；已锁存急停优先于原始非法参考 |
 | 历史测试 | `run_wheelleg_simulation_tests.ps1 -Headless` 全量通过，见最终交付记录 |
@@ -556,7 +556,7 @@ CSV 的平铺列命名：向量字段 `<field>_<i>`；轮位置 `<field>_{x,y,z}
 | 接触时序 | `WheelLegModel.observe()`先`mj_forward`；自由机身t=2.84s contact mask15、FL airborne0、RR83保持不变 |
 | reset/恢复 | reset清空参考历史/计数/保护/急停，随后正常参考成功 |
 | 核心实时路径 | C++ update 10000次全局operator new=0；无动态分配，无阻塞，`noexcept`；C ABI handle仅create分配一次 |
-| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1785行保护CSV及5 SVG（含接触分析）SHA-256全部相同 |
+| 实验重复性 | 相同初始条件重跑报告、603行主CSV、1785行保护CSV及10 SVG（D11五项+D12五组）SHA-256全部相同 |
 
 ## 9. 构建与运行
 
@@ -664,7 +664,10 @@ CSV新增四轮全部记录：`wheel_world_x_m_i`、`wheel_world_y_m_i`、`wheel
 - 固定/自由抬轮稳态严格25帧且t=1.52–2.00s；静态最后1s共51帧；RMSE按新定义更新；
 - 固定与自由实验均生成轮地间隙；自由事件完整、五阶段/四子图SVG和JSON写入并通过解析；
 - `abduction_probe`：16DOF参考模型FL髋外展0.2rad，`wheel_fk_available=false`/路径A四字段均为None，路径B几何真值仍有限且FL间隙+24.9358mm、mask14；明确不复用12DOF FK；
-- 主603周期数据、保护1785周期数据及报告、5个SVG重复运行SHA-256一致；原有10项基础运动实验（Phase-1）及10项保护场景全部通过。
+- 主603周期数据、保护1785周期数据及报告、10个SVG（D11五项+D12五组）重复运行SHA-256一致；原有10项基础运动实验（Phase-1）及10项保护场景全部通过。
+
+
+> D12 扩展：三项D7实验已原参数重放，`WheelLegObservation`新增四轮轮地法向力/加权接触中心、双路径整机CoM与支撑状态；新增纯C++支撑多边形/稳定裕度核心、C ABI/Python适配、603周期CSV/JSON与五组D12 SVG。数学推导、已证实结论与待验证假设见[D12整机质心、轮地接触力与支撑稳定性](wheelleg_support.md)。
 
 ## 11. 限制与后续
 

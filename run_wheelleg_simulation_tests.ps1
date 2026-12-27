@@ -148,6 +148,8 @@ Invoke-PythonSuite -Title 'Day 6 末端轨迹：五次多项式、176 点 FL Lif
     -Arguments @('tests\wheelleg_trajectory_test.py')
 Invoke-PythonSuite -Title 'Day 7 关节跟踪与真实动力学：静态站立、固定/自由机身抬轮' `
     -Arguments @('tests\wheelleg_joint_tracking_test.py')
+Invoke-PythonSuite -Title 'D12 整机接触力、质心、支撑多边形与静态稳定裕度' `
+    -Arguments @('tests\wheelleg_support_test.py')
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `
     -Arguments @(
         '-m', 'hal.sim.wheelleg.experiments',

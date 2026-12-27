@@ -100,6 +100,16 @@ class WheelLegObservation:
     ground_z_m: float = 0.0                           # 地面平面世界z，单位m。
     wheel_fk_available: bool = False                   # D11路径A是否可用；16DOF参考模型明确不可用。
     wheel_fk_profile: str | None = None                # 路径A对应profile；当前仅"12dof"，否则None。
+    wheel_normal_force_n: np.ndarray | None = None     # (4,) D12轮-地法向合力FL/FR/RL/RR，单位N。
+    wheel_contact_count: np.ndarray | None = None      # (4,) 每轮与地面碰撞点数，可多接触点。
+    total_normal_force_n: float = 0.0                  # 四轮法向力之和，单位N。
+    wheel_contact_center_world_m: np.ndarray | None = None  # (4,3) 每轮法向力加权接触中心。
+    robot_mass_kg: float = 0.0                         # 机器人所属刚体总质量（排除地面/外部物体）。
+    com_world_m: np.ndarray | None = None              # (3,) 路径A body_mass*xipos质量加权CoM世界系。
+    com_subtree_world_m: np.ndarray | None = None      # (3,) 路径B MuJoCo根节点subtree_com真值。
+    com_body_m: np.ndarray | None = None               # (3,) 路径A CoM相对base_link机身系坐标。
+    com_projection_xy_m: np.ndarray | None = None      # (2,) 整机CoM在世界地面水平面的投影。
+    com_path_residual_m: float = 0.0                   # 路径A与B CoM欧氏距离残差，单位m。
 
     @property
     def tilt_rad(self) -> float:
@@ -236,6 +246,10 @@ class WheelLegModel:
         self._wheel_collision_geom_ids = np.asarray(
             wheel_collision_geom_ids, dtype=np.int64
         )
+        self._wheel_collision_geom_to_index = {
+            int(geom_id): wheel_index
+            for wheel_index, geom_id in enumerate(self._wheel_collision_geom_ids)
+        }
         self._floor_geom_id = _required_id(
             self.model, mujoco.mjtObj.mjOBJ_GEOM, "floor"
         )
@@ -253,6 +267,12 @@ class WheelLegModel:
             self._robot_body_ids.add(body_id)
             children = np.nonzero(self.model.body_parentid == body_id)[0]
             pending.extend(int(child) for child in children)
+        self._robot_body_ids_array = np.asarray(
+            sorted(self._robot_body_ids), dtype=np.int64
+        )
+        self._robot_mass_kg = float(np.sum(
+            self.model.body_mass[self._robot_body_ids_array]
+        ))
 
         self._verify_actuator_targets()
         self._apply_training_actuators()
@@ -438,6 +458,10 @@ class WheelLegModel:
                 saturated_mask |= 1 << reference_index
 
         wheel_contact_mask = 0
+        wheel_normal_forces = np.zeros(4, dtype=np.float64)
+        wheel_contact_counts = np.zeros(4, dtype=np.int64)
+        contact_position_sum = np.zeros((4, 3), dtype=np.float64)
+        contact_weighted_position_sum = np.zeros((4, 3), dtype=np.float64)
         for contact_index in range(int(self.data.ncon)):
             contact = self.data.contact[contact_index]
             geom1 = int(contact.geom1)
@@ -450,6 +474,45 @@ class WheelLegModel:
                 wheel_contact_mask |= bit1
             if bit2 and body1 not in self._robot_body_ids:
                 wheel_contact_mask |= bit2
+            # D12.1仅累计轮碰撞圆柱与机器人外部环境(地面/平台/台阶等)的接触；
+            # 排除机器人自碰及非轮部件碰地。同一轮多个接触点的法向力与位置都累加。
+            wheel_index = self._wheel_collision_geom_to_index.get(geom1)
+            if wheel_index is None:
+                wheel_index = self._wheel_collision_geom_to_index.get(geom2)
+            other_geom = geom2 if wheel_index is not None and (
+                wheel_index == self._wheel_collision_geom_to_index.get(geom1)
+            ) else geom1
+            other_body_id = int(self.model.geom_bodyid[other_geom])
+            if (wheel_index is not None and
+                    other_body_id not in self._robot_body_ids):
+                contact_force = np.zeros(6, dtype=np.float64)
+                mujoco.mj_contactForce(
+                    self.model, self.data, contact_index, contact_force
+                )
+                normal_force = abs(float(contact_force[0]))
+                position = np.asarray(contact.pos, dtype=np.float64)
+                wheel_normal_forces[wheel_index] += normal_force
+                wheel_contact_counts[wheel_index] += 1
+                contact_position_sum[wheel_index] += position
+                contact_weighted_position_sum[wheel_index] += (
+                    normal_force * position
+                )
+
+        wheel_contact_center_world = np.zeros((4, 3), dtype=np.float64)
+        for wheel_index in range(4):
+            if wheel_contact_counts[wheel_index] <= 0:
+                continue
+            if wheel_normal_forces[wheel_index] > 0.0:
+                wheel_contact_center_world[wheel_index] = (
+                    contact_weighted_position_sum[wheel_index] /
+                    wheel_normal_forces[wheel_index]
+                )
+            else:
+                wheel_contact_center_world[wheel_index] = (
+                    contact_position_sum[wheel_index] /
+                    float(wheel_contact_counts[wheel_index])
+                )
+        total_normal_force = float(np.sum(wheel_normal_forces))
 
         # D11路径A只对12-DOF固定髋外展模型成立：实际关节角→C++平面2-DOF FK
         # (含碰撞圆柱中心偏移)→当前机身位姿变换。16-DOF参考模型有活动髋外展，
@@ -512,6 +575,27 @@ class WheelLegModel:
             [(int(wheel_contact_mask) >> index) & 1 for index in range(4)],
             dtype=np.int64,
         )
+        # D12.2路径A：机器人所属刚体(排除floor/夹具/环境)的body_mass*xipos加权；
+        # 路径B独立读取根节点base_link的subtree_com真值，两者数值交叉验证。
+        robot_mass = float(self._robot_mass_kg)
+        body_mass = np.asarray(
+            self.model.body_mass[self._robot_body_ids_array], dtype=np.float64
+        )
+        body_com_world = (
+            np.asarray(self.data.xipos[self._robot_body_ids_array], dtype=np.float64)
+            * body_mass[:, None]
+        ).sum(axis=0) / robot_mass
+        subtree_com_world = np.asarray(
+            self.data.subtree_com[self._base_body_id], dtype=np.float64
+        ).copy()
+        com_body = rotation.T @ (
+            body_com_world - np.asarray(self.data.qpos[
+                self._base_qpos_adr:self._base_qpos_adr + 3
+            ], dtype=np.float64)
+        )
+        com_path_residual = float(np.linalg.norm(
+            body_com_world - subtree_com_world
+        ))
 
         return WheelLegObservation(
             time_s=float(self.data.time),
@@ -546,6 +630,18 @@ class WheelLegModel:
             ground_z_m=ground_z,
             wheel_fk_available=wheel_fk_available,
             wheel_fk_profile="12dof" if wheel_fk_available else None,
+            wheel_normal_force_n=wheel_normal_forces,
+            wheel_contact_count=wheel_contact_counts,
+            total_normal_force_n=total_normal_force,
+            wheel_contact_center_world_m=wheel_contact_center_world,
+            robot_mass_kg=robot_mass,
+            com_world_m=body_com_world,
+            com_subtree_world_m=subtree_com_world,
+            com_body_m=com_body,
+            com_projection_xy_m=np.array(
+                [body_com_world[0], body_com_world[1]], dtype=np.float64
+            ),
+            com_path_residual_m=com_path_residual,
         )
 
     def policy_observation(

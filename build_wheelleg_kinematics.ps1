@@ -39,6 +39,9 @@ $Inputs = @(
     'controllers\wheelleg\trajectory.hpp',
     'controllers\wheelleg\joint_tracking.cpp',
     'controllers\wheelleg\joint_tracking.hpp',
+    'controllers\wheelleg\support_geometry.cpp',
+    'controllers\wheelleg\support_geometry.hpp',
+    'controllers\wheelleg\support_geometry_c_api.cpp',
     'controllers\wheelleg\leg_geometry.hpp',
     'controllers\wheelleg\robot_config.hpp',
     'controllers\wheelleg\robot_topology.hpp',
@@ -46,6 +49,7 @@ $Inputs = @(
     'include\kairtos\wheelleg_kinematics.h',
     'include\kairtos\wheelleg_trajectory.h',
     'include\kairtos\wheelleg_joint_tracking.h',
+    'include\kairtos\wheelleg_support_geometry.h',
     'build_wheelleg_kinematics.ps1'
 )
 foreach ($InputPath in $Inputs) {
@@ -81,6 +85,8 @@ $CompilerArguments = @(
     'controllers\wheelleg\trajectory.cpp',
     'controllers\wheelleg\joint_tracking.cpp',
     'controllers\wheelleg\joint_tracking_c_api.cpp',
+    'controllers\wheelleg\support_geometry.cpp',
+    'controllers\wheelleg\support_geometry_c_api.cpp',
     '-lm', '-o', $Library
 )
 & $Compiler.Source @CompilerArguments

@@ -930,6 +930,33 @@ def test_three_dynamics_experiments() -> None:
         check(int(row["wheel_contact_mask"]) in range(16) and
               int(row["torque_saturation"]) in (0, 1),
               "CSV contact mask/saturation valid")
+        normal_forces = np.array([
+            float(row[f"wheel_normal_force_n_{wheel}"]) for wheel in range(4)
+        ])
+        contact_counts = np.array([
+            int(row[f"wheel_contact_count_{wheel}"]) for wheel in range(4)
+        ])
+        support_mask = sum(
+            1 << wheel for wheel in range(4)
+            if contact_counts[wheel] > 0 and
+            normal_forces[wheel] >= float(row["support_force_threshold_n"])
+        )
+        check(np.isfinite(normal_forces).all() and (normal_forces >= 0.0).all() and
+              np.all(contact_counts >= 0) and
+              all(normal_forces[contact_counts == 0] == 0.0) and
+              abs(float(row["total_normal_force_n"]) - float(normal_forces.sum())) < 1e-9 and
+              int(row["support_mask"]) == support_mask and
+              int(row["support_valid"]) == 1 and int(row["support_degenerate"]) == 0 and
+              int(row["support_count"]) == int(row["support_polygon_vertex_count"]) and
+              float(row["support_area_m2"]) > 0.0 and
+              math.isfinite(float(row["stability_margin_m"])) and
+              float(row["robot_mass_kg"]) > 0.0 and
+              all(math.isfinite(float(row[f"com_world_{axis}_m"])) for axis in "xyz") and
+              all(math.isfinite(float(row[f"com_body_{axis}_m"])) for axis in "xyz") and
+              float(row["com_path_residual_m"]) < 1e-8 and
+              all(math.isfinite(float(row[f"wheel_contact_center_world_{axis}_m_{wheel}"]))
+                  for wheel in range(4) for axis in "xyz"),
+              "CSV D12 normal force/CoM/support fields finite and consistent")
 
     names = (
         "wheelleg_tracking.csv", "wheelleg_tracking_report.json",
@@ -937,6 +964,10 @@ def test_three_dynamics_experiments() -> None:
         "wheelleg_tracking_positions.svg", "wheelleg_tracking_errors.svg",
         "wheelleg_tracking_torques.svg", "wheelleg_tracking_base_attitude.svg",
         "wheelleg_contact_analysis.svg", "wheelleg_contact_report.json",
+        "wheelleg_support_report.json",
+        "wheelleg_support_normal_forces.svg", "wheelleg_support_com.svg",
+        "wheelleg_support_polygons.svg", "wheelleg_support_margin.svg",
+        "wheelleg_support_sync.svg",
     )
     before = _artifact_hashes(results_dir, names)
     title_expectations = {
@@ -1043,7 +1074,7 @@ def test_three_dynamics_experiments() -> None:
         "FL retract0.52s RR liftoff1.04s max tilt22.17deg@1.70s RR recontact2.70s"
     )
     print(
-        "PASS research data / 603-row CSV + 1785-row protection CSV + report + 5 SVGs / "
+        "PASS research data / 603-row CSV + 1785-row protection CSV + report + 10 SVGs / "
         "finite fields + provenance separated / repeated run byte-identical"
     )
 
