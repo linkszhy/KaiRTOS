@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import csv
+import copy
 import gc
+import io
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -18,7 +21,14 @@ sys.path.insert(0, str(ROOT))
 from hal.sim.wheelleg.model import WheelLegModel  # noqa: E402
 from hal.sim.wheelleg.support_geometry import SupportGeometryAdapter  # noqa: E402
 from hal.sim.wheelleg.tracking_experiments import (  # noqa: E402
+    LIFT_DURATION_S,
     SUPPORT_CONTACT_FORCE_THRESHOLD_N,
+    _build_support_analysis,
+    _optional_margin_mm,
+    _summarize_experiment,
+    _support_polygon_for_row,
+    _write_dashboard_svg,
+    _write_support_polygon_svg,
     run_tracking_experiments,
 )
 
@@ -166,6 +176,9 @@ def test_observation_contact_and_com() -> None:
                          repeated_b.wheel_normal_force_n) and
           np.array_equal(observation.wheel_contact_count,
                          repeated_a.wheel_contact_count) and
+          np.array_equal(observation.wheel_vertical_support_force_n,
+                         repeated_a.wheel_vertical_support_force_n) and
+          observation.wheel_support_mask == repeated_a.wheel_support_mask and
           np.array_equal(observation.com_world_m, repeated_b.com_world_m),
           "D12 repeated observation fields byte-identical at one state")
     raw_forces, raw_counts, non_wheel_force, all_force = _raw_wheel_floor_forces(model)
@@ -177,9 +190,19 @@ def test_observation_contact_and_com() -> None:
           observation.total_normal_force_n > 0.0 and
           non_wheel_force == 0.0 and _close(all_force, observation.total_normal_force_n),
           "D12 normal force equals independent per-contact MuJoCo normal sum; two contacts per wheel accumulate")
+    check(np.allclose(observation.wheel_vertical_support_force_n,
+                      observation.wheel_normal_force_n, rtol=0.0, atol=1e-12) and
+          _close(observation.total_vertical_support_force_n,
+                 float(np.sum(observation.wheel_vertical_support_force_n))) and
+          observation.wheel_support_mask == 15 and
+          np.array_equal(observation.wheel_support_contact_center_world_m,
+                         observation.wheel_contact_center_world_m),
+          "flat-floor vertical support force equals normal magnitude and all four wheels qualify")
     check(observation.wheel_normal_force_n.shape == (4,) and
           observation.wheel_contact_count.shape == (4,) and
+          observation.wheel_vertical_support_force_n.shape == (4,) and
           observation.wheel_contact_center_world_m.shape == (4, 3) and
+          observation.wheel_support_contact_center_world_m.shape == (4, 3) and
           np.isfinite(observation.wheel_contact_center_world_m).all() and
           np.array_equal(observation.wheel_contact_flags,
                          np.array([1, 1, 1, 1], dtype=np.int64)) and
@@ -220,6 +243,8 @@ def test_observation_contact_and_com() -> None:
     check(np.array_equal(no_contact.wheel_normal_force_n, np.zeros(4)) and
           np.array_equal(no_contact.wheel_contact_count, np.zeros(4, dtype=np.int64)) and
           no_contact.total_normal_force_n == 0.0 and
+          no_contact.total_vertical_support_force_n == 0.0 and
+          no_contact.wheel_support_mask == 0 and
           int(no_contact.wheel_contact_mask) == 0,
           "no wheel contact yields exactly zero normal forces/counts/total")
     # 降低0.26m：出现非轮部件的主动地面接触，但总法向力只累计轮碰撞圆柱。
@@ -234,7 +259,10 @@ def test_observation_contact_and_com() -> None:
           np.allclose(lowered.wheel_normal_force_n, raw_lowered,
                       rtol=0.0, atol=1e-10) and
           np.array_equal(lowered.wheel_contact_count, counts_lowered) and
-          _close(lowered.total_normal_force_n, float(np.sum(raw_lowered))),
+          _close(lowered.total_normal_force_n, float(np.sum(raw_lowered))) and
+          np.allclose(lowered.wheel_vertical_support_force_n, raw_lowered,
+                      rtol=0.0, atol=1e-10) and
+          lowered.wheel_support_mask == 15,
           "non-wheel body-floor contacts at lowered pose are excluded from per-wheel/total normal force")
     print(
         "PASS D12.1 normal forces / 4 independent cylinder geoms, two contacts/wheel "
@@ -248,6 +276,396 @@ def test_observation_contact_and_com() -> None:
     gc.collect()
 
 
+def test_wall_contact_is_not_ground_support() -> None:
+    """构造四轮腾空但FL侧碰竖直墙的场景，验证法向力与地面支撑mask分离。"""
+    from hal.sim.wheelleg.constants import SCENE_12DOF_XML
+
+    scene = SCENE_12DOF_XML.resolve()
+    temp_path = None
+    model = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".xml",
+            prefix="_wheelleg_d12_wall_", dir=str(scene.parent), delete=False
+        ) as stream:
+            temp_path = Path(stream.name)
+            wall_geom = (
+                "    <geom name='d12_test_wall' type='box' "
+                "pos='0.4705 0.1969 0.45' size='0.02 0.12 0.5' "
+                "condim='1' priority='1' friction='0 0 0'/>\n"
+                "  </worldbody>"
+            )
+            stream.write(
+                scene.read_text(encoding="utf-8").replace(
+                    "</worldbody>", wall_geom
+                )
+            )
+            temp_path = Path(stream.name)
+        model = WheelLegModel(scene_xml=temp_path)
+        original_z = float(model.data.qpos[model._base_qpos_adr + 2])
+        model.data.qpos[model._base_qpos_adr + 2] = original_z + 0.04
+        observation = model.observe()
+        gaps_mm = observation.wheel_geom_ground_gap_m * 1000.0
+        check(np.all(gaps_mm > 30.0) and
+              (int(observation.wheel_contact_mask) & 1) == 1 and
+              observation.wheel_contact_count[0] == 2 and
+              observation.wheel_normal_force_n[0] > 1.0 and
+              np.all(observation.wheel_normal_force_n[1:] == 0.0),
+              "four wheels airborne >30mm; FL cylinder has two horizontal wall contacts with >1N normal magnitude")
+        check(abs(float(observation.wheel_vertical_support_force_n[0])) < 1e-9 and
+              abs(float(observation.total_vertical_support_force_n)) < 1e-9 and
+              observation.wheel_support_mask == 0 and
+              np.array_equal(observation.wheel_support_contact_center_world_m,
+                             np.zeros((4, 3))) and
+              observation.total_normal_force_n > 1.0,
+              "horizontal wall normal has zero vertical support component and is excluded from wheel_support_mask")
+        print(
+            "PASS P1-3 wall contact / FL gap "
+            f"{gaps_mm[0]:.2f}mm, normal {observation.wheel_normal_force_n[0]:.3f}N, "
+            "vertical support 0N, wheel_support_mask=0, D11 contact mask preserved"
+        )
+    finally:
+        if model is not None:
+            del model
+        gc.collect()
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def _load_report_rows_and_experiments() -> tuple[dict, dict[str, list[dict]], dict]:
+    """读取当前D12结果并把CSV数值列还原为float，供数据变化一致性测试。
+
+    返回：
+        (当前主报告, 三实验逐周期行映射, 三实验摘要副本)。
+    """
+    report_path = ROOT / "results" / "wheelleg_tracking_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    text_fields = {"experiment", "phase", "tracking_status", "trajectory_status"}
+    rows_by_name: dict[str, list[dict]] = {
+        "static_stance": [], "fixed_lift": [], "free_lift": []
+    }
+    with (ROOT / "results" / "wheelleg_tracking.csv").open(
+        encoding="utf-8", newline=""
+    ) as stream:
+        for raw in csv.DictReader(stream):
+            row = {}
+            for key, value in raw.items():
+                if key in text_fields:
+                    row[key] = value
+                elif value == "":
+                    row[key] = None
+                else:
+                    row[key] = float(value)
+            rows_by_name[row["experiment"]].append(row)
+    return report, rows_by_name, copy.deepcopy(report["experiments"])
+
+
+def _apply_mutated_support(
+    row: dict, mask: int, support_geometry: SupportGeometryAdapter
+) -> None:
+    """把一行实验数据改为给定地面支撑mask并同步重算其凸包/裕度字段。
+
+    参数：
+        row: 可变实验行（数值为Python float）。
+        mask: 新的wheel_support_mask/support_mask。
+        support_geometry: C++支撑几何Python适配器。
+    """
+    for wheel in range(4):
+        if mask & (1 << wheel):
+            row[f"wheel_vertical_support_force_n_{wheel}"] = max(
+                float(row[f"wheel_vertical_support_force_n_{wheel}"]), 1.0
+            )
+            row[f"wheel_normal_force_n_{wheel}"] = max(
+                float(row[f"wheel_normal_force_n_{wheel}"]), 1.0
+            )
+        else:
+            row[f"wheel_vertical_support_force_n_{wheel}"] = min(
+                float(row[f"wheel_vertical_support_force_n_{wheel}"]), 0.5
+            )
+            row[f"wheel_normal_force_n_{wheel}"] = min(
+                float(row[f"wheel_normal_force_n_{wheel}"]), 0.5
+            )
+    row["wheel_support_mask"] = int(mask)
+    row["support_mask"] = int(mask)
+    row["total_vertical_support_force_n"] = float(sum(
+        row[f"wheel_vertical_support_force_n_{wheel}"] for wheel in range(4)
+    ))
+    row["total_normal_force_n"] = float(sum(
+        row[f"wheel_normal_force_n_{wheel}"] for wheel in range(4)
+    ))
+    polygon, state, _, _ = _support_polygon_for_row(row, support_geometry)
+    row["support_count"] = int(state["support_count"])
+    row["support_area_m2"] = float(state["support_area_m2"])
+    row["support_valid"] = int(bool(state["valid"]))
+    row["support_degenerate"] = int(bool(polygon["degenerate"]))
+    row["support_polygon_vertex_count"] = int(polygon["vertex_count"])
+    row["stability_margin_m"] = state["stability_margin_m"]
+
+
+def _support_panels(rows_by_name: dict[str, list[dict]]) -> list[dict]:
+    """构造与结果图4相同的三项实验S(mm) dashboard面板，供退化渲染测试。
+
+    参数：
+        rows_by_name: 三实验逐周期行映射。
+    返回：
+        供_write_dashboard_svg使用的三面板列表，无效裕度保持None。
+    """
+    return [
+        {
+            "title": f"{name}: margin rendering test",
+            "ylabel": "S (mm)",
+            "times": [float(row["time_s"]) for row in rows_by_name[name]],
+            "series": [{
+                "label": "signed margin",
+                "color": "#7c3aed",
+                "values": [
+                    _optional_margin_mm(row["stability_margin_m"])
+                    for row in rows_by_name[name]
+                ],
+            }],
+            "hlines": [{
+                "value": 0.0, "label": "boundary", "color": "#64748b",
+            }],
+        }
+        for name in ("static_stance", "fixed_lift", "free_lift")
+    ]
+
+
+def test_degenerate_support_report_generation() -> None:
+    """P1-1：两轮/单轮/腾空/共线都必须可生成JSON(null)、CSV(空值)、SVG(断线)。"""
+    report, rows_by_name, experiments = _load_report_rows_and_experiments()
+    support_geometry = SupportGeometryAdapter()
+    gravity = float(report["model"]["gravity_magnitude_mps2"])
+    target_index = min(
+        range(len(rows_by_name["free_lift"])),
+        key=lambda index: abs(
+            float(rows_by_name["free_lift"][index]["time_s"]) - 1.04
+        ),
+    )
+    target_time = float(rows_by_name["free_lift"][target_index]["time_s"])
+    scenarios = [
+        ("two_wheel", 0b0011, 2, 2),
+        ("single_wheel", 0b0001, 1, 1),
+        ("airborne", 0, 0, 0),
+        ("collinear", 0b0111, 3, 2),
+    ]
+    for scenario, mask, expected_count, expected_vertices in scenarios:
+        mutated = copy.deepcopy(rows_by_name)
+        row = mutated["free_lift"][target_index]
+        if scenario == "collinear":
+            for wheel, x_value in ((0, -0.10), (1, 0.10), (2, 0.30)):
+                row[f"wheel_support_contact_center_world_x_m_{wheel}"] = x_value
+                row[f"wheel_support_contact_center_world_y_m_{wheel}"] = 0.05
+        _apply_mutated_support(row, mask, support_geometry)
+        mutated_experiments = copy.deepcopy(experiments)
+        mutated_experiments["free_lift"] = _summarize_experiment(
+            mutated["free_lift"], LIFT_DURATION_S
+        )
+        support_report = _build_support_analysis(
+            mutated_experiments, mutated, gravity, {"events": {}}
+        )
+        strict_text = json.dumps(support_report, allow_nan=False)
+        parsed = json.loads(strict_text)
+        snapshot = min(
+            parsed["snapshots"],
+            key=lambda item: abs(item["actual_time_s"] - target_time),
+        )
+        check(snapshot["stability_margin_m"] is None and
+              snapshot["support_polygon_valid"] is False and
+              snapshot["support_degenerate"] is True and
+              snapshot["support_mask"] == mask and
+              snapshot["support_count"] == expected_count and
+              len(snapshot["support_polygon_vertices_xy_m"]) == expected_vertices and
+              snapshot["support_area_m2"] == 0.0 and
+              "null" in strict_text and
+              "NaN" not in strict_text and "Infinity" not in strict_text,
+              f"{scenario}: invalid margin is JSON null (not0), polygon degenerate")
+        # CSV必须留空，而不是0或字符串None/nan。
+        output = io.StringIO()
+        csv_writer = csv.DictWriter(output, fieldnames=list(row.keys()))
+        csv_writer.writeheader()
+        csv_writer.writerows(mutated["free_lift"])
+        parsed_rows = list(csv.DictReader(io.StringIO(output.getvalue())))
+        mutated_csv_row = min(
+            parsed_rows,
+            key=lambda item: abs(float(item["time_s"]) - target_time),
+        )
+        check(mutated_csv_row["stability_margin_m"] == "",
+              f"{scenario}: CSV invalid margin remains empty")
+        with tempfile.TemporaryDirectory(
+            prefix="wheelleg_degenerate_report_", dir=str(ROOT / "build")
+        ) as temp_name:
+            output_dir = Path(temp_name)
+            margin_path = output_dir / "margin.svg"
+            _write_dashboard_svg(
+                margin_path, "Degenerate support rendering", _support_panels(mutated)
+            )
+            margin_text = margin_path.read_text(encoding="utf-8")
+            ET.fromstring(margin_text)
+            check("nan" not in margin_text.lower() and
+                  margin_text.count("<polyline") > 3,
+                  f"{scenario}: margin SVG breaks curve over invalid sample without NaN")
+            polygon_path = output_dir / "polygons.svg"
+            _write_support_polygon_svg(polygon_path, parsed["snapshots"])
+            polygon_text = polygon_path.read_text(encoding="utf-8")
+            ET.fromstring(polygon_text)
+            check("DEGENERATE" in polygon_text and
+                  "nan" not in polygon_text.lower() and
+                  "S = invalid" in polygon_text,
+                  f"{scenario}: top-view SVG renders invalid support without fake zero margin")
+    print(
+        "PASS P1-1 degenerate report / two-wheel segment, single point, airborne empty, "
+        "collinear hull / JSON null, CSV blank, SVG invalid interval break without zero substitution"
+    )
+
+
+def test_data_driven_report_consistency() -> None:
+    """P1-2：改输入后文字/事件/已证实结论随数据变化；相反结果不得被硬编码覆盖。"""
+    report, original_rows, original_experiments = _load_report_rows_and_experiments()
+    support_geometry = SupportGeometryAdapter()
+    gravity = float(report["model"]["gravity_magnitude_mps2"])
+
+    def build(rows_by_name: dict[str, list[dict]], experiments: dict) -> dict:
+        """重建自由实验摘要并生成D12分析，保持其它两实验不变。
+
+        参数：
+            rows_by_name: 可变三实验逐周期行。
+            experiments: 三实验摘要副本。
+        返回：
+            新的D12分析报告。
+        """
+        experiments["free_lift"] = _summarize_experiment(
+            rows_by_name["free_lift"], LIFT_DURATION_S
+        )
+        return _build_support_analysis(
+            experiments, rows_by_name, gravity, {"events": {}}
+        )
+
+    # 1) 将1.04s FL 8.27N改为12.27N，同时FR减4.0N保持轮地总力不变。
+    changed_rows = copy.deepcopy(original_rows)
+    changed_experiments = copy.deepcopy(original_experiments)
+    row_at_liftoff = min(
+        changed_rows["free_lift"],
+        key=lambda row: abs(float(row["time_s"]) - 1.04),
+    )
+    old_fl = float(row_at_liftoff["wheel_normal_force_n_0"])
+    old_fr = float(row_at_liftoff["wheel_normal_force_n_1"])
+    row_at_liftoff["wheel_normal_force_n_0"] = 12.27
+    row_at_liftoff["wheel_normal_force_n_1"] = old_fr - (12.27 - old_fl)
+    row_at_liftoff["wheel_vertical_support_force_n_0"] = 12.27
+    row_at_liftoff["wheel_vertical_support_force_n_1"] = old_fr - (12.27 - old_fl)
+    row_at_liftoff["total_normal_force_n"] = sum(
+        float(row_at_liftoff[f"wheel_normal_force_n_{wheel}"]) for wheel in range(4)
+    )
+    row_at_liftoff["total_vertical_support_force_n"] = sum(
+        float(row_at_liftoff[f"wheel_vertical_support_force_n_{wheel}"])
+        for wheel in range(4)
+    )
+    changed_report = build(changed_rows, changed_experiments)
+    changed_text = json.dumps(changed_report, ensure_ascii=False, allow_nan=False)
+    first_liftoff = changed_report["event_detection"]["first_liftoff"]
+    snapshot_at_liftoff = min(
+        changed_report["snapshots"],
+        key=lambda item: abs(item["actual_time_s"] - first_liftoff["time_s"]),
+    )
+    check(_close(snapshot_at_liftoff["wheel_normal_force_n"][0], 12.27, 1e-12) and
+          _close(snapshot_at_liftoff["wheel_vertical_support_force_n"][0],
+                 12.27, 1e-12) and
+          _close(snapshot_at_liftoff["wheel_normal_force_n"][1],
+                 old_fr - (12.27 - old_fl), 1e-12) and
+          "12.270N" in changed_report["answers"]["why_first_liftoff_wheel"]["evidence"][1] and
+          "First liftoff is RR at 1.040s with normal force" in
+          changed_report["answers"]["why_first_liftoff_wheel"]["observed"] and
+          "8.27N" not in json.dumps(changed_report["answers"], ensure_ascii=False) and
+          "8.270N" not in changed_text,
+          "changing FL force at1.04s changes JSON, snapshot and generated text; old8.27 oracle absent")
+
+    # 2) 反例：hold_lifted期间FL均值降到20N，低于初始站立；报告必须推翻载荷增加假设。
+    opposite_rows = copy.deepcopy(original_rows)
+    opposite_experiments = copy.deepcopy(original_experiments)
+    hold_rows = [
+        row for row in opposite_rows["free_lift"]
+        if row["phase"] == "hold_lifted"
+    ]
+    for row in hold_rows:
+        old_vertical = float(row["wheel_vertical_support_force_n_0"])
+        old_normal = float(row["wheel_normal_force_n_0"])
+        row["wheel_normal_force_n_0"] = 20.0
+        row["wheel_vertical_support_force_n_0"] = 20.0
+        row["total_normal_force_n"] = float(row["total_normal_force_n"]) - old_normal + 20.0
+        row["total_vertical_support_force_n"] = (
+            float(row["total_vertical_support_force_n"]) - old_vertical + 20.0
+        )
+    opposite_report = build(opposite_rows, opposite_experiments)
+    phase = opposite_report["fl_normal_force_phases"]
+    opposite_answer = opposite_report["answers"]["why_FL_load_increases"]
+    opposite_verified = " ".join(opposite_report["verified_conclusions"])
+    check(phase["load_increased"] is False and
+          phase["hold_lifted_mean_n"] < phase["initial_stance_mean_n"] and
+          phase["increase_ratio"] < 1.0 and
+          "falls" in opposite_answer["observed"] and
+          opposite_answer["status"] ==
+          "hypothesis_not_supported_by_observed_force_and_com_direction" and
+          "not supported" in opposite_verified.lower() and
+          "rises by +86.25%" not in json.dumps(opposite_report, ensure_ascii=False),
+          "opposite FL load data refutes increase hypothesis instead of repeating hard-coded conclusion")
+
+    # 3) 事件检测：把FL在第0.60s短暂接触丢失，并在另一时刻制造新的最大倾角。
+    event_rows = copy.deepcopy(original_rows)
+    event_experiments = copy.deepcopy(original_experiments)
+    early_row = min(
+        event_rows["free_lift"], key=lambda row: abs(float(row["time_s"]) - 0.60)
+    )
+    early_previous = event_rows["free_lift"][
+        event_rows["free_lift"].index(early_row) - 1
+    ]
+    check(int(early_previous["wheel_contact_0"]) == 1 and
+          int(early_row["wheel_contact_0"]) == 1,
+          "precondition for temporary FL liftoff event")
+    early_row["wheel_contact_0"] = 0
+    early_row["wheel_contact_mask"] = int(early_row["wheel_contact_mask"]) & ~1
+    _apply_mutated_support(
+        early_row, int(early_row["wheel_support_mask"]) & ~1, support_geometry
+    )
+    early_row["wheel_normal_force_n_0"] = 0.0
+    early_row["wheel_vertical_support_force_n_0"] = 0.0
+    early_row["total_normal_force_n"] = sum(
+        float(early_row[f"wheel_normal_force_n_{wheel}"]) for wheel in range(4)
+    )
+    early_row["total_vertical_support_force_n"] = sum(
+        float(early_row[f"wheel_vertical_support_force_n_{wheel}"])
+        for wheel in range(4)
+    )
+    tilt_row = min(
+        event_rows["free_lift"], key=lambda row: abs(float(row["time_s"]) - 1.60)
+    )
+    old_max_tilt = max(
+        float(row["base_tilt_rad"]) for row in event_rows["free_lift"]
+    )
+    tilt_row["base_tilt_rad"] = old_max_tilt + 0.10
+    event_report = build(event_rows, event_experiments)
+    detected = event_report["event_detection"]
+    check(detected["first_liftoff"]["wheel_name"] == "FL" and
+          _close(detected["first_liftoff"]["time_s"], float(early_row["time_s"]), 1e-12) and
+          _close(detected["first_recontact"]["time_s"],
+                 float(event_rows["free_lift"][
+                     event_rows["free_lift"].index(early_row) + 1
+                 ]["time_s"]), 1e-12) and
+          _close(detected["max_body_tilt"]["time_s"], float(tilt_row["time_s"]), 1e-12) and
+          "not RR" in " ".join(event_report["verified_conclusions"]) and
+          event_report["answers"]["why_first_liftoff_wheel"]["first_liftoff_wheel"] == "FL" and
+          "refuted" in " ".join(event_report["verified_conclusions"]) and
+          all("RR first liftoff" not in json.dumps(item, ensure_ascii=False)
+              for item in event_report["answers"].values()) and
+          all("t = 1.70 s" not in json.dumps(item, ensure_ascii=False)
+              for item in [event_report["snapshots"]]),
+          "changed contact/tilt data relocates liftoff/recontact/max-tilt and refutes 'RR first' narrative")
+    print(
+        "PASS P1-2 data-driven consistency / changed 8.27->12.27N propagated to JSON/snapshot/text, "
+        "opposite FL-load trend refuted hypothesis, FL transient liftoff + shifted max-tilt detected dynamically"
+    )
+
+
 def test_results_and_figures() -> None:
     """验证603周期D12结果、审计参考数据、五组SVG、JSON、连续性及结论边界。"""
     report_path = ROOT / "results" / "wheelleg_tracking_report.json"
@@ -259,30 +677,31 @@ def test_results_and_figures() -> None:
         report = run_tracking_experiments()
     check(report["passed"] is True, "D12 tracking report passed")
     acceptance = report["acceptance"]
-    check(acceptance["static_free_normal_force_balance_within_1_percent"] and
-          acceptance["static_free_normal_force_relative_error"] < 0.01 and
+    check(acceptance["static_free_vertical_support_balance_within_1_percent"] and
+          acceptance["static_free_vertical_support_relative_error"] < 0.01 and
+          acceptance["static_free_steady_mean_total_vertical_support_force_n"] > 0.0 and
           acceptance["static_free_gravity_force_n"] > 0.0,
-          "static free stance steady mean wheel normal forces within 1% of Mg")
+          "static free stance steady mean wheel vertical support forces within 1% of Mg")
     check(acceptance["com_path_residual_all_below_1e-8_m"] and
           acceptance["com_path_max_residual_m"] < 1e-8,
           "all three experiments CoM dual paths residual <1e-8m")
-    check(acceptance["d12_normal_force_reference_all_match_0p01N"] and
-          acceptance["d12_normal_force_reference_max_abs_difference_n"] < 0.01 and
-          acceptance["d12_support_geometry_all_main_samples_valid"] and
+    check(acceptance["d12_support_geometry_all_main_samples_valid"] and
           acceptance["d12_five_svg_generated"] and
           acceptance["d12_com_trajectory_continuous_all"] and
           max(acceptance["d12_com_max_control_step_m"].values()) < 0.01,
-          "reference forces, valid polygons, continuous CoM and five figures all accepted")
+          "valid polygons, continuous CoM and five figures all accepted")
     support = report["support_analysis"]
     support_disk = json.loads(
         (ROOT / "results" / "wheelleg_support_report.json").read_text(encoding="utf-8")
     )
     check(support == support_disk and support["schema"] == 1 and
           support["force_threshold_n"] == SUPPORT_CONTACT_FORCE_THRESHOLD_N == 1.0 and
+          support["normal_min_upward_z"] > 0.0 and
           support["com_validation"]["passed"] and
           support["com_validation"]["continuity_passed"] and
-          support["force_reference_all_match_0p01N"],
-          "D12 JSON equals nested report and declares threshold/com/force validation")
+          "force_reference_checks" not in support and
+          "expected_reference_n" not in json.dumps(support),
+          "D12 JSON equals nested report, declares thresholds, and contains no fixed reference oracle")
     expected_counts = {
         "static_stance": 251, "fixed_lift": 176, "free_lift": 176
     }
@@ -293,11 +712,11 @@ def test_results_and_figures() -> None:
               experiment["max_com_path_residual_m"] < 1e-8 and
               experiment["com_trajectory_continuous"],
               f"{name}: all {count} supports valid, no degenerate margin, CoM continuous")
-    check(report["experiments"]["free_lift"]["support_mask_counts"] ==
+    check(report["experiments"]["free_lift"]["wheel_support_mask_counts"] ==
           {"15": 93, "7": 83} and
-          report["experiments"]["fixed_lift"]["support_mask_counts"] ==
+          report["experiments"]["fixed_lift"]["wheel_support_mask_counts"] ==
           {"14": 101, "15": 75},
-          "free RR-off samples83 use FL/FR/RL triangle mask7; fixed FL-off samples101 use mask14")
+          "vertical-support ground mask: free RR-off83 use FL/FR/RL mask7; fixed FL-off101 use mask14")
     phase = support["fl_normal_force_phases"]
     check(phase["initial_stance_sample_count"] == 16 and
           _close(phase["initial_stance_mean_n"], 44.702707189, 1e-6) and
@@ -305,9 +724,7 @@ def test_results_and_figures() -> None:
           _close(phase["hold_lifted_mean_n"], 83.260698456, 1e-6) and
           phase["hold_lifted_mean_n"] > 1.8 * phase["initial_stance_mean_n"],
           "FL load rises from 44.70N initial stance to 83.26N hold_lifted")
-    for check_item in support["force_reference_checks"]:
-        check(check_item["max_abs_difference_n"] < 0.01,
-              f"normal force matches audit reference at {check_item['time_s']}s")
+    # 固定审计参考值只存在于回归测试，由测试断言实际测量值，不写入科学报告。
     expected_snapshots = {
         0.5: ([42.85, 38.29, 47.22, 49.07], 15, 4),
         1.04: ([8.27, 85.84, 88.54, 0.0], 7, 3),
@@ -323,12 +740,18 @@ def test_results_and_figures() -> None:
                          expected_forces[index], 0.01) for index in range(4)) and
               snapshot["support_mask"] == mask and
               snapshot["support_count"] == count and
-              snapshot["support_polygon_valid"] and
+          snapshot["support_polygon_valid"] and
               not snapshot["support_degenerate"] and
               snapshot["support_area_m2"] > 0.09 and
               snapshot["stability_margin_m"] > 0.014 and
               len(snapshot["support_polygon_vertices_xy_m"]) == count,
               f"snapshot at {snapshot['target_time_s']}s forces/mask/polygon/margin")
+    event_detection = support["event_detection"]
+    check(event_detection["first_liftoff"]["wheel_name"] == "RR" and
+          _close(event_detection["first_liftoff"]["time_s"], 1.0400000000000007, 1e-9) and
+          _close(event_detection["first_recontact"]["time_s"], 2.6999999999999242, 1e-9) and
+          event_detection["airborne_samples"] == [0, 0, 0, 83],
+          "events dynamically detected from actual row contact transitions: RR liftoff/recontact")
     # 初始CoM在去掉FL后的FR/RL/RR三角形外0.1417mm；向三角内部需后右移。
     geometry = support["fl_lift_com_geometry"]
     check(geometry["remaining_wheel_mask"] == 14 and
@@ -336,12 +759,13 @@ def test_results_and_figures() -> None:
           _close(geometry["initial_com_margin_m"], -0.00014170024024039434, 1e-12) and
           geometry["inward_unit_normal_xy"][0] < 0.0 and
           geometry["inward_unit_normal_xy"][1] < 0.0 and
+          geometry["remaining_triangle_valid"] and
           _close(geometry["minimum_inward_shift_m"], 0.00014170024024039434, 1e-12) and
           _close(geometry["suggested_shift_m"],
                  geometry["minimum_inward_shift_m"] + 0.005, 1e-12),
           "FL lift CoM geometry: initial CoM is 0.1417mm outside FR/RL/RR triangle; inside shift is rear-right")
     check(all(key in support["answers"] for key in (
-        "why_FL_load_increases", "why_RR_lifts_first",
+        "why_FL_load_increases", "why_first_liftoff_wheel",
         "how_should_CoM_adjust_for_FL_lift",
     )) and len(support["verified_conclusions"]) >= 4 and
           len(support["still_hypotheses_or_limits"]) >= 3 and
@@ -360,16 +784,24 @@ def test_results_and_figures() -> None:
         contact_counts = np.array([
             int(row[f"wheel_contact_count_{wheel}"]) for wheel in range(4)
         ])
+        vertical_support = np.array([
+            float(row[f"wheel_vertical_support_force_n_{wheel}"])
+            for wheel in range(4)
+        ])
         mask = sum(
             1 << wheel for wheel in range(4)
-            if normal[wheel] >= float(row["support_force_threshold_n"]) and
-            contact_counts[wheel] > 0
+            if vertical_support[wheel] >= float(row["support_force_threshold_n"])
+            and contact_counts[wheel] > 0
         )
         check(np.isfinite(normal).all() and (normal >= 0.0).all() and
               np.all(contact_counts >= 0) and
               _close(float(row["total_normal_force_n"]), float(normal.sum()), 1e-9) and
+              _close(float(row["total_vertical_support_force_n"]),
+                     float(vertical_support.sum()), 1e-9) and
+              np.allclose(vertical_support, normal, rtol=0.0, atol=1e-9) and
               np.all(normal[contact_counts == 0] == 0.0) and
               int(row["support_mask"]) == mask and
+              int(row["wheel_support_mask"]) == mask and
               int(row["support_valid"]) == 1 and int(row["support_degenerate"]) == 0 and
               math.isfinite(float(row["stability_margin_m"])) and
               int(row["support_polygon_vertex_count"]) == int(row["support_count"]) and
@@ -378,6 +810,9 @@ def test_results_and_figures() -> None:
               all(math.isfinite(float(row[f"com_world_{axis}_m"])) for axis in "xyz") and
               all(math.isfinite(float(row[f"com_body_{axis}_m"])) for axis in "xyz") and
               float(row["com_path_residual_m"]) < 1e-8 and
+              all(math.isfinite(float(
+                  row[f"wheel_support_contact_center_world_{axis}_m_{wheel}"]
+              )) for wheel in range(4) for axis in "xyz") and
               _close(float(row["support_force_threshold_n"]), 1.0),
               "CSV D12 fields finite/consistent: per-wheel force, count, mask, CoM, support")
     check(counts == expected_counts and len(rows) == 603,
@@ -414,15 +849,15 @@ def test_results_and_figures() -> None:
         "base attitude", "four-wheel ground normal force",
         "four-wheel independent contact flags", "signed support stability margin",
         "hold_stance", "lift", "hold_lifted", "lower", "recover_stance",
-        "FL retract start 0.52s", "RR liftoff 1.04s",
+        "FL retraction start 0.52s", "RR first liftoff 1.04s",
     )), "synchronized figure contains attitude, contact force, contact state and phases/events")
     print(
         "PASS D12.5 results / 603 cycles, audit forces at 0.50/1.04/1.70/2.70s, "
         "FL force 44.70->83.26N, CoM continuity, support masks and five SVG groups"
     )
     print(
-        "PASS D12 acceptance / static free mean total normal "
-        f"{support['static_free_balance']['mean_total_normal_force_n']:.6f}N vs Mg "
+        "PASS D12 acceptance / static free mean total vertical support "
+        f"{support['static_free_balance']['mean_total_vertical_support_force_n']:.6f}N vs Mg "
         f"{support['static_free_balance']['weight_n']:.6f}N relative error "
         f"{support['static_free_balance']['relative_error']:.3e}; CoM residual "
         f"{support['com_validation']['max_path_residual_m']:.3e}m"
@@ -437,6 +872,9 @@ def main() -> int:
     """
     test_support_geometry_math()
     test_observation_contact_and_com()
+    test_wall_contact_is_not_ground_support()
+    test_degenerate_support_report_generation()
+    test_data_driven_report_consistency()
     test_results_and_figures()
     print(
         "PASS wheelleg support force / CoM / convex hull / static stability validation"

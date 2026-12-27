@@ -667,7 +667,7 @@ CSV新增四轮全部记录：`wheel_world_x_m_i`、`wheel_world_y_m_i`、`wheel
 - 主603周期数据、保护1785周期数据及报告、10个SVG（D11五项+D12五组）重复运行SHA-256一致；原有10项基础运动实验（Phase-1）及10项保护场景全部通过。
 
 
-> D12 扩展：三项D7实验已原参数重放，`WheelLegObservation`新增四轮轮地法向力/加权接触中心、双路径整机CoM与支撑状态；新增纯C++支撑多边形/稳定裕度核心、C ABI/Python适配、603周期CSV/JSON与五组D12 SVG。数学推导、已证实结论与待验证假设见[D12整机质心、轮地接触力与支撑稳定性](wheelleg_support.md)。
+> D12 扩展：三项D7实验已原参数重放，`WheelLegObservation`新增四轮轮地法向力/加权接触中心、双路径整机CoM与支撑状态；新增纯C++支撑多边形/稳定裕度核心、C ABI/Python适配、603周期CSV/JSON与五组D12 SVG。数学推导、已证实结论与待验证假设见[D12整机质心、轮地接触力与支撑稳定性](wheelleg_support.md)。 P1修复进一步区分全方向wheel_normal_force_n与向上法线+世界竖直分力的wheel_vertical_support_force_n/wheel_support_mask；退化S为JSON null/CSV空/SVG断线；D12事件、文字与已验证结论由实际数据动态生成，固定参考仅在测试中。
 
 ## 11. 限制与后续
 

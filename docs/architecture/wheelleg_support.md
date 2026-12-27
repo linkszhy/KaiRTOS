@@ -7,7 +7,9 @@
 ```text
 MuJoCo真实接触/刚体质心 ──真值观测──> WheelLegObservation
                                            │
-四轮法向力 + 力加权接触中心 ──> 有效支撑点(力≥阈值) ──> C++凸包/有符号边距
+接触力世界变换 ──> 法向力(全方向) + 竖直支撑分力 + 向上法线筛选
+                                              │
+                   有效地面支撑点/中心 ──> C++凸包/有符号边距
                                            │
                           CSV / JSON / 五组SVG / 结论与假设
 ```
@@ -25,27 +27,33 @@ MuJoCo真实接触/刚体质心 ──真值观测──> WheelLegObservation
 - [model.py](../../hal/sim/wheelleg/model.py)：D12接触力/CoM观测；
 - [tracking_experiments.py](../../hal/sim/wheelleg/tracking_experiments.py)：重放、CSV/JSON/五组SVG。
 
-## 2. D12.1 四轮轮地法向力
+## 2. D12.1 轮-环境接触法向力、竖直支撑分力与支撑mask
 
 `WheelLegModel.observe()`在同一物理时刻的`mj_forward()`之后遍历`data.contact`：
 
 1. 只把“轮碰撞圆柱geom与机器人外部环境geom（floor/平台/台阶等）”的接触计入；
 2. 机器人自碰、非轮部件碰地/夹具体接触明确排除；
-3. 对每个轮地接触调用`mujoco.mj_contactForce(model,data,i,force6)`，法向分量取`force6[0]`的绝对值；
-4. 同一个轮存在多个接触点时，将该轮全部接触点的法向相加；
-5. 无接触轮的力、计数严格为0；
-6. 同时以每个接触点的法向力加权其世界位置，得到每轮代表支撑点。
+3. 对每个轮地接触调用`mujoco.mj_contactForce(model,data,i,force6)`；`contact.frame.reshape(3,3)`各行是接触系轴在世界系的方向，力在接触系中给出且MuJoCo约定力作用于geom2；
+4. 若轮是geom2，`R^T f[0:3]`就是机器人受的世界接触力；若轮是geom1，要对世界力和法线方向取反。由此正确得到作用在机器人上的法向方向与世界三轴接触力；
+5. `wheel_normal_force_n`累计所有轮-环境接触的`|force6[0]|`，与方向无关；
+6. `wheel_vertical_support_force_n`累计**作用在机器人上的世界接触力z分量**（向上正、向下负），包含切向摩擦的z分量；
+7. 仅当接触世界法线在机器人上的z分量`>normal_min_upward_z=1e-6`时是向上地表候选；用这些点的正竖直分力加权中心作为地面支撑点；
+8. 同一个轮多个接触点全部累计；无接触时力、计数严格为0；CSV/JSON记录阈值1N与法线门槛。
 
 新增观测/CSV字段：
 
 | 字段 | 形状/单位 | 定义 |
 |---|---|---|
-| `wheel_normal_force_n` / `wheel_normal_force_n_i` | (4,)/N | FL/FR/RL/RR轮地法向合力 |
+| `wheel_normal_force_n` / `wheel_normal_force_n_i` | (4,)/N | FL/FR/RL/RR轮-环境接触法向力大小之和，不区分法线方向 |
 | `wheel_contact_count` / `wheel_contact_count_i` | (4,)/个 | 每轮轮地接触点数；可为0/1/2等 |
 | `total_normal_force_n` | N | 四轮法向力之和 |
-| `wheel_contact_center_world_m` | (4,3)/m | 每轮法向力加权世界接触中心；无接触保持0 |
+| `wheel_vertical_support_force_n` / CSV `wheel_vertical_support_force_n_i` | (4,)/N | 轮→机器人世界接触力的+z竖直分量之和；可能为负，包含切向摩擦 |
+| `total_vertical_support_force_n` | N | 四轮竖直支撑分力代数和 |
+| `wheel_contact_center_world_m` | (4,3)/m | 全部轮-环境接触按法向力大小加权的中心；无接触保持0 |
+| `wheel_support_contact_center_world_m` / CSV平铺`wheel_support_contact_center_world_{x,y,z}_m_i` | (4,3)/m | 仅向上法线接触、按正竖直分力加权的世界中心；用于支撑点 |
+| `wheel_support_mask` | 4bit整数 | 向上法线且竖直支撑力≥阈值的地面支撑mask；CSV另保留`support_mask`为同一值别名 |
 
-加权中心为`p_i = Σ(F_k p_k) / ΣF_k`；若有接触但法向为零才退化为未加权平均，避免除零。
+普通接触中心为`Σ(|f_normal| p)/Σ|f_normal|`；地面支撑中心为`Σ(max(0,F_z)p)/Σmax(0,F_z)`，仅对向上法线候选；若满足方向但竖直权重为零才退化为候选点均值，避免除零。
 
 D11字段完整保留：`wheel_contact_mask`、`wheel_contact_flags`、轮地间隙、双路径轮心及残差。D12读取均不推进仿真时间，也不修改`qpos/qvel`。
 
@@ -60,7 +68,19 @@ D11字段完整保留：`wheel_contact_mask`、`wheel_contact_flags`、轮地间
 | 1.70 s | 84.73 N | 42.96 N | 50.16 N | 0 N | 177.85 N |
 | 2.70 s | 14.14 N | 81.53 N | 53.62 N | 55.99 N | 205.29 N |
 
-全部33个参考分量与给定两位小数最大差约`0.00494 N`（只来自原参考四舍五入）。每个轮在静止初始姿态有2个接触点，测试验证两个接触点的法向相加，而非只取第一个。另将机器人降低0.26m制造非轮部件主动碰地，验证`total_normal_force_n`只包含轮地部分，不把夹具/大腿等非轮接触混入。
+全部33个参考分量与给定两位小数最大差约`0.00494 N`（只来自原参考四舍五入）。这些固定期望值只保留在回归测试，不在科学报告里当结果来源。每个轮在静止初始姿态有2个接触点，测试验证两个接触点的法向相加，而非只取第一个。另将机器人降低0.26m制造非轮部件主动碰地，验证法向/竖直与接触计数只包含轮碰撞圆柱，不把夹具/大腿等非轮接触混入。
+
+### 水平墙面不应成为地面支撑
+
+回归用临时场景把机器人抬高0.04m使四轮均离地（FL真值间隙32.46mm），并在FL侧面放竖直墙。接触力世界转换后：
+
+- FL轮碰撞圆柱与墙有2个接触点；
+- `wheel_normal_force_n[FL] = 63.303 N`，确实不是0；
+- 接触法线在世界系完全水平，`wheel_vertical_support_force_n[FL] = 0 N`；
+- `wheel_support_mask = 0`，`wheel_support_contact_center_world_m`全零；
+- D11 `wheel_contact_mask`仍保留FL接触bit，因为它是几何接触真值，不是地面支撑mask。
+
+若墙面有摩擦，其切向摩擦的z分量可能使`wheel_vertical_support_force_n`为正；因此**不能只看竖直分力**：还必须结合法线方向（机器人受法线向上分量）才进入`wheel_support_mask`。墙面法线z≈0或向下都被排除，切向摩擦不能单独制造地面支撑顶点。
 
 ## 3. D12.2 整机质心与投影
 
@@ -96,13 +116,17 @@ pCoM^B = data.subtree_com[base_link body id]
 
 ### 有效支撑点选择
 
-每轮代表点为D12.1的法向力加权接触中心XY。只有同时满足：
+每轮地面代表点为D12.1的`wheel_support_contact_center_world_m` XY（仅向上法线候选按正竖直分力加权）。只有同时满足：
 
 ```text
-wheel_contact_count > 0  且  wheel_normal_force >= 1.0 N
+wheel_contact_count > 0
+存在世界法线在机器人上的z分量 > 1e-6 的轮-环境接触
+wheel_vertical_support_force_n >= 1.0 N
 ```
 
-的轮才进入支撑集合；`support_mask`记录对应FL/FR/RL/RR bit。阈值写入每行`support_force_threshold_n`、报告`force_threshold_n`。选择1N是为了排除MuJoCo接触求解中接近0的数值/卸载轮；不是修改接触真值。任务给定四个时刻，阈值后的mask与D11独立接触mask一致。
+的轮才进入支撑集合；`wheel_support_mask`记录对应FL/FR/RL/RR bit，`support_mask`是用于凸包的同一值别名。阈值写入每行`support_force_threshold_n`、报告`force_threshold_n`；法线门槛写入报告`normal_min_upward_z`。选择1N是为了排除MuJoCo接触求解中接近0的数值/卸载轮；不是修改接触真值。平地上`wheel_normal_force_n == wheel_vertical_support_force_n`，所以当前主实验四个时刻的mask与D11接触mask一致；有墙面/斜面时二者不能混用。
+
+**适用范围**：当前支撑多边形把代表点投影到水平世界XY并求平面凸包，严格适用于近似水平、共面、以向上法线受压的轮地接触。斜面若法线仍向上可能通过筛选，但未建模接触面倾斜对应的转动/摩擦锥与三维稳定；台阶/凸块会有不同高度接触点、边角法线和局部接触，不能直接用单水平多边形判定；竖直墙/天花板接触由法线方向排除。墙/台阶等需后续三维支撑、摩擦锥与动力学分析。
 
 输入点数组`SupportPoint2 points[count]`及mask交给`compute_support_polygon()`，返回CCW、无重复闭合点的凸包、顶点数和面积。
 
@@ -152,6 +176,17 @@ SupportState compute_static_stability_margin(
 
 `support_count`为去重后的有效代表点数（对4个不同轮即4/3/2/1/0）。`support_area_m2`在退化时为0；`compute_static_stability_margin`在无效/退化时`valid=false`且`stability_margin_m=NaN`（Python为`None`），绝不返回“看起来正常”的非负裕度。
 
+**退化状态的报告约定（P1-1）**：`None/NaN`不能在文本格式化、乘1000或SVG坐标中当数值使用。JSON严格写`null`（`allow_nan=False`）；CSV写空字符串；Python内部`None`；SVG在所有无效采样处拆成多个`<polyline>`，曲线在无效区间断开，不用0代替（0有明确边界物理意义）。图3退化凸包按实际顶点数绘制：两点为不填充的虚线线段，一点为空心圆，空集没有多边形；标注`DEGENERATE`、`S=invalid`，面积0但裕度仍null/空/None。`_build_support_analysis`也允许无效/退化裕度，不执行`None*1000`或以其他数值代替。
+
+回归将1.04s行分别改成：
+
+- 仅2个有效支撑点（FL+FR）：线段、area0、S=null、support_count2；
+- 仅1个支撑点（FL）：点退化、area0、S=null、support_count1；
+- 腾空：mask0、无点/无面积/无S、support_count0；
+- 3点共线：保留两端线段、vertex_count2、area0、S=null、support_count3；
+
+四种情况都完整生成D12 JSON、CSV空裕度与SVG，XML可解析且无`nan`；图4三项实验仍可绘制，自由实验在无效采样处断开。
+
 ## 5. D12.4 有符号静态稳定裕度
 
 对CCW凸包每条有向边`a→b`：
@@ -177,11 +212,11 @@ S = min_i d_i
 
 保持D7原参数：Kp=50、Kd=1.5、最大腿力矩17N·m、50Hz控制、500Hz物理、FL目标抬升100mm；静态5s、抬/放轨迹各3.5s，仍然三实验603周期（251/176/176），逐周期全部有控制输出。未修改轨迹、控制律、增益、质量、摩擦或力矩限制。
 
-固定机身实验使用临时world→base weld/夹具约束，它提供额外载荷路径，因此**不要求四轮法向力之和等于整机重力**，也不能把其支撑裕度当成自由机身抗倾倒预测。固定实验平均总法向力约108.41N，且几何S最小值约−5.86mm（几何有定义、值为外负），报告如实保留并不强求非负。
+固定机身实验使用临时world→base weld/夹具约束，它提供额外载荷路径，因此**不要求四轮法向力/竖直支撑分力之和等于整机重力**，也不能把其支撑裕度当成自由机身抗倾倒预测。固定实验平均总法向力约108.41N，且几何S最小值约−5.86mm（几何有定义、值为外负），报告如实保留并不强求非负。
 
-### 静态自由站立法向力平衡
+### 静态自由站立竖直支撑力平衡
 
-自由静态站立稳态最后1s（51帧）平均总法向力：
+自由静态站立稳态最后1s（51帧）平均总竖直支撑力（平地等于法向力）：
 
 ```text
 实测 mean = 176.9498089205 N
@@ -191,7 +226,7 @@ Mg = 18.0377 kg * 9.81 m/s² = 176.949837 N
 
 ### 自由抬轮五时刻
 
-| 时间 | 阶段 | FL/FR/RL/RR法向力 N | support_mask/count | 面积 m² | S mm | CoM投影XY m |
+| 时间 | 阶段 | FL/FR/RL/RR法向力(平地=竖直支撑) N | wheel_support_mask/count | 面积 m² | S mm | CoM投影XY m |
 |---:|---|---:|---:|---:|---:|---:|
 | 0.50s | 初始站立 | 42.85/38.29/47.22/49.07 | 15 / 4 | 0.188711 | +193.16 | (0.11095, -0.00101) |
 | 1.04s | RR首次离地 | 8.27/85.84/88.54/0.00 | 7 / 3 | 0.094568 | +15.00 | (0.12744, 0.02087) |
@@ -202,7 +237,7 @@ Mg = 18.0377 kg * 9.81 m/s² = 176.949837 N
 - 自由抬轮支持mask：四轮`15`共93帧；RR离地的FL/FR/RL三角`7`共83帧；
 - 固定抬轮：四轮`15`共75帧；FL离地后的FR/RL/RR三角`14`共101帧；
 - 三实验603帧支撑凸包均`valid=true, degenerate=false`；固定实验负S是有效几何输出，不是退化；
-- CSV逐行保留`support_mask/support_count/support_area_m2/support_valid/support_degenerate/support_polygon_vertex_count/stability_margin_m/support_force_threshold_n`。
+- CSV逐行保留`wheel_normal_force_n_i/wheel_vertical_support_force_n_i/total_vertical_support_force_n/wheel_support_mask/wheel_support_contact_center_world_*`及`support_mask(别名)/support_count/support_area_m2/support_valid/support_degenerate/support_polygon_vertex_count/stability_margin_m(可空)/support_force_threshold_n`。
 
 ### 五组SVG
 
@@ -219,6 +254,8 @@ Mg = 18.0377 kg * 9.81 m/s² = 176.949837 N
 同时输出：`results/wheelleg_tracking.csv`（603行，D12新增字段）、`results/wheelleg_tracking_report.json`（含`support_analysis`）、`results/wheelleg_support_report.json`（独立D12报告、快照与证据/假设）。
 
 ## 7. 核心科学结论与证据边界
+
+以下数值是当前仓库固定模型/固定参数下，从实际逐周期数据计算得到的本轮测量结论，不是代码内常量。报告生成器按数据条件决定肯定、否定或“假设不被支持”；换成不同摩擦、增益、质量或轨迹后，文字、事件和`verified_conclusions`会随测量值改变，允许得出相反结论。
 
 ### 7.1 为什么左前腿收缩，左前轮最终承担的载荷反而增加？
 
@@ -256,12 +293,29 @@ n_inward = (-0.63521496, -0.77233539)   (世界x为前、y为左)
 
 **证据等级**：上述是刚体、准静态、接触几何的必要条件推导，并由C++通用算法在初始几何上算出，不依赖MuJoCo内部状态；它**不保证**动态过程中一定能抬轮。加速度/惯性、滚动/摩擦、执行器动力学、现有12DOF是否能把CoM实际移动到目标位置，都仍需后续主动试验/控制器验证。本日不设计新控制器、不改PD或轨迹，只提供可复用的整机分析模块与可证伪的下一步预测。
 
+### 7.5 报告数据驱动、事件检测与P1-2修复
+
+- 生产代码不保留任务给定的固定参考力/期望值，不做“参考值匹配”验收，也不生成`force_reference_checks`；给定0.50/1.04/1.70/2.70s的参考数值只存在于`tests/wheelleg_support_test.py`，用于当前冻结数据的回归比对；
+- `_detect_free_body_events(rows)`扫描实际`wheel_contact_i`的1→0跳变找首次离地（记录真实轮名/时刻/样本/力），随后扫描该轮0→1跳变找首次重接，取实际`base_tilt_rad`最大行找最大倾角，取目标高度首次升高帧找收腿开始，并统计每轮实际离地帧数；
+- 图3的五个时刻、颜色标签、事件注释都由检测结果产生；例如数据把FL在0.60s短暂离地时，报告写“First liftoff is FL at ...”，不会再写固定RR叙事；
+- `answers`由实际数值和条件布尔值组装：`load_increased`仅当hold_lifted均值相对初始>1.01才为真，`com_moved_toward_FL`按初始/最大倾角CoM到FL支撑点距离判断，`observed_fl_hypothesis_supported=load_increased and com_moved_toward_fl`；否则观测文字说“falls/approximately unchanged”，`verified_conclusions`明确写假设未被支持；
+- 若首次离地轮不是RR，结论追加“name, not RR, is detected first-liftoff wheel; the claim ... is refuted”；若没有1→0事件，报告明确写未检测到离地而不崩溃；最大倾角仅由实际数据argmax得到；
+- `verified_conclusions`全部由真实测量/阈值条件生成；`still_hypotheses_or_limits`明确区分力矩级因果、动态倾倒、CoM调节可行性、夹具约束和斜面/台阶适用范围；
+- D12报告不再复制D11硬编码RR事件作为自身事件，JSON写入用`allow_nan=False`保证无效裕度只能是`null`。
+
+回归逐项验证：
+
+1. 将1.04s FL法向/竖直支撑力从8.27N改为12.27N并把FR减4N保持总力：JSON快照、JSON数值字段、生成的首次离地证据/正文必须写12.270N，旧8.270N不得出现在报告答案；
+2. 将hold_lifted 25帧FL改为20N（低于初始均值）：`load_increased=false`、文字“falls”、`hypothesis_not_supported_by_observed_force_and_com_direction`，已验证列表不得保留“增加/支持”原结论；
+3. 在0.60s让FL短暂接触0、下一帧恢复，并把1.60s行倾角改为新的最大：动态检测首次离地=FL、重接≈0.62s、最大倾角时刻移到≈1.60s，文字/列表明确推翻“RR first”；
+4. 墙接触、四种退化支撑也分别生成可解析JSON/CSV/SVG，不用0或NaN补缺。
+
 ### 7.4 哪些已证实，哪些仍是假设？
 
 已证实（数据/数学直接）：
 
-- 四轮独立法向力、双接触点累计、非轮接触排除、无接触归零、观察不推进时间；
-- 静态自由站立稳态平均总法向力与Mg相对误差约1.59e-7<1%；
+- 四轮独立法向力、双接触点累计、世界力转换/向上法线筛选、非轮接触排除、无接触归零、观察不推进时间；
+- 静态自由站立稳态平均总竖直支撑力与Mg相对误差约1.59e-7<1%；平地场合法向力等于竖直支撑；
 - 双路径CoM在三实验一致到2.24e-16m<1e-8m，腿运动曲线连续；
 - FL均值44.70N→83.26N、CoM向前左移动、RR先卸载而FL接地，以及四/三支撑mask与面积/S；
 - 退化和人工内部/边界/外部稳定裕度数学测试通过；
@@ -277,11 +331,11 @@ n_inward = (-0.63521496, -0.77233539)   (世界x为前、y为左)
 ## 8. 测试、产物与复现
 
 - `tests/wheelleg_support_geometry_test.cpp`：纯C++数学+C ABI，四点/三点/共线/重复/退化、内/边/外S符号、错误码、NaN；
-- `tests/wheelleg_support_test.py`：Python ABI数学交叉验证；真实MuJoCo法向力（双接触累计、非轮负载排除、无接触零、重复读取不推进）和双路径CoM；603行产物、参考力、五图SVG/JSON/连续性/验收；
+- `tests/wheelleg_support_test.py`：Python ABI数学交叉验证；真实MuJoCo法向力/竖直支撑力（双接触累计、非轮负载排除、无接触零、重复读取不推进、墙面水平法线排除）和双路径CoM；603行产物、仅测试端的审计参考力、五图SVG/JSON/连续性/验收；两轮/单轮/腾空/共线退化报告JSON null/CSV空/SVG断线；改力/改接触/改倾角的报告一致性及相反结论测试；
 - 原生测试链接只含`support_geometry.cpp`+C ABI，不链接MuJoCo；Python/MuJoCo交叉验证才加载模型；
 - Windows `build_wheelleg_kinematics.ps1`已加入两个支撑源文件和新头文件；`run_wheelleg_simulation_tests.ps1`已追加D12测试；
 - `controllers/wheelleg/kinematics.mk`已加入新对象、原生测试目标和`tests/wheelleg_support_test.py`；
-- 生成产物：主CSV603行（含D12全部列）、主报告JSON、D12独立JSON、五组D12 SVG；重复运行逐字节SHA-256一致由Day7回归覆盖。
+- 生成产物：主CSV603行（含D12全部旧列与`wheel_vertical_support_force_n_i/total_vertical_support_force_n/wheel_support_mask/wheel_support_contact_center_world_*`）、主报告JSON、D12独立JSON、五组D12 SVG；重复运行逐字节SHA-256一致由Day7回归覆盖。
 
 一键验证：
 

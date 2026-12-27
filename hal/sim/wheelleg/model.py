@@ -100,10 +100,14 @@ class WheelLegObservation:
     ground_z_m: float = 0.0                           # 地面平面世界z，单位m。
     wheel_fk_available: bool = False                   # D11路径A是否可用；16DOF参考模型明确不可用。
     wheel_fk_profile: str | None = None                # 路径A对应profile；当前仅"12dof"，否则None。
-    wheel_normal_force_n: np.ndarray | None = None     # (4,) D12轮-地法向合力FL/FR/RL/RR，单位N。
+    wheel_normal_force_n: np.ndarray | None = None     # (4,) 轮-环境接触法向力FL/FR/RL/RR，单位N。
     wheel_contact_count: np.ndarray | None = None      # (4,) 每轮与地面碰撞点数，可多接触点。
     total_normal_force_n: float = 0.0                  # 四轮法向力之和，单位N。
     wheel_contact_center_world_m: np.ndarray | None = None  # (4,3) 每轮法向力加权接触中心。
+    wheel_vertical_support_force_n: np.ndarray | None = None  # (4,) 轮-环境接触力对机器人的世界竖直分量，向上为正，N。
+    total_vertical_support_force_n: float = 0.0        # 四轮接触力世界竖直分量之和，向上为正，N。
+    wheel_support_mask: int = 0                       # 向上法线且竖直支撑力>=阈值的轮位图，供地面支撑多边形筛选。
+    wheel_support_contact_center_world_m: np.ndarray | None = None  # (4,3) 向上接触点按正竖直分力加权中心。
     robot_mass_kg: float = 0.0                         # 机器人所属刚体总质量（排除地面/外部物体）。
     com_world_m: np.ndarray | None = None              # (3,) 路径A body_mass*xipos质量加权CoM世界系。
     com_subtree_world_m: np.ndarray | None = None      # (3,) 路径B MuJoCo根节点subtree_com真值。
@@ -115,6 +119,12 @@ class WheelLegObservation:
     def tilt_rad(self) -> float:
         """由横滚/俯仰合成倾角 hypot(roll, pitch)，单位 rad。"""
         return float(np.hypot(self.roll_rad, self.pitch_rad))
+
+SUPPORT_FORCE_THRESHOLD_N = 1.0
+"""D12地面支撑筛选默认法向/竖直力阈值，单位N；CSV/JSON记录实际采用值。"""
+
+SUPPORT_NORMAL_MIN_UPWARD_Z = 1e-6
+"""接触法线作用在机器人上的世界z分量须严格大于该值才算向上地表接触。"""
 
 
 class WheelLegModel:
@@ -459,9 +469,14 @@ class WheelLegModel:
 
         wheel_contact_mask = 0
         wheel_normal_forces = np.zeros(4, dtype=np.float64)
+        wheel_vertical_support_forces = np.zeros(4, dtype=np.float64)
         wheel_contact_counts = np.zeros(4, dtype=np.int64)
         contact_position_sum = np.zeros((4, 3), dtype=np.float64)
         contact_weighted_position_sum = np.zeros((4, 3), dtype=np.float64)
+        upward_contact_counts = np.zeros(4, dtype=np.int64)
+        upward_position_sum = np.zeros((4, 3), dtype=np.float64)
+        upward_weighted_position_sum = np.zeros((4, 3), dtype=np.float64)
+        upward_vertical_weight_sum = np.zeros(4, dtype=np.float64)
         for contact_index in range(int(self.data.ncon)):
             contact = self.data.contact[contact_index]
             geom1 = int(contact.geom1)
@@ -490,13 +505,38 @@ class WheelLegModel:
                     self.model, self.data, contact_index, contact_force
                 )
                 normal_force = abs(float(contact_force[0]))
+                contact_frame = np.asarray(
+                    contact.frame, dtype=np.float64
+                ).reshape((3, 3))
+                # mj_contactForce的6D力在接触系；frame各行是接触系轴在世界系
+                # 的方向。MuJoCo力作用于geom2；若轮是geom1须取反得到轮受力。
+                wheel_is_geom2 = (
+                    self._wheel_collision_geom_to_index.get(geom2) == wheel_index
+                )
+                force_on_robot_world = contact_frame.T @ contact_force[:3]
+                normal_on_robot_world = contact_frame[0].copy()
+                if not wheel_is_geom2:
+                    force_on_robot_world = -force_on_robot_world
+                    normal_on_robot_world = -normal_on_robot_world
+                vertical_component = float(force_on_robot_world[2])
                 position = np.asarray(contact.pos, dtype=np.float64)
                 wheel_normal_forces[wheel_index] += normal_force
+                wheel_vertical_support_forces[wheel_index] += vertical_component
                 wheel_contact_counts[wheel_index] += 1
                 contact_position_sum[wheel_index] += position
                 contact_weighted_position_sum[wheel_index] += (
                     normal_force * position
                 )
+                # 地面支撑候选必须同时具有指向机器人上方的法线和正竖直分力；
+                # 水平墙面法线z≈0、天花板法线向下，均不会成为地表支撑点。
+                if float(normal_on_robot_world[2]) > SUPPORT_NORMAL_MIN_UPWARD_Z:
+                    upward_contact_counts[wheel_index] += 1
+                    upward_position_sum[wheel_index] += position
+                    upward_weight = max(0.0, vertical_component)
+                    upward_vertical_weight_sum[wheel_index] += upward_weight
+                    upward_weighted_position_sum[wheel_index] += (
+                        upward_weight * position
+                    )
 
         wheel_contact_center_world = np.zeros((4, 3), dtype=np.float64)
         for wheel_index in range(4):
@@ -513,6 +553,29 @@ class WheelLegModel:
                     float(wheel_contact_counts[wheel_index])
                 )
         total_normal_force = float(np.sum(wheel_normal_forces))
+        wheel_support_contact_center_world = np.zeros((4, 3), dtype=np.float64)
+        for wheel_index in range(4):
+            if upward_contact_counts[wheel_index] <= 0:
+                continue
+            if upward_vertical_weight_sum[wheel_index] > 0.0:
+                wheel_support_contact_center_world[wheel_index] = (
+                    upward_weighted_position_sum[wheel_index] /
+                    upward_vertical_weight_sum[wheel_index]
+                )
+            else:
+                wheel_support_contact_center_world[wheel_index] = (
+                    upward_position_sum[wheel_index] /
+                    float(upward_contact_counts[wheel_index])
+                )
+        wheel_support_mask = 0
+        for wheel_index in range(4):
+            if (upward_contact_counts[wheel_index] > 0 and
+                    wheel_vertical_support_forces[wheel_index] >=
+                    SUPPORT_FORCE_THRESHOLD_N):
+                wheel_support_mask |= 1 << wheel_index
+        total_vertical_support_force = float(
+            np.sum(wheel_vertical_support_forces)
+        )
 
         # D11路径A只对12-DOF固定髋外展模型成立：实际关节角→C++平面2-DOF FK
         # (含碰撞圆柱中心偏移)→当前机身位姿变换。16-DOF参考模型有活动髋外展，
@@ -634,6 +697,12 @@ class WheelLegModel:
             wheel_contact_count=wheel_contact_counts,
             total_normal_force_n=total_normal_force,
             wheel_contact_center_world_m=wheel_contact_center_world,
+            wheel_vertical_support_force_n=wheel_vertical_support_forces,
+            total_vertical_support_force_n=total_vertical_support_force,
+            wheel_support_mask=int(wheel_support_mask),
+            wheel_support_contact_center_world_m=(
+                wheel_support_contact_center_world
+            ),
             robot_mass_kg=robot_mass,
             com_world_m=body_com_world,
             com_subtree_world_m=subtree_com_world,
