@@ -46,6 +46,7 @@ check: c-test all wheelleg-controller-test wheelleg-kinematics-test
 	python3 tests/docs_test.py
 	$(PYTHON) tests/wheelleg_model_test.py
 	$(PYTHON) tests/wheelleg_sim_test.py
+	$(PYTHON) tests/wheelleg_probe_test.py
 clean:
 	rm -rf build
 
@@ -65,24 +66,31 @@ lesson: $(B)/lesson
 all: $(B)/lesson
 -include $(B)/apps/lesson.d
 
-# D13 主动试探：意图公开通用波形/接口，但具体策略源文件probe.cpp与实验数据
-# 仅保存在本地私有工作区，默认check/CI不会执这些目标。
+# D13 public terrain/sensor tests run independently under make check and wheelleg-probe-test.
+# Strategy-dependent C++/experiment tests stay in ignored tests/private; private targets fail with an explicit dependency hint when those files are absent.
 PROBE_LIB := $(B)/libwheelleg_probe.so
-PROBE_TEST := $(B)/wheelleg_probe_test
+PROBE_TEST := $(B)/wheelleg_probe_private_test
 PROBE_CXXFLAGS := $(CPPFLAGS) $(CXXFLAGS) $(WARN) -std=c++17 -fPIC
-.PHONY: wheelleg-probe-test wheelleg-probe-experiment
+.PHONY: wheelleg-probe-test wheelleg-probe-private-test wheelleg-probe-experiment
 
 $(PROBE_LIB): controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp controllers/wheelleg/probe.hpp include/kairtos/wheelleg_probe.h
 	@mkdir -p $(@D)
 	$(CXX) $(PROBE_CXXFLAGS) -shared -DWHEEL_LEG_PROBE_BUILD_DLL controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp -lm -o $@
 
-$(PROBE_TEST): tests/wheelleg_probe_test.cpp controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp controllers/wheelleg/probe.hpp include/kairtos/wheelleg_probe.h
+$(PROBE_TEST): tests/private/wheelleg_probe_private_test.cpp controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp controllers/wheelleg/probe.hpp include/kairtos/wheelleg_probe.h
 	@mkdir -p $(@D)
-	$(CXX) $(PROBE_CXXFLAGS) tests/wheelleg_probe_test.cpp controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp -lm -o $@
+	$(CXX) $(PROBE_CXXFLAGS) tests/private/wheelleg_probe_private_test.cpp controllers/wheelleg/probe.cpp controllers/wheelleg/probe_c_api.cpp -lm -o $@
 
-wheelleg-probe-test: $(PROBE_TEST) $(PROBE_LIB)
-	./$(PROBE_TEST)
+wheelleg-probe-test:
 	$(PYTHON) tests/wheelleg_probe_test.py
 
-wheelleg-probe-experiment: $(PROBE_LIB)
+wheelleg-probe-private-test:
+	@if [ ! -f controllers/wheelleg/probe.cpp ] || [ ! -f tests/private/wheelleg_probe_private_test.cpp ] || [ ! -f tests/private/wheelleg_probe_private_test.py ]; then echo "D13 private probe strategy/tests are not present in this public checkout. They are intentionally kept only in the private workspace; restore them under controllers/wheelleg/probe.cpp and tests/private/ before running."; exit 1; fi
+	$(MAKE) $(PROBE_TEST) $(PROBE_LIB)
+	./$(PROBE_TEST)
+	$(PYTHON) tests/private/wheelleg_probe_private_test.py
+
+wheelleg-probe-experiment:
+	@if [ ! -f controllers/wheelleg/probe.cpp ] || [ ! -f hal/sim/wheelleg/probe_experiments.py ]; then echo "D13 private probe strategy/experiment driver is not present in this public checkout. This target requires the private workspace files; public terrain/sensor tests remain available via make wheelleg-probe-test and make check."; exit 1; fi
+	$(MAKE) $(PROBE_LIB)
 	$(PYTHON) -m hal.sim.wheelleg.probe_experiments

@@ -19,5 +19,7 @@ Thumbs.db
 # D13 私有主动试探策略实现、实验驱动与含实验结论的文档只保存本地，不公开。
 /controllers/wheelleg/probe.cpp
 /hal/sim/wheelleg/probe_experiments.py
+/hal/sim/wheelleg/probe_export.py
 /docs/architecture/wheelleg_active_probing.md
 /build_wheelleg_probe.ps1
+/tests/private/

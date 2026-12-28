@@ -81,6 +81,8 @@ def observe_actual_contact_friction(
     *,
     floor_geom_id: int,
     wheel_geom_ids,
+    target_sliding_friction: float | None = None,
+    tolerance: float = 1e-6,
 ) -> dict:
     """只从MuJoCo已创建的接触读取实际摩擦，而非只回读geom目标配置。
 
@@ -89,6 +91,9 @@ def observe_actual_contact_friction(
         data: 已执行mj_forward/mj_step的同一模型MjData。
         floor_geom_id: floor geom id。
         wheel_geom_ids: FL/FR/RL/RR碰撞圆柱geom id。
+        target_sliding_friction: 期望滑动摩擦；None时以floor geom编译目标为基准，
+            但校验值仍来自真实contact.friction逐接触列表。
+        tolerance: 单接触绝对误差容差，必须有限非负。
     返回：
         含每轮实际contact.friction列表、观测到的滑动/扭转/滚动系数、
         是否有接触及接触点数的字典；无接触轮向量为空。
@@ -100,6 +105,15 @@ def observe_actual_contact_friction(
         raise ValueError("wheel_geom_ids must contain exactly four geom ids")
     wheel_map = {geom_id: wheel for wheel, geom_id in enumerate(wheel_ids)}
     floor_id = int(floor_geom_id)
+    target = (
+        float(model.geom_friction[floor_id, 0])
+        if target_sliding_friction is None else float(target_sliding_friction)
+    )
+    tolerance_value = float(tolerance)
+    if not math.isfinite(target) or target < 0.0:
+        raise ValueError("target_sliding_friction must be finite non-negative")
+    if not math.isfinite(tolerance_value) or tolerance_value < 0.0:
+        raise ValueError("tolerance must be finite non-negative")
     per_wheel = [[] for _ in range(4)]
     for contact_index in range(int(data.ncon)):
         contact = data.contact[contact_index]
@@ -128,7 +142,31 @@ def observe_actual_contact_friction(
         "per_wheel_contact_friction": per_wheel,
         "contact_count_by_wheel": [len(values) for values in per_wheel],
         "has_wheel_ground_contact": bool(any(per_wheel)),
+        "all_four_wheels_have_contact": bool(all(per_wheel)),
         "observed_sliding_friction": min(observed_sliding) if observed_sliding else None,
         "observed_torsional_friction": min(observed_torsional) if observed_torsional else None,
         "observed_rolling_friction": min(observed_rolling) if observed_rolling else None,
+        "target_sliding_friction": target,
+        "tolerance": tolerance_value,
+        "min_friction": min(observed_sliding) if observed_sliding else None,
+        "max_friction": max(observed_sliding) if observed_sliding else None,
+        "max_absolute_error": (
+            max(abs(value - target) for value in observed_sliding)
+            if observed_sliding else None
+        ),
+        "all_contacts_match": bool(
+            observed_sliding and all(
+                abs(value - target) <= tolerance_value
+                for value in observed_sliding
+            )
+        ),
+        "per_wheel_min_friction": [
+            min(values[0] for values in wheel_values) if wheel_values else None
+            for wheel_values in per_wheel
+        ],
+        "per_wheel_max_absolute_error": [
+            max(abs(values[0] - target) for values in wheel_values)
+            if wheel_values else None
+            for wheel_values in per_wheel
+        ],
     }

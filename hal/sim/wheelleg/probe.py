@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 from enum import IntEnum
+from numbers import Integral
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -15,6 +16,25 @@ class ProbeMode(IntEnum):
     steady = 0
     uniform_acceleration = 1
     front_wheel_pulse = 2
+
+
+def normalize_probe_mode(mode: ProbeMode | int) -> ProbeMode:
+    """在进入C ABI前严格校验模式，禁止float/bool/越界整数隐式转换。
+
+    参数：
+        mode: ProbeMode或Python整数0..2。
+    返回：
+        对应ProbeMode枚举。
+    异常：
+        TypeError: bool、float、字符串等非整数类型。
+        ValueError: 整数不在0..2。
+    """
+    if isinstance(mode, bool) or not isinstance(mode, Integral):
+        raise TypeError("ProbeMode must be ProbeMode or integer 0..2; bool/float rejected")
+    value = int(mode)
+    if value not in (0, 1, 2):
+        raise ValueError("ProbeMode integer must be in 0..2")
+    return ProbeMode(value)
 
 
 class ProbeConfig:
@@ -119,7 +139,11 @@ class ProbeAdapter:
         """
         path = Path(library_path or default_probe_library_path()).resolve()
         if not path.is_file():
-            raise RuntimeError(f"未找到主动试探共享库：{path}")
+            raise RuntimeError(
+                f"未找到主动试探共享库：{path}。"
+                "公开仓库不包含私有具体策略实现probe.cpp/共享库；"
+                "请在具有私有工作区文件的代码副本中构建DLL或使用私有测试目标。"
+            )
         lib = ctypes.CDLL(str(path))
         required = (
             "wheelleg_probe_abi_version", "wheelleg_probe_default_config",
@@ -194,9 +218,11 @@ class ProbeAdapter:
         参数：
             mode: ProbeMode或整数模式值。
         """
-        value = int(mode)
-        if int(self._lib.wheelleg_probe_set_mode(ctypes.byref(self._state), value)) != 0:
-            raise ValueError(f"非法ProbeMode：{value}")
+        normalized = normalize_probe_mode(mode)
+        if int(self._lib.wheelleg_probe_set_mode(
+            ctypes.byref(self._state), int(normalized)
+        )) != 0:
+            raise ValueError(f"非法ProbeMode：{mode!r}")
 
     def reset(self) -> None:
         """清零活动/停止/完成/时间起点，保留配置和模式。"""
