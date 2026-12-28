@@ -1273,6 +1273,9 @@ def _run_experiment(
         wheel_vertical_support_forces = np.asarray(
             observation.wheel_vertical_support_force_n, dtype=np.float64
         ).copy()
+        wheel_ground_support_forces = np.asarray(
+            observation.wheel_ground_support_force_n, dtype=np.float64
+        ).copy()
         wheel_contact_counts = np.asarray(
             observation.wheel_contact_count, dtype=np.int64
         ).copy()
@@ -1283,15 +1286,15 @@ def _run_experiment(
             observation.wheel_support_contact_center_world_m, dtype=np.float64
         ).copy()
         support_mask = int(observation.wheel_support_mask)
-        vertical_qualifying_mask = sum(
+        ground_qualifying_mask = sum(
             1 << wheel for wheel in range(4)
             if wheel_contact_counts[wheel] > 0 and
-            wheel_vertical_support_forces[wheel] >=
+            wheel_ground_support_forces[wheel] >=
             SUPPORT_CONTACT_FORCE_THRESHOLD_N
         )
-        # 模型还必须结合向上法线方向；竖直分力达标只是mask的必要条件。
-        if support_mask & ~vertical_qualifying_mask:
-            raise RuntimeError("wheel_support_mask disagrees with vertical support force")
+        # ground_support只累计向上法线接触的正竖直分量；墙面摩擦不计入。
+        if support_mask != ground_qualifying_mask:
+            raise RuntimeError("wheel_support_mask disagrees with upward ground support force")
         support_wheels = [
             wheel for wheel in range(4) if support_mask & (1 << wheel)
         ]
@@ -1382,6 +1385,9 @@ def _run_experiment(
             "total_vertical_support_force_n": float(
                 observation.total_vertical_support_force_n
             ),
+            "total_ground_support_force_n": float(
+                observation.total_ground_support_force_n
+            ),
             "wheel_support_mask": int(observation.wheel_support_mask),
         }
         for index in range(8):
@@ -1428,6 +1434,9 @@ def _run_experiment(
             )
             row[f"wheel_vertical_support_force_n_{index}"] = float(
                 wheel_vertical_support_forces[index]
+            )
+            row[f"wheel_ground_support_force_n_{index}"] = float(
+                wheel_ground_support_forces[index]
             )
             row[f"wheel_contact_count_{index}"] = int(
                 wheel_contact_counts[index]
@@ -1560,6 +1569,10 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         [row["total_vertical_support_force_n"] for row in rows],
         dtype=np.float64,
     )
+    total_ground_support_values = np.array(
+        [row["total_ground_support_force_n"] for row in rows],
+        dtype=np.float64,
+    )
     com_residual_values = np.array(
         [row["com_path_residual_m"] for row in rows], dtype=np.float64
     )
@@ -1687,6 +1700,15 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
         "max_total_vertical_support_force_n": float(
             total_vertical_support_values.max()
         ),
+        "steady_mean_total_ground_support_force_n": float(
+            total_ground_support_values[steady_mask].mean()
+        ),
+        "min_total_ground_support_force_n": float(
+            total_ground_support_values.min()
+        ),
+        "max_total_ground_support_force_n": float(
+            total_ground_support_values.max()
+        ),
         "max_com_path_residual_m": float(com_residual_values.max()),
         "max_com_step_m": max_com_step_m,
         "com_trajectory_continuous": bool(
@@ -1776,12 +1798,13 @@ def _summarize_experiment(rows: list[dict], duration_s: float) -> dict:
 
 
 def _build_contact_analysis(rows: list[dict]) -> dict:
-    """从自由机身逐周期数据定位接触事件并生成失败过程分析。
+    """从自由机身逐周期数据动态检测接触事件并生成D11分析。
 
+    与D12共用_detect_free_body_events；不强制RR离地或重接，未发生事件返回None。
     参数：
-        rows: free_lift 实验的完整逐周期行（D11含轮世界坐标、间隙和独立接触标志）。
+        rows: free_lift实验的完整逐周期行（含接触flags、轮地间隙等）。
     返回：
-        含五个轨迹阶段、关键事件、指标定义、定性结论及SVG路径的报告字典。
+        含五阶段、可空事件、实际四轮离地计数、动态说明及SVG路径的报告字典。
     """
     if not rows or rows[0]["experiment"] != "free_lift":
         raise ValueError("contact analysis requires free_lift rows")
@@ -1799,104 +1822,146 @@ def _build_contact_analysis(rows: list[dict]) -> dict:
             "sample_count": len(phase_rows),
         })
 
-    initial_target_z = float(rows[0]["target_wheel_position_z_0"])
-    retract_index = next(
-        (
-            index for index, row in enumerate(rows)
-            if float(row["target_wheel_position_z_0"]) > initial_target_z + 1e-9
-        ),
-        None,
-    )
-    rr_liftoff_index = None
-    previous_contact = int(rows[0]["wheel_contact_3"])
-    for index, row in enumerate(rows):
-        current_contact = int(row["wheel_contact_3"])
-        if index > 0 and previous_contact == 1 and current_contact == 0:
-            rr_liftoff_index = index
-            break
-        previous_contact = current_contact
-    rr_recontact_index = None
-    if rr_liftoff_index is not None:
-        previous_contact = 0
-        for index in range(rr_liftoff_index + 1, len(rows)):
-            current_contact = int(rows[index]["wheel_contact_3"])
-            if previous_contact == 0 and current_contact == 1:
-                rr_recontact_index = index
-                break
-            previous_contact = current_contact
-    max_tilt_index = max(
-        range(len(rows)), key=lambda index: float(rows[index]["base_tilt_rad"])
-    )
-    if retract_index is None or rr_liftoff_index is None or rr_recontact_index is None:
-        raise RuntimeError(
-            "contact analysis could not locate all required free-lift events"
+    detected = _detect_free_body_events(rows)
+    names = ("FL", "FR", "RL", "RR")
+    retract = detected["fl_retraction_start"]
+    if retract is not None:
+        retract_event = dict(retract)
+        retract_event["target_z_change_mm"] = (
+            float(retract["target_z_change_m"]) * 1000.0
         )
-
-    retract_row = rows[retract_index]
-    liftoff_row = rows[rr_liftoff_index]
-    recontact_row = rows[rr_recontact_index]
-    tilt_row = rows[max_tilt_index]
-    fl_airborne_samples = sum(
-        1 - int(row["wheel_contact_0"]) for row in rows
-    )
-    rr_airborne_samples = sum(
-        1 - int(row["wheel_contact_3"]) for row in rows
-    )
-    max_tilt_deg = math.degrees(float(tilt_row["base_tilt_rad"]))
+        retract_event["description"] = "FL目标轮心高度首次高于初始站姿（开始收腿）"
+    else:
+        retract_event = None
+    first_liftoff = detected["first_liftoff"]
+    if first_liftoff is not None:
+        liftoff_row = rows[int(first_liftoff["index"])]
+        liftoff_event = dict(first_liftoff)
+        liftoff_event["ground_gap_mm"] = float(
+            liftoff_row[f"wheel_ground_gap_mm_{int(first_liftoff['wheel'])}"]
+        )
+        liftoff_event["description"] = (
+            f"{first_liftoff['wheel_name']}轮首次由接触1变为0"
+            "（检测到的首个MuJoCo离地事件）"
+        )
+    else:
+        liftoff_event = None
+    first_recontact = detected["first_recontact"]
+    if first_recontact is not None:
+        recontact_row = rows[int(first_recontact["index"])]
+        recontact_event = dict(first_recontact)
+        recontact_event["ground_gap_mm"] = float(
+            recontact_row[f"wheel_ground_gap_mm_{int(first_recontact['wheel'])}"]
+        )
+        recontact_event["description"] = (
+            f"{first_recontact['wheel_name']}轮在首次离地后由接触0变为1"
+            "（检测到的首次重新接触事件）"
+        )
+    else:
+        recontact_event = None
+    tilt_event = dict(detected["max_body_tilt"])
+    tilt_event["description"] = "自由机身最大系综倾角时刻（实际数据argmax）"
+    first_wheel = int(first_liftoff["wheel"]) if first_liftoff is not None else None
     events = {
-        "fl_retraction_start": {
-            "time_s": float(retract_row["time_s"]),
-            "sample": int(retract_row["sample"]),
-            "phase": retract_row["phase"],
-            "target_z_change_mm": (
-                float(retract_row["target_wheel_position_z_0"]) -
-                initial_target_z
-            ) * 1000.0,
-            "description": "FL目标轮心高度首次高于初始站姿（开始收腿）",
-        },
-        "rr_first_liftoff": {
-            "time_s": float(liftoff_row["time_s"]),
-            "sample": int(liftoff_row["sample"]),
-            "phase": liftoff_row["phase"],
-            "ground_gap_mm": float(liftoff_row["wheel_ground_gap_mm_3"]),
-            "description": "身体倾斜卸载使右后轮首次失去 MuJoCo 接触",
-        },
-        "max_body_tilt": {
-            "time_s": float(tilt_row["time_s"]),
-            "sample": int(tilt_row["sample"]),
-            "phase": tilt_row["phase"],
-            "tilt_deg": max_tilt_deg,
-            "roll_deg": math.degrees(float(tilt_row["roll"])),
-            "pitch_deg": math.degrees(float(tilt_row["pitch"])),
-            "description": "自由机身最大系综倾角时刻",
-        },
-        "rr_recontact": {
-            "time_s": float(recontact_row["time_s"]),
-            "sample": int(recontact_row["sample"]),
-            "phase": recontact_row["phase"],
-            "ground_gap_mm": float(recontact_row["wheel_ground_gap_mm_3"]),
-            "description": "右后轮在下降阶段首次重新接触地面",
-        },
+        "fl_retraction_start": retract_event,
+        "first_liftoff": liftoff_event,
+        "first_recontact": recontact_event,
+        "max_body_tilt": tilt_event,
+        # 兼容D11既有字段：只有RR确实是首个离地/重接轮时才非None。
+        "rr_first_liftoff": (
+            liftoff_event if first_wheel == 3 else None
+        ),
+        "rr_recontact": (
+            recontact_event
+            if first_wheel == 3 and recontact_event is not None else None
+        ),
     }
-    narrative = (
-        f"FL目标在 t={events['fl_retraction_start']['time_s']:.2f}s 首次开始上移，"
-        f"但FL离地样本数为 {fl_airborne_samples}；"
-        f"RR在 t={events['rr_first_liftoff']['time_s']:.2f}s 首次离地"
-        f"（共{rr_airborne_samples}周期），机身倾角在 "
-        f"t={events['max_body_tilt']['time_s']:.2f}s 达到 {max_tilt_deg:.2f}°，"
-        f"随后RR在 t={events['rr_recontact']['time_s']:.2f}s 重新接地。"
-        "因此指令是抬起左前轮，但自由机身发生姿态耦合和载荷转移，"
-        "实际卸载到右后轮；不能把FL轮心目标误差当作离地成功。"
+    airborne_samples = [int(value) for value in detected["airborne_samples"]]
+    max_tilt_deg = float(detected["max_body_tilt"]["tilt_deg"])
+    narrative_parts = []
+    if retract_event is not None:
+        narrative_parts.append(
+            f"FL目标在 t={retract_event['time_s']:.2f}s 首次开始上移。"
+        )
+    else:
+        narrative_parts.append("未检测到FL目标高度首次升高事件（fl_retraction_start=None）。")
+    narrative_parts.append(
+        "实际四轮离地样本数 FL/FR/RL/RR=" + "/".join(
+            str(value) for value in airborne_samples
+        ) + f"（共{len(rows)}周期）。"
     )
+    if liftoff_event is None:
+        narrative_parts.append(
+            "未检测到任何轮由接触1变为0的离地事件（first_liftoff=None）；"
+            "不能声称RR先离地或发生卸载。"
+        )
+    else:
+        lift_name = liftoff_event["wheel_name"]
+        narrative_parts.append(
+            f"首个检测到的离地事件是{lift_name}在 t={liftoff_event['time_s']:.2f}s"
+            f"（该轮离地样本数{airborne_samples[first_wheel]}）；"
+            f"此时FL接触flag={int(liftoff_event['contact_flags'][0])}、"
+            f"法向力{float(liftoff_event['normal_forces_n'][0]):.3f}N。"
+        )
+        if recontact_event is not None:
+            narrative_parts.append(
+                f"{recontact_event['wheel_name']}在 t={recontact_event['time_s']:.2f}s"
+                "首次重新接触（0→1）。"
+            )
+        else:
+            narrative_parts.append(
+                f"未检测到{lift_name}重新接触事件（first_recontact=None）。"
+            )
+        if first_wheel == 3 and airborne_samples[0] == 0:
+            narrative_parts.append(
+                "因此当前数据中指令目标为FL，但实际卸载到RR；"
+                "不能把FL轮心目标误差当作离地成功。"
+            )
+        elif first_wheel == 0:
+            narrative_parts.append(
+                "实际首个离地轮是FL而不是RR；当前数据不支持“RR先离地”假设。"
+            )
+        else:
+            narrative_parts.append(
+                f"实际首个离地轮是{lift_name}而不是RR；"
+                "不能套用RR先离地的固定结论。"
+            )
+    narrative_parts.append(
+        f"最大机身倾角在 t={detected['max_body_tilt']['time_s']:.2f}s"
+        f"达到{max_tilt_deg:.2f}°。"
+    )
+    narrative = "".join(narrative_parts)
     return {
-        "schema": 1,
+        "schema": 2,
         "experiment": "free_lift",
-        "question": "Why does commanding the FL wheel to lift unload the RR wheel instead?",
+        "question": "Which wheel contact events are actually observed when commanding FL lift?",
         "phase_bands": phase_bands,
         "events": events,
+        "event_detection": detected,
+        "event_semantics": {
+            "missing_event": None,
+            "first_liftoff": "first actual wheel_contact_i 1->0 transition in time; wheel is recorded",
+            "first_recontact": "first 0->1 transition of the same wheel that had the first liftoff",
+            "rr_first_liftoff": "alias of first liftoff only if that actual first wheel is RR; else None",
+            "rr_recontact": "alias of first recontact only if the first liftoff wheel is RR; else None",
+            "no_RR_requirement": "RR is not required to lift or recontact; absence is represented by None",
+        },
         "metrics": {
-            "fl_airborne_samples": int(fl_airborne_samples),
-            "rr_airborne_samples": int(rr_airborne_samples),
+            "fl_airborne_samples": airborne_samples[0],
+            "fr_airborne_samples": airborne_samples[1],
+            "rl_airborne_samples": airborne_samples[2],
+            "rr_airborne_samples": airborne_samples[3],
+            "airborne_samples_by_wheel": airborne_samples,
+            "first_liftoff_wheel": (
+                names[first_wheel] if first_wheel is not None else None
+            ),
+            "first_liftoff_time_s": (
+                float(first_liftoff["time_s"]) if first_liftoff is not None else None
+            ),
+            "first_recontact_time_s": (
+                float(first_recontact["time_s"])
+                if first_recontact is not None else None
+            ),
             "max_base_tilt_deg": max_tilt_deg,
             "sample_count": len(rows),
         },
@@ -1918,7 +1983,6 @@ def _build_contact_analysis(rows: list[dict]) -> dict:
             "report": "results/wheelleg_contact_report.json",
         },
     }
-
 
 def run_observation_sync_probe() -> dict:
     """在独立子进程中复核observe不推进时间、重复读取一致及数据同刻来源。
@@ -2221,6 +2285,10 @@ def _detect_free_body_events(rows: list[dict]) -> dict:
                         float(current[f"wheel_vertical_support_force_n_{item}"])
                         for item in range(4)
                     ],
+                    "ground_support_forces_n": [
+                        float(current[f"wheel_ground_support_force_n_{item}"])
+                        for item in range(4)
+                    ],
                     "contact_flags": [
                         int(current[f"wheel_contact_{item}"]) for item in range(4)
                     ],
@@ -2250,6 +2318,10 @@ def _detect_free_body_events(rows: list[dict]) -> dict:
                     ],
                     "vertical_support_forces_n": [
                         float(row[f"wheel_vertical_support_force_n_{item}"])
+                        for item in range(4)
+                    ],
+                    "ground_support_forces_n": [
+                        float(row[f"wheel_ground_support_force_n_{item}"])
                         for item in range(4)
                     ],
                     "contact_flags": [
@@ -2311,6 +2383,193 @@ def _format_support_margin_mm(value: float | None) -> str:
     return f"{float(value) * 1000.0:+.2f} mm"
 
 
+def _build_steady_com_sensitivity(
+    rows_by_name: dict[str, list[dict]],
+    support_geometry,
+    target_margin_m: float = 0.005,
+) -> dict:
+    """分析排除FL时不同初始站姿取值下FR/RL/RR剩余支撑裕度与所需CoM移动。
+
+    参数：
+        rows_by_name: 三实验逐周期行；灵敏度使用free_lift初始窗口与static稳态窗口。
+        support_geometry: SupportGeometryAdapter实例。
+        target_margin_m: 目标正稳定裕度，单位m；默认5mm。
+    返回：
+        含四个初始状态聚合的灵敏度报告；若所选样本缺少任一所需支撑则显式无效。
+    """
+    free_rows = rows_by_name["free_lift"]
+    static_rows = rows_by_name["static_stance"]
+    names = ("FL", "FR", "RL", "RR")
+
+    def one_point(rows: list[dict], target: float) -> list[dict]:
+        """返回最接近指定目标时刻的单个样本列表。
+
+        参数：
+            rows: 候选逐周期行。
+            target: 目标时间，单位s。
+        返回：
+            含最近时刻单个样本的列表。
+        """
+        return [min(rows, key=lambda row: abs(float(row["time_s"]) - target))]
+
+    specifications = (
+        ("free_lift_0.20s", "transient free-lift snapshot at 0.20s",
+         one_point(free_rows, 0.20)),
+        ("free_lift_0.50s", "free-lift snapshot at 0.50s (current geometry baseline)",
+         one_point(free_rows, 0.50)),
+        ("free_lift_0.20_0.50s_mean", "mean over free-lift 0.20-0.50s",
+         [row for row in free_rows
+          if 0.20 - 1e-9 <= float(row["time_s"]) <= 0.50 + 1e-9]),
+        ("static_stance_4.00_5.00s_mean", "mean over settled static stance 4-5s",
+         [row for row in static_rows
+          if 4.0 - 1e-9 <= float(row["time_s"]) <= 5.0 + 1e-9]),
+    )
+    states = []
+    for state_id, description, selected in specifications:
+        required_mask = 0b1110
+        all_three_supported = bool(selected) and all(
+            (int(row["wheel_support_mask"]) & required_mask) == required_mask and
+            int(row["support_valid"]) == 1
+            for row in selected
+        )
+        coordinate_values = [
+            float(row[f"wheel_support_contact_center_world_{axis}_m_{wheel}"])
+            for row in selected for wheel in (1, 2, 3) for axis in ("x", "y")
+        ]
+        finite_coordinates = bool(coordinate_values) and all(
+            math.isfinite(value) for value in coordinate_values
+        )
+        support_input_valid = bool(all_three_supported and finite_coordinates)
+        state = {
+            "id": state_id,
+            "description": description,
+            "sample_count": len(selected),
+            "first_sample_time_s": (
+                float(selected[0]["time_s"]) if selected else None
+            ),
+            "last_sample_time_s": (
+                float(selected[-1]["time_s"]) if selected else None
+            ),
+            "required_mask_bits": required_mask,
+            "all_samples_confirm_FR_RL_RR_ground_support": bool(all_three_supported),
+            "mean_com_projection_xy_m": (
+                [
+                    float(np.mean([row["com_projection_x_m"] for row in selected])),
+                    float(np.mean([row["com_projection_y_m"] for row in selected])),
+                ]
+                if selected else None
+            ),
+            "mean_support_points": (
+                [
+                    {
+                        "wheel": wheel,
+                        "name": names[wheel],
+                        "xy_m": [
+                            float(np.mean([
+                                row[f"wheel_support_contact_center_world_x_m_{wheel}"]
+                                for row in selected
+                            ])),
+                            float(np.mean([
+                                row[f"wheel_support_contact_center_world_y_m_{wheel}"]
+                                for row in selected
+                            ])),
+                        ],
+                    }
+                    for wheel in (1, 2, 3)
+                ]
+                if support_input_valid else None
+            ),
+            "hypothetical_remaining_triangle_valid": False,
+            "remaining_triangle_area_m2": None,
+            "remaining_triangle_vertices_xy_m": None,
+            "stability_margin_m": None,
+            "stability_margin_mm": None,
+            "inward_unit_normal_xy": None,
+            "minimum_inward_shift_to_boundary_m": None,
+            "required_shift_for_target_margin_m": None,
+            "required_shift_for_target_margin_mm": None,
+            "required_shift_for_5mm_margin_m": None,
+            "required_shift_for_5mm_margin_mm": None,
+            "suggested_com_projection_xy_m": None,
+            "valid": False,
+            "invalid_reason": None,
+        }
+        if not selected:
+            state["invalid_reason"] = "selection window has no samples"
+            states.append(state)
+            continue
+        if not all_three_supported:
+            state["invalid_reason"] = (
+                "not every selected sample confirms valid FR, RL and RR ground "
+                "support; hypothetical remaining triangle not constructed"
+            )
+            states.append(state)
+            continue
+        if not finite_coordinates:
+            state["invalid_reason"] = "required support coordinates are non-finite"
+            states.append(state)
+            continue
+        mean_com = state["mean_com_projection_xy_m"]
+        support_points = [
+            item["xy_m"] for item in state["mean_support_points"]
+        ]
+        polygon = support_geometry.compute_polygon(support_points, required_mask)
+        support_state = support_geometry.compute_static_stability_margin(
+            polygon, mean_com
+        )
+        margin = support_state["stability_margin_m"]
+        inward = _critical_edge_inward_normal(polygon, mean_com)
+        if not polygon["valid"] or margin is None or not inward:
+            state["invalid_reason"] = (
+                "mean FR/RL/RR support geometry is degenerate or has no finite margin"
+            )
+            states.append(state)
+            continue
+        required_shift = max(0.0, target_margin_m - float(margin))
+        state.update({
+            "hypothetical_remaining_triangle_valid": True,
+            "remaining_triangle_area_m2": float(polygon["area_m2"]),
+            "remaining_triangle_vertices_xy_m": polygon["vertices"],
+            "stability_margin_m": float(margin),
+            "stability_margin_mm": float(margin) * 1000.0,
+            "inward_unit_normal_xy": inward,
+            "minimum_inward_shift_to_boundary_m": max(0.0, -float(margin)),
+            "required_shift_for_target_margin_m": required_shift,
+            "required_shift_for_target_margin_mm": required_shift * 1000.0,
+            "required_shift_for_5mm_margin_m": required_shift,
+            "required_shift_for_5mm_margin_mm": required_shift * 1000.0,
+            "suggested_com_projection_xy_m": [
+                float(mean_com[0]) + inward[0] * required_shift,
+                float(mean_com[1]) + inward[1] * required_shift,
+            ],
+            "valid": True,
+        })
+        states.append(state)
+    return {
+        "analysis_kind": "quasi_static_mean_state_hypothetical_FL_removed",
+        "excluded_wheel": "FL",
+        "remaining_wheel_mask": 0b1110,
+        "remaining_wheels": ["FR", "RL", "RR"],
+        "target_positive_margin_m": target_margin_m,
+        "inputs_validation": (
+            "Every selected sample must have FR/RL/RR bits present in "
+            "wheel_support_mask, a valid actual support polygon and finite "
+            "ground support centers; otherwise no hypothetical triangle or "
+            "shift is constructed."
+        ),
+        "all_states_valid": all(state["valid"] for state in states),
+        "states": states,
+        "notes": [
+            "0.20s is transient; 0.50s is the previous single-snapshot baseline; "
+            "the mean windows reduce single-frame sensitivity.",
+            "Required shifts are along the critical edge inward unit normal for "
+            "the mean-state quasi-static triangle; they are not controller commands.",
+            "Inclined surfaces, stairs and dynamic inertia are outside this planar "
+            "mean-state sensitivity model.",
+        ],
+    }
+
+
 def _build_support_analysis(
     experiments: dict,
     rows_by_name: dict[str, list[dict]],
@@ -2334,13 +2593,29 @@ def _build_support_analysis(
     weight_n = mass_kg * gravity_magnitude
     static_mean_force = float(
         experiments["static_stance"][
+            "steady_mean_total_ground_support_force_n"
+        ]
+    )
+    static_all_vertical_mean = float(
+        experiments["static_stance"][
             "steady_mean_total_vertical_support_force_n"
         ]
+    )
+    static_normal_mean = float(
+        experiments["static_stance"]["steady_mean_total_normal_force_n"]
     )
     static_relative_error = (
         abs(static_mean_force - weight_n) / weight_n if weight_n > 0.0 else None
     )
-    events = _detect_free_body_events(free_rows)
+    static_vertical_relative_error = (
+        abs(static_all_vertical_mean - weight_n) / weight_n
+        if weight_n > 0.0 else None
+    )
+    static_normal_relative_error = (
+        abs(static_normal_mean - weight_n) / weight_n
+        if weight_n > 0.0 else None
+    )
+    events = contact_report.get("event_detection") or _detect_free_body_events(free_rows)
     max_tilt_index = int(events["max_body_tilt"]["index"])
     max_tilt_row = free_rows[max_tilt_index]
     initial_index = min(
@@ -2469,9 +2744,16 @@ def _build_support_analysis(
                 float(row[f"wheel_vertical_support_force_n_{wheel}"])
                 for wheel in range(4)
             ],
+            "wheel_ground_support_force_n": [
+                float(row[f"wheel_ground_support_force_n_{wheel}"])
+                for wheel in range(4)
+            ],
             "total_normal_force_n": float(row["total_normal_force_n"]),
             "total_vertical_support_force_n": float(
                 row["total_vertical_support_force_n"]
+            ),
+            "total_ground_support_force_n": float(
+                row["total_ground_support_force_n"]
             ),
             "contact_mask": int(row["wheel_contact_mask"]),
             "contact_flags": [
@@ -2556,6 +2838,9 @@ def _build_support_analysis(
         ]
         if inward_normal and shift_for_target is not None else None
     )
+    com_sensitivity = _build_steady_com_sensitivity(
+        rows_by_name, support_geometry, target_margin_m=target_margin
+    )
     actual_inward_projection = (
         com_dx * inward_normal[0] + com_dy * inward_normal[1]
         if inward_normal else None
@@ -2572,6 +2857,7 @@ def _build_support_analysis(
     experiment_keys = (
         "robot_mass_kg", "steady_mean_total_normal_force_n",
         "steady_mean_total_vertical_support_force_n",
+        "steady_mean_total_ground_support_force_n",
         "min_total_normal_force_n", "max_total_normal_force_n",
         "max_com_path_residual_m", "max_com_step_m",
         "com_trajectory_continuous", "support_valid_samples",
@@ -2738,6 +3024,11 @@ def _build_support_analysis(
             "toward_FL_report": com_moved_toward_fl,
             "classification": observed_direction,
         },
+        "sensitivity_report_key": "steady_state_com_sensitivity",
+        "fully_settled_static_5mm_shift_mm": (
+            com_sensitivity["states"][3]["required_shift_for_5mm_margin_mm"]
+            if len(com_sensitivity["states"]) > 3 else None
+        ),
         "status": com_status,
     }
 
@@ -2745,13 +3036,13 @@ def _build_support_analysis(
     if weight_n > 0.0 and static_relative_error is not None:
         if static_relative_error < 0.01:
             verified.append(
-                "Static free standing steady mean vertical support force "
+                "Static free standing steady mean ground support force "
                 f"{static_mean_force:.6f}N vs Mg {weight_n:.6f}N: relative error "
                 f"{static_relative_error:.3e} (<1%)."
             )
         else:
             verified.append(
-                "Static free standing steady mean vertical support force "
+                "Static free standing steady mean ground support force "
                 f"{static_mean_force:.6f}N vs Mg {weight_n:.6f}N: relative error "
                 f"{static_relative_error:.3e} does NOT meet the 1% balance criterion."
             )
@@ -2831,6 +3122,28 @@ def _build_support_analysis(
         "Current experiment CoM movement relative to the inward normal of that "
         f"remaining triangle is {observed_direction}."
     )
+    if com_sensitivity["all_states_valid"]:
+        verified.append(
+            "Steady-state CoM sensitivity (FL removed, FR/RL/RR confirmed at every "
+            "selected sample): "
+            + "; ".join(
+                f"{state['id']} S={state['stability_margin_mm']:.3f}mm, "
+                f"shift for +{target_margin * 1000.0:.0f}mm margin="
+                f"{state['required_shift_for_5mm_margin_mm']:.3f}mm"
+                for state in com_sensitivity["states"]
+            )
+            + "."
+        )
+    else:
+        invalid_ids = [
+            state["id"] for state in com_sensitivity["states"]
+            if not state["valid"]
+        ]
+        verified.append(
+            "Steady-state CoM sensitivity is not defined for states "
+            f"{invalid_ids}: required FR/RL/RR ground support was not confirmed; "
+            "no hypothetical remaining triangle or shift was fabricated."
+        )
     hypotheses = [
         "The exact torque/kinematic causal chain from leg retraction to body "
         "pitch/roll, CoM shift and load redistribution requires controlled "
@@ -2856,7 +3169,8 @@ def _build_support_analysis(
         "definitions": {
             "wheel_normal_force_n": "per-wheel sum of MuJoCo mj_contactForce normal magnitudes over wheel-cylinder/external-environment contacts; direction-agnostic",
             "wheel_vertical_support_force_n": "per-wheel world +z component of contact force acting ON the robot; upward positive; includes tangential friction so positive value alone is not ground-support eligibility",
-            "wheel_support_mask": "wheel bits with an upward-directed contact normal (robot-world z > normal_min_upward_z) AND wheel_vertical_support_force_n >= force_threshold_n",
+            "wheel_ground_support_force_n": "per-wheel sum of max(0, world +z contact-force component) ONLY over contacts whose normal on robot has world z > normal_min_upward_z",
+            "wheel_support_mask": "wheel bits with wheel_ground_support_force_n >= force_threshold_n and at least one upward-normal ground contact; all-environment vertical sum is not used here",
             "support_mask": "alias of wheel_support_mask for support-polygon construction",
             "support_force_threshold_n": "threshold recorded in every CSV row",
             "com_world_m": "pathA mass-weighted xipos over robot bodies only",
@@ -2866,17 +3180,23 @@ def _build_support_analysis(
         "experiment_summary": experiment_summary,
         "event_detection": events,
         "static_free_balance": {
-            "mean_total_vertical_support_force_n": static_mean_force,
-            "mean_total_normal_force_n": float(
-                experiments["static_stance"]["steady_mean_total_normal_force_n"]
-            ),
+            "mean_total_ground_support_force_n": static_mean_force,
+            "mean_total_vertical_support_force_n": static_all_vertical_mean,
+            "mean_total_normal_force_n": static_normal_mean,
             "weight_n": weight_n,
             "relative_error": static_relative_error,
+            "vertical_support_relative_error": static_vertical_relative_error,
+            "normal_force_relative_error": static_normal_relative_error,
             "within_1_percent": bool(
                 static_relative_error is not None and static_relative_error < 0.01
             ),
         },
         "fixed_base_balance_not_enforced": {
+            "mean_total_ground_support_force_n": float(
+                experiments["fixed_lift"][
+                    "steady_mean_total_ground_support_force_n"
+                ]
+            ),
             "mean_total_vertical_support_force_n": float(
                 experiments["fixed_lift"][
                     "steady_mean_total_vertical_support_force_n"
@@ -2925,6 +3245,7 @@ def _build_support_analysis(
             "suggested_shift_m": shift_for_target,
             "suggested_com_projection_xy_m": suggested_projection,
         },
+        "steady_state_com_sensitivity": com_sensitivity,
         "snapshots": snapshots,
         "answers": {
             "why_FL_load_increases": answer_fl,
@@ -3311,14 +3632,35 @@ def run_tracking_experiments(
     )
     contact_report = _build_contact_analysis(rows_by_name["free_lift"])
     contact_events = contact_report["events"]
-    contact_subtitle = (
-        "Events (free lift): "
-        f"FL retract start {contact_events['fl_retraction_start']['time_s']:.2f}s | "
-        f"RR liftoff {contact_events['rr_first_liftoff']['time_s']:.2f}s | "
+    contact_subtitle_parts = ["Events (free lift, detected from data)"]
+    if contact_events["fl_retraction_start"] is not None:
+        contact_subtitle_parts.append(
+            "FL retract start "
+            f"{contact_events['fl_retraction_start']['time_s']:.2f}s"
+        )
+    else:
+        contact_subtitle_parts.append("no FL retract event detected")
+    if contact_events["first_liftoff"] is not None:
+        contact_subtitle_parts.append(
+            f"{contact_events['first_liftoff']['wheel_name']} liftoff "
+            f"{contact_events['first_liftoff']['time_s']:.2f}s"
+        )
+    else:
+        contact_subtitle_parts.append("no wheel liftoff detected")
+    contact_subtitle_parts.append(
         f"max tilt {contact_events['max_body_tilt']['tilt_deg']:.2f}deg @ "
-        f"{contact_events['max_body_tilt']['time_s']:.2f}s | "
-        f"RR recontact {contact_events['rr_recontact']['time_s']:.2f}s"
+        f"{contact_events['max_body_tilt']['time_s']:.2f}s"
     )
+    if contact_events["first_recontact"] is not None:
+        contact_subtitle_parts.append(
+            f"{contact_events['first_recontact']['wheel_name']} recontact "
+            f"{contact_events['first_recontact']['time_s']:.2f}s"
+        )
+    elif contact_events["first_liftoff"] is not None:
+        contact_subtitle_parts.append(
+            f"no {contact_events['first_liftoff']['wheel_name']} recontact detected"
+        )
+    contact_subtitle = " | ".join(contact_subtitle_parts)
     contact_phase_bands = [
         {
             "label": band["name"],
@@ -3600,11 +3942,15 @@ def run_tracking_experiments(
             "FL retraction start "
             f"{detected_events['fl_retraction_start']['time_s']:.2f}s"
         )
+    else:
+        support_subtitle_parts.append("no FL retraction event detected")
     if detected_events["first_liftoff"] is not None:
         support_subtitle_parts.append(
             f"{detected_events['first_liftoff']['wheel_name']} first liftoff "
             f"{detected_events['first_liftoff']['time_s']:.2f}s"
         )
+    else:
+        support_subtitle_parts.append("no wheel liftoff detected")
     support_subtitle_parts.append(
         f"max tilt {detected_events['max_body_tilt']['tilt_deg']:.2f}deg @ "
         f"{detected_events['max_body_tilt']['time_s']:.2f}s"
@@ -3613,6 +3959,10 @@ def run_tracking_experiments(
         support_subtitle_parts.append(
             f"{detected_events['first_recontact']['wheel_name']} recontact "
             f"{detected_events['first_recontact']['time_s']:.2f}s"
+        )
+    elif detected_events["first_liftoff"] is not None:
+        support_subtitle_parts.append(
+            f"no {detected_events['first_liftoff']['wheel_name']} recontact detected"
         )
     support_subtitle = "Data-detected events: " + " | ".join(support_subtitle_parts)
     _write_dashboard_svg(
@@ -3681,8 +4031,9 @@ def run_tracking_experiments(
         "future_hardware_can_estimate_from_motor_current_or_torque_sensor": [
             "joint_torque", "wheel_torque", "torque_saturation",
             "motor_saturated_mask", "wheel_normal_force_n",
-            "wheel_vertical_support_force_n", "total_normal_force_n",
-            "total_vertical_support_force_n",
+            "wheel_vertical_support_force_n", "wheel_ground_support_force_n",
+            "total_normal_force_n", "total_vertical_support_force_n",
+            "total_ground_support_force_n",
         ],
         "simulation_truth_only_not_directly_measurable": [
             "base_height", "roll", "pitch", "base_tilt_rad", "wheel_contact_mask",
@@ -3695,6 +4046,7 @@ def run_tracking_experiments(
         ],
         "reusable_geometry_algorithm_from_force_and_com_estimates": [
             "wheel_support_mask", "support_mask", "wheel_support_contact_center_world_m",
+            "wheel_ground_support_force_n",
             "support_count", "support_area_m2", "support_valid",
             "support_degenerate", "support_polygon_vertex_count",
             "stability_margin_m", "support_force_threshold_n",
@@ -3708,7 +4060,8 @@ def run_tracking_experiments(
             "joint_torque here is MuJoCo actuator_force; base attitude/contact are sim truth; "
             "wheel_normal_force_n here is MuJoCo mj_contactForce truth proxy (future hardware may estimate from current/tactile sensors), "
             "not an existing direct measurement; wheel_vertical_support_force_n is the world +z component of contact force ON the robot, upward positive, and may include tangential friction; "
-            "wheel_support_mask additionally requires an upward normal contact so horizontal wall friction cannot become a ground support vertex; "
+            "wheel_ground_support_force_n only sums max(0, vertical component) of contacts whose normal on the robot is upward; "
+            "wheel_support_mask is selected from wheel_ground_support_force_n, so opposing wall friction can reduce total vertical force without hiding a real ground support contact; "
             "com_world_m is body_mass*xipos pathA, com_subtree_world_m is MuJoCo subtree_com pathB truth; "
             "support polygon/stability margin are reusable C++ geometry from estimated force/CoM inputs, not MuJoCo-dependent controller code."
         ),
@@ -3766,16 +4119,30 @@ def run_tracking_experiments(
         "static_free_steady_mean_total_vertical_support_force_n": support_analysis[
             "static_free_balance"
         ]["mean_total_vertical_support_force_n"],
+        "static_free_steady_mean_total_ground_support_force_n": support_analysis[
+            "static_free_balance"
+        ]["mean_total_ground_support_force_n"],
         "static_free_gravity_force_n": support_analysis[
             "static_free_balance"
         ]["weight_n"],
         "static_free_normal_force_relative_error": support_analysis[
             "static_free_balance"
-        ]["relative_error"],
+        ]["normal_force_relative_error"],
         "static_free_vertical_support_relative_error": support_analysis[
             "static_free_balance"
+        ]["vertical_support_relative_error"],
+        "static_free_ground_support_relative_error": support_analysis[
+            "static_free_balance"
         ]["relative_error"],
-        "static_free_vertical_support_balance_within_1_percent": support_analysis[
+        "static_free_vertical_support_balance_within_1_percent": (
+            support_analysis["static_free_balance"][
+                "vertical_support_relative_error"
+            ] is not None and
+            support_analysis["static_free_balance"][
+                "vertical_support_relative_error"
+            ] < 0.01
+        ),
+        "static_free_ground_support_balance_within_1_percent": support_analysis[
             "static_free_balance"
         ]["within_1_percent"],
         "com_path_max_residual_m": support_analysis[
@@ -3843,8 +4210,10 @@ def run_tracking_experiments(
             "wheel_contact_i": "0/1 independent contact flag bit i; equals wheel_contact_mask",
             "wheel_normal_force_n_i": "N MuJoCo mj_contactForce normal magnitude sum over wheel-cylinder/external-environment contacts; direction-agnostic i=0..3",
             "wheel_vertical_support_force_n_i": "N world +z component of contact force acting ON robot from wheel-environment contacts; upward positive, includes tangential friction i=0..3",
+            "wheel_ground_support_force_n_i": "N sum of max(0, world +z component) only for upward-normal ground contacts i=0..3; excludes wall friction from support eligibility",
             "total_vertical_support_force_n": "N sign-aware sum of four wheel vertical support force components",
-            "wheel_support_mask": "bit0..3 upward-normal grounded support eligibility: upward normal world z>normal_min_upward_z AND vertical support>=threshold",
+            "total_ground_support_force_n": "N sum of four upward-normal ground support force components",
+            "wheel_support_mask": "bit0..3 ground support eligibility from wheel_ground_support_force_n>=threshold with an upward-normal contact; total all-environment vertical force is not used",
             "wheel_support_contact_center_world_{x,y,z}_m_i": "m upward-facing contact points weighted by positive vertical support component i=0..3",
             "wheel_contact_count_i": "per-wheel wheel-cylinder/external-ground active contact point count i=0..3",
             "total_normal_force_n": "N sum of four wheel normal forces",
@@ -3893,7 +4262,7 @@ def run_tracking_experiments(
             acceptance["wheel_world_coordinates_all_finite"] and
             acceptance["wheel_contact_flags_consistent_with_mask"] and
             acceptance["contact_analysis_events_complete"] and
-            acceptance["static_free_vertical_support_balance_within_1_percent"] and
+            acceptance["static_free_ground_support_balance_within_1_percent"] and
             acceptance["com_path_residual_all_below_1e-8_m"] and
             acceptance["d12_support_geometry_all_main_samples_valid"] and
             acceptance["d12_five_svg_generated"] and

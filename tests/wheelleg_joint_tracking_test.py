@@ -940,19 +940,27 @@ def test_three_dynamics_experiments() -> None:
             float(row[f"wheel_vertical_support_force_n_{wheel}"])
             for wheel in range(4)
         ])
+        ground_support = np.array([
+            float(row[f"wheel_ground_support_force_n_{wheel}"])
+            for wheel in range(4)
+        ])
         support_mask = sum(
             1 << wheel for wheel in range(4)
             if contact_counts[wheel] > 0 and
-            vertical_support[wheel] >= float(row["support_force_threshold_n"])
+            ground_support[wheel] >= float(row["support_force_threshold_n"])
         )
         check(np.isfinite(normal_forces).all() and (normal_forces >= 0.0).all() and
               np.isfinite(vertical_support).all() and
+              np.isfinite(ground_support).all() and
               np.all(contact_counts >= 0) and
               all(normal_forces[contact_counts == 0] == 0.0) and
               abs(float(row["total_normal_force_n"]) - float(normal_forces.sum())) < 1e-9 and
               abs(float(row["total_vertical_support_force_n"]) -
                   float(vertical_support.sum())) < 1e-9 and
+              abs(float(row["total_ground_support_force_n"]) -
+                  float(ground_support.sum())) < 1e-9 and
               np.allclose(vertical_support, normal_forces, rtol=0.0, atol=1e-9) and
+              np.allclose(ground_support, normal_forces, rtol=0.0, atol=1e-9) and
               int(row["support_mask"]) == support_mask and
               int(row["wheel_support_mask"]) == support_mask and
               int(row["support_valid"]) == 1 and int(row["support_degenerate"]) == 0 and

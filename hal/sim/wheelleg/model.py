@@ -106,7 +106,9 @@ class WheelLegObservation:
     wheel_contact_center_world_m: np.ndarray | None = None  # (4,3) 每轮法向力加权接触中心。
     wheel_vertical_support_force_n: np.ndarray | None = None  # (4,) 轮-环境接触力对机器人的世界竖直分量，向上为正，N。
     total_vertical_support_force_n: float = 0.0        # 四轮接触力世界竖直分量之和，向上为正，N。
-    wheel_support_mask: int = 0                       # 向上法线且竖直支撑力>=阈值的轮位图，供地面支撑多边形筛选。
+    wheel_ground_support_force_n: np.ndarray | None = None  # (4,) 仅向上法线地表接触的正竖直支撑力，N。
+    total_ground_support_force_n: float = 0.0          # 四轮向上地表支撑力之和，N。
+    wheel_support_mask: int = 0                       # 向上法线接触的地表竖直支撑力>=阈值的轮位图。
     wheel_support_contact_center_world_m: np.ndarray | None = None  # (4,3) 向上接触点按正竖直分力加权中心。
     robot_mass_kg: float = 0.0                         # 机器人所属刚体总质量（排除地面/外部物体）。
     com_world_m: np.ndarray | None = None              # (3,) 路径A body_mass*xipos质量加权CoM世界系。
@@ -125,6 +127,32 @@ SUPPORT_FORCE_THRESHOLD_N = 1.0
 
 SUPPORT_NORMAL_MIN_UPWARD_Z = 1e-6
 """接触法线作用在机器人上的世界z分量须严格大于该值才算向上地表接触。"""
+
+
+def compute_wheel_support_mask(
+    ground_support_forces_n,
+    upward_contact_counts,
+    threshold_n: float = SUPPORT_FORCE_THRESHOLD_N,
+) -> int:
+    """仅由向上地表支撑力和向上接触计数计算有效地表支撑mask。
+
+    参数：
+        ground_support_forces_n: shape(4,)的wheel_ground_support_force_n。
+        upward_contact_counts: shape(4,)每轮向上法线接触点数。
+        threshold_n: 地表竖直支撑力阈值，单位N。
+    返回：
+        FL/FR/RL/RR bit0..3组成的整数mask；所有环境接触的竖直代数和
+        不参与此函数，墙面摩擦不能抵消或替代地面接触。
+    """
+    forces = np.asarray(ground_support_forces_n, dtype=np.float64).reshape(-1)
+    counts = np.asarray(upward_contact_counts, dtype=np.int64).reshape(-1)
+    if forces.shape != (4,) or counts.shape != (4,):
+        raise ValueError("ground support forces and upward counts must have shape (4,)")
+    mask = 0
+    for wheel_index in range(4):
+        if counts[wheel_index] > 0 and forces[wheel_index] >= threshold_n:
+            mask |= 1 << wheel_index
+    return mask
 
 
 class WheelLegModel:
@@ -567,14 +595,17 @@ class WheelLegModel:
                     upward_position_sum[wheel_index] /
                     float(upward_contact_counts[wheel_index])
                 )
-        wheel_support_mask = 0
-        for wheel_index in range(4):
-            if (upward_contact_counts[wheel_index] > 0 and
-                    wheel_vertical_support_forces[wheel_index] >=
-                    SUPPORT_FORCE_THRESHOLD_N):
-                wheel_support_mask |= 1 << wheel_index
+        wheel_support_mask = compute_wheel_support_mask(
+            upward_vertical_weight_sum,
+            upward_contact_counts,
+            SUPPORT_FORCE_THRESHOLD_N,
+        )
         total_vertical_support_force = float(
             np.sum(wheel_vertical_support_forces)
+        )
+        wheel_ground_support_forces = upward_vertical_weight_sum.copy()
+        total_ground_support_force = float(
+            np.sum(wheel_ground_support_forces)
         )
 
         # D11路径A只对12-DOF固定髋外展模型成立：实际关节角→C++平面2-DOF FK
@@ -699,6 +730,8 @@ class WheelLegModel:
             wheel_contact_center_world_m=wheel_contact_center_world,
             wheel_vertical_support_force_n=wheel_vertical_support_forces,
             total_vertical_support_force_n=total_vertical_support_force,
+            wheel_ground_support_force_n=wheel_ground_support_forces,
+            total_ground_support_force_n=total_ground_support_force,
             wheel_support_mask=int(wheel_support_mask),
             wheel_support_contact_center_world_m=(
                 wheel_support_contact_center_world
