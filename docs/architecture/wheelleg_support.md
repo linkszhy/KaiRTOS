@@ -323,6 +323,8 @@ n_inward = (-0.63521496, -0.77233539)   (世界x为前、y为左)
 
 回归还把初始0.20s的RR从有效支撑mask移除：该状态`sensitivity.valid=false`、三角形顶点/面积/S/所需移量全部`null`，原因明确为“not every selected sample confirms ...”，`verified_conclusions`声明没有伪造三角形；同一窗口均值状态也因包含缺失支撑样本而无效。只有所有选中样本均有FR/RL/RR三bit与有效实际支撑时才会进入均值假想几何计算。
 
+**P2遗留修复**：原`fl_lift_com_geometry`已取消独立构造，直接取`steady_state_com_sensitivity`的`free_lift_0.50s`状态作为唯一有效性来源。0.50s若FR/RL/RR任一轮缺有效地表支撑（例如RR注入缺支撑后mask=7），则`fl_lift_com_geometry.remaining_triangle_valid=false`，三角形顶点/面积、初始S、内向法向、所需移动与建议投影全部`null/None`；答案状态为`undefined_degenerate_remaining_support_geometry`，不会再返回`5.142mm`或利用缺失轮的零坐标给出有效三角形。敏感性与原几何建议现在不可能再互相矛盾。
+
 **证据等级**：上述是刚体、准静态、接触几何的必要条件推导，并由C++通用算法在初始几何上算出，不依赖MuJoCo内部状态；它**不保证**动态过程中一定能抬轮。加速度/惯性、滚动/摩擦、执行器动力学、现有12DOF是否能把CoM实际移动到目标位置，都仍需后续主动试验/控制器验证。本日不设计新控制器、不改PD或轨迹，只提供可复用的整机分析模块与可证伪的下一步预测。
 
 ### 7.5 报告数据驱动、事件检测与P1-2修复

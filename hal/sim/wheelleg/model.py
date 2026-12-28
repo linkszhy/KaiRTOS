@@ -48,6 +48,7 @@ from .constants import (
     WHEEL_VELOCITY_KD,
 )
 from .kinematics import KinematicsAdapter
+from .terrain import TerrainConfig, apply_terrain_friction
 
 
 def _required_id(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:
@@ -163,12 +164,14 @@ class WheelLegModel:
         scene_xml: Path | str | None = None,
         *,
         profile: str = PROFILE_12DOF,
+        terrain: TerrainConfig | None = None,
     ) -> None:
         """按自由度配置加载 MJCF，并建立活动关节到稳定观测布局的映射。
 
         参数：
             scene_xml: 可选自定义 MJCF 场景路径；None 时使用 profile 对应的仓库模型。
             profile: "12dof"（默认，固定髋外展）或 "16dof_reference"（上游完整参考）。
+            terrain: 可选TerrainConfig；仅修改本实例floor与四轮碰撞geom的摩擦目标。None保持MJCF原始参数，不修改XML或其它模型实例。
         异常：
             ValueError: profile 未知，或编译后的模型维数与配置不匹配。
         """
@@ -311,6 +314,14 @@ class WheelLegModel:
         self._robot_mass_kg = float(np.sum(
             self.model.body_mass[self._robot_body_ids_array]
         ))
+        self.terrain_config = terrain
+        if terrain is not None:
+            apply_terrain_friction(
+                self.model,
+                terrain,
+                floor_geom_id=self._floor_geom_id,
+                wheel_geom_ids=self._wheel_collision_geom_ids,
+            )
 
         self._verify_actuator_targets()
         self._apply_training_actuators()

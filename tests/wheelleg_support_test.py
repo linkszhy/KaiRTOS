@@ -793,6 +793,52 @@ def test_data_driven_report_consistency() -> None:
               missing_report["verified_conclusions"], ensure_ascii=False
           ),
           "missing RR ground support at initial state: sensitivity refuses to build fake zero-coordinate triangle")
+    # 5) P2：0.50s缺RR时，原fl_lift_com_geometry也必须与敏感性同源失效，不能给5.142mm建议。
+    missing_baseline_rows = copy.deepcopy(original_rows)
+    missing_baseline_experiments = copy.deepcopy(original_experiments)
+    baseline_point = min(
+        missing_baseline_rows["free_lift"],
+        key=lambda row: abs(float(row["time_s"]) - 0.50),
+    )
+    reduced_baseline_mask = int(baseline_point["wheel_support_mask"]) & ~0b1000
+    _apply_mutated_support(baseline_point, reduced_baseline_mask, support_geometry)
+    missing_baseline_report = build(
+        missing_baseline_rows, missing_baseline_experiments
+    )
+    invalid_geometry = missing_baseline_report["fl_lift_com_geometry"]
+    invalid_answer = missing_baseline_report["answers"][
+        "how_should_CoM_adjust_for_FL_lift"
+    ]
+    invalid_sensitivity = missing_baseline_report[
+        "steady_state_com_sensitivity"
+    ]["states"][1]
+    check(invalid_geometry["remaining_triangle_valid"] is False and
+          invalid_geometry["remaining_triangle_area_m2"] is None and
+          invalid_geometry["remaining_triangle_vertices_xy_m"] is None and
+          invalid_geometry["initial_com_margin_m"] is None and
+          invalid_geometry["minimum_inward_shift_m"] is None and
+          invalid_geometry["inward_unit_normal_xy"] is None and
+          invalid_geometry["suggested_shift_m"] is None and
+          invalid_geometry["suggested_com_projection_xy_m"] is None and
+          "shared _build_steady_com_sensitivity" in
+          invalid_geometry["validity_source"] and
+          invalid_sensitivity["id"] == "free_lift_0.50s" and
+          invalid_sensitivity["valid"] is False and
+          invalid_answer["minimum_inward_shift_m"] is None and
+          invalid_answer["inward_unit_normal_xy"] is None and
+          invalid_answer["suggested_5mm_margin_shift_m"] is None and
+          invalid_answer["suggested_com_projection_xy_at_5mm_margin_m"] is None and
+          invalid_answer["status"] ==
+          "undefined_degenerate_remaining_support_geometry" and
+          "no finite S or required inward shift exists" in
+          " ".join(missing_baseline_report["verified_conclusions"]) and
+          "5.142" not in json.dumps(
+              missing_baseline_report["fl_lift_com_geometry"], ensure_ascii=False
+          ) and "5.142" not in json.dumps(
+              missing_baseline_report["answers"]["how_should_CoM_adjust_for_FL_lift"],
+              ensure_ascii=False,
+          ),
+          "P2: missing RR support at0.50s invalidates both sensitivity and fl_lift_com_geometry; no5.142mm recommendation or zero-coordinate triangle")
     print(
         "PASS P1-2 data-driven consistency / changed 8.27->12.27N propagated to JSON/snapshot/text, "
         "opposite FL-load trend refuted hypothesis, FL transient liftoff + shifted max-tilt detected dynamically"

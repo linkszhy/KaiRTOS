@@ -2814,33 +2814,23 @@ def _build_support_analysis(
         ]
         for wheel in (1, 2, 3)
     ]
-    remaining_polygon = support_geometry.compute_polygon(
-        remaining_points, 0b1110
-    )
-    remaining_state = support_geometry.compute_static_stability_margin(
-        remaining_polygon, baseline_com
-    )
-    remaining_margin = remaining_state["stability_margin_m"]
-    inward_normal = _critical_edge_inward_normal(remaining_polygon, baseline_com)
-    required_shift = (
-        max(0.0, -float(remaining_margin))
-        if remaining_margin is not None else None
-    )
     target_margin = 0.005
-    shift_for_target = (
-        max(0.0, target_margin - float(remaining_margin))
-        if remaining_margin is not None else None
-    )
-    suggested_projection = (
-        [
-            baseline_com[0] + inward_normal[0] * shift_for_target,
-            baseline_com[1] + inward_normal[1] * shift_for_target,
-        ]
-        if inward_normal and shift_for_target is not None else None
-    )
     com_sensitivity = _build_steady_com_sensitivity(
         rows_by_name, support_geometry, target_margin_m=target_margin
     )
+    # P2：原fl_lift_com_geometry与敏感性分析共用同一0.50s有效性状态。
+    # FR/RL/RR任一缺有效支撑时，不再直接拿可能为(0,0)的占位坐标构造三角形。
+    baseline_geometry_state = com_sensitivity["states"][1]
+    remaining_margin = baseline_geometry_state["stability_margin_m"]
+    geometry_inward_normal = baseline_geometry_state["inward_unit_normal_xy"]
+    inward_normal = geometry_inward_normal or []
+    required_shift = baseline_geometry_state["minimum_inward_shift_to_boundary_m"]
+    shift_for_target = baseline_geometry_state[
+        "required_shift_for_target_margin_m"
+    ]
+    suggested_projection = baseline_geometry_state[
+        "suggested_com_projection_xy_m"
+    ]
     actual_inward_projection = (
         com_dx * inward_normal[0] + com_dy * inward_normal[1]
         if inward_normal else None
@@ -3015,7 +3005,7 @@ def _build_support_analysis(
     answer_com = {
         "quasi_static_requirement": quasi_requirement,
         "minimum_inward_shift_m": required_shift,
-        "inward_unit_normal_xy": inward_normal,
+        "inward_unit_normal_xy": geometry_inward_normal,
         "suggested_5mm_margin_shift_m": shift_for_target,
         "suggested_com_projection_xy_at_5mm_margin_m": suggested_projection,
         "observed_com_displacement_xy_m": [com_dx, com_dy],
@@ -3235,15 +3225,25 @@ def _build_support_analysis(
             "remaining_wheels": ["FR", "RL", "RR"],
             "initial_stance_time_s": float(baseline_row["time_s"]),
             "initial_com_projection_xy_m": baseline_com,
-            "remaining_triangle_vertices_xy_m": remaining_polygon["vertices"],
-            "remaining_triangle_area_m2": float(remaining_polygon["area_m2"]),
-            "remaining_triangle_valid": bool(remaining_polygon["valid"]),
+            "remaining_triangle_vertices_xy_m": baseline_geometry_state[
+                "remaining_triangle_vertices_xy_m"
+            ],
+            "remaining_triangle_area_m2": baseline_geometry_state[
+                "remaining_triangle_area_m2"
+            ],
+            "remaining_triangle_valid": baseline_geometry_state[
+                "hypothetical_remaining_triangle_valid"
+            ],
             "initial_com_margin_m": remaining_margin,
             "minimum_inward_shift_m": required_shift,
-            "inward_unit_normal_xy": inward_normal,
+            "inward_unit_normal_xy": geometry_inward_normal,
             "suggested_margin_target_m": target_margin,
             "suggested_shift_m": shift_for_target,
             "suggested_com_projection_xy_m": suggested_projection,
+            "validity_source": (
+                "shared _build_steady_com_sensitivity state free_lift_0.50s; "
+                "invalid when any required FR/RL/RR ground support is absent"
+            ),
         },
         "steady_state_com_sensitivity": com_sensitivity,
         "snapshots": snapshots,
