@@ -48,6 +48,55 @@ def sample_observation(index: int = 0) -> SensorObservation:
     )
 
 
+def collect_channel_samples(
+    config: SensorNoiseConfig, seed: int, count: int
+) -> np.ndarray:
+    """对全零候选观测重复apply，按固定16通道顺序收集样本。
+
+    参数：
+        config: 噪声配置。
+        seed: 本地基准种子。
+        count: apply采样次数。
+    返回：
+        shape(count,16)，依次轮速4、力矩4、加速度3、陀螺仪3、姿态2。
+    """
+    model = SensorNoiseModel(config, seed)
+    zero = SensorObservation(
+        time_s=0.0, wheel_velocity_rad_s=(0.0,) * 4,
+        wheel_torque_nm=(0.0,) * 4, imu_acceleration_mps2=(0.0,) * 3,
+        imu_gyroscope_rad_s=(0.0,) * 3, imu_roll_rad=0.0, imu_pitch_rad=0.0,
+    )
+    rows = []
+    for _ in range(count):
+        output = model.apply(zero)
+        rows.append((
+            *output.wheel_velocity_rad_s, *output.wheel_torque_nm,
+            *output.imu_acceleration_mps2, *output.imu_gyroscope_rad_s,
+            output.imu_roll_rad, output.imu_pitch_rad,
+        ))
+    return np.asarray(rows, dtype=np.float64)
+
+
+def _zero_bias_config(**standard_deviations) -> SensorNoiseConfig:
+    """构造固定零偏标准差全0、仅白噪声启用/可覆盖std的配置。
+
+    参数：
+        standard_deviations: 需要覆盖的白噪声std字段。
+    返回：
+        SensorNoiseConfig。
+    """
+    values = {
+        "enabled": True,
+        "wheel_velocity_bias_std_rad_s": 0.0,
+        "wheel_torque_bias_std_nm": 0.0,
+        "accelerometer_bias_std_mps2": 0.0,
+        "gyroscope_bias_std_rad_s": 0.0,
+        "attitude_bias_std_rad": 0.0,
+    }
+    values.update(standard_deviations)
+    return SensorNoiseConfig(**values)
+
+
 def test_n01_n02_disabled_and_zero() -> None:
     """N01默认关闭原对象一致；N02所有标准差含零偏全0完全一致。"""
     original = sample_observation()
@@ -201,6 +250,63 @@ def test_n09_n10_statistics_and_reset_replay() -> None:
           "timestamps/source labels never perturbed")
     check(any(item != ones for item in after_reset),
           "enabled noise actually changes measurements")
+    # 无固定基准种子时不保证重放：reset(None)生成新随机流，文档已明确。
+    unseeded = SensorNoiseModel(SensorNoiseConfig(enabled=True), None)
+    unseeded_before = unseeded.apply(ones)
+    unseeded.reset()
+    unseeded_after = unseeded.apply(ones)
+    check(unseeded_before != unseeded_after and unseeded.seed is None,
+          "seed=None reset generates a new entropy-driven stream, not guaranteed replay")
+
+
+def test_n11_per_channel_statistics() -> None:
+    """N11：16通道逐通道均值/std独立校验，默认标定配置不合并掩盖单通道错误。"""
+    config = _zero_bias_config()
+    sample_count = 10000
+    data = collect_channel_samples(config, 606, sample_count)
+    expected = np.asarray(
+        [0.01] * 4 + [0.02] * 4 + [0.05] * 3 + [0.005] * 3 + [0.002] * 2,
+        dtype=np.float64,
+    )
+    check(data.shape == (sample_count, 16), "16 channels independently sampled")
+    mean = np.mean(data, axis=0)
+    std = np.std(data, axis=0)
+    mean_tolerance = 5.0 * expected / np.sqrt(sample_count) + 1e-12
+    std_tolerance = 8.0 * expected / np.sqrt(2.0 * sample_count) + 1e-12
+    check(np.all(np.abs(mean) <= mean_tolerance) and
+          np.all(np.abs(std - expected) <= std_tolerance),
+          "N11 every one of16 channels mean≈0 and std matches its own configured value")
+
+
+def test_n12_cross_channel_correlation() -> None:
+    """N12：16通道之间Pearson相关系数接近0，白噪声独立。"""
+    config = _zero_bias_config()
+    data = collect_channel_samples(config, 707, 20000)
+    correlation = np.corrcoef(data, rowvar=False)
+    off_diagonal = correlation[~np.eye(16, dtype=bool)]
+    check(np.all(np.isfinite(correlation)) and
+          float(np.max(np.abs(off_diagonal))) < 0.04,
+          "N12 all off-diagonal cross-channel correlations near zero (<0.04)")
+
+
+def test_n13_distinct_std_configuration() -> None:
+    """N13：非默认/不同类型std配置独立验证，各通道按预期通道值缩放。"""
+    config = _zero_bias_config(
+        wheel_velocity_std_rad_s=0.031, wheel_torque_std_nm=0.113,
+        accelerometer_std_mps2=0.237, gyroscope_std_rad_s=0.017,
+        attitude_std_rad=0.009,
+    )
+    sample_count = 20000
+    data = collect_channel_samples(config, 808, sample_count)
+    expected = np.asarray(
+        [0.031] * 4 + [0.113] * 4 + [0.237] * 3 + [0.017] * 3 + [0.009] * 2,
+        dtype=np.float64,
+    )
+    mean = np.mean(data, axis=0)
+    std = np.std(data, axis=0)
+    check(np.all(np.abs(mean) <= 5.0 * expected / np.sqrt(sample_count) + 1e-12) and
+          np.all(np.abs(std - expected) <= 8.0 * expected / np.sqrt(2.0 * sample_count) + 1e-12),
+          "N13 non-default distinct per-channel stds independently verified for all16 channels")
 
 
 def main() -> int:
@@ -210,10 +316,14 @@ def main() -> int:
     test_n05_n06_invalid_config()
     test_n07_n08_no_mutation_and_constant_bias()
     test_n09_n10_statistics_and_reset_replay()
+    test_n11_per_channel_statistics()
+    test_n12_cross_channel_correlation()
+    test_n13_distinct_std_configuration()
     print(
         "PASS D14 N01 disabled / N02 zero / N03 same seed / N04 different seed / "
         "N05 negative / N06 NaN-Inf / N07 no mutation / N08 constant bias / "
-        "N09 10000-sample statistics / N10 reset replay"
+        "N09 10000-sample statistics / N10 reset replay + unseeded new stream / "
+        "N11 per-channel mean-std / N12 cross-channel correlation / N13 distinct stds"
     )
     return 0
 

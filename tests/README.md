@@ -57,4 +57,4 @@ Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.ve
 
 所有命令从项目根目录执行。
 
-D14公开传感器噪声回归：`tests/wheelleg_sensor_noise_test.py`覆盖N01关闭原对象一致/N02全std与零偏为0一致/N03同种子全一致/N04异种子不同/N05负std拒绝/N06NaN-Inf拒绝/N07不改原观测/N08同实验固定零偏不变/N09 10000次白噪声统计/N10 reset同种子重放；已加入make check。F1–F8窗口、周期对齐、45组配对噪声与科研报告在ignored research_private/和results中，不公开数据/结论。
+D14公开传感器噪声回归：`tests/wheelleg_sensor_noise_test.py`覆盖N01关闭原对象一致/N02全std与零偏为0一致/N03同种子全一致/N04异种子不同/N05负std拒绝/N06NaN-Inf拒绝/N07不改原观测/N08同实验固定零偏不变/N09 10000次白噪声统计/N10 reset同种子重放且seed=None reset生成新随机流/N11逐16通道逐通道均值与std/N12通道间Pearson相关近0/N13非默认独立std配置逐通道校验；已加入make check。F1–F8窗口、周期对齐、45组配对噪声与科研报告在ignored research_private/和results中，不公开数据/结论。

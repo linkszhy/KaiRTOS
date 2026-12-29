@@ -75,8 +75,9 @@ class SensorNoiseModel:
     """状态化噪声模型：每实验bias一次生成，每次apply采样新白噪声。
 
     使用numpy.random.default_rng本地生成器，不读写全局随机数状态。
-    固定种子与固定apply调用顺序可完全重放；同种子、同环境不同动作应各自创建模型，
-    这样通道、周期顺序一致时三条动作共享同一噪声实现。
+    构造时提供固定基准种子且apply调用顺序一致时可完全重放。若构造/reset后
+    基准种子为None，则每次reset使用新的熵源随机流，不能保证精确重放。
+    同种子、同环境不同动作应各自创建模型，通道与周期顺序一致时共享同一噪声实现。
     """
 
     CHANNEL_SHAPES = {
@@ -92,7 +93,8 @@ class SensorNoiseModel:
 
         参数：
             config: SensorNoiseConfig；默认关闭。
-            seed: 本地numpy Generator种子；None时不保证跨进程可复现。
+            seed: 本地numpy Generator基准种子；None时由numpy熵源产生随机流，
+                不保证跨运行或跨reset可复现。
         异常：
             TypeError: config不是SensorNoiseConfig。
             ValueError: seed非法。
@@ -152,7 +154,9 @@ class SensorNoiseModel:
         """从实验起点重置：重新生成零偏并重置白噪声序列。
 
         参数：
-            seed: 新基准种子；None时复用当前基准种子，以重放完全相同的实验。
+            seed: 新基准种子；None时复用当前基准种子。只有基准种子为非None整数时
+                才保证精确重放；若构造/当前基准种子也是None，每次reset会生成新的
+                随机流，不保证与上次相同。
         异常：
             ValueError: seed非法。
         """
