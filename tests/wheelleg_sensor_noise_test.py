@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from hal.sim.wheelleg.sensor_noise import (  # noqa: E402
-    SensorNoiseConfig, SensorNoiseModel,
+    SensorNoiseConfig, SensorNoiseModel, validate_sensor_observation,
 )
 from hal.sim.wheelleg.sensor_observation import SensorObservation  # noqa: E402
 
@@ -309,6 +309,92 @@ def test_n13_distinct_std_configuration() -> None:
           "N13 non-default distinct per-channel stds independently verified for all16 channels")
 
 
+def test_n14_abnormal_vector_dimensions_rejected() -> None:
+    """N14：四轮/三轴异常长度或嵌套维度在噪声模型入口默认拒绝，不广播补齐。"""
+    original = sample_observation()
+    malformed = [
+        ("wheel_velocity_rad_s", (1.0,)),
+        ("wheel_velocity_rad_s", (1.0, 2.0, 3.0, 4.0, 5.0)),
+        ("wheel_torque_nm", (0.1, 0.2, 0.3)),
+        ("imu_acceleration_mps2", (0.5, -0.2)),
+        ("imu_acceleration_mps2", ((1.0, 2.0), (3.0, 4.0))),
+        ("imu_gyroscope_rad_s", (0.01, 0.02, 0.03, 0.04)),
+    ]
+    for field_name, bad_value in malformed:
+        bad_observation = replace(original, **{field_name: bad_value})
+        try:
+            validate_sensor_observation(bad_observation)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"N14 malformed {field_name} shape accepted by validator")
+        for enabled in (False, True):
+            model = SensorNoiseModel(SensorNoiseConfig(enabled=enabled), 909)
+            try:
+                model.apply(bad_observation)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"N14 malformed {field_name} silently broadcast (enabled={enabled})"
+                )
+    check(validate_sensor_observation(original) is None,
+          "N14 valid four-wheel/three-axis observation passes validation")
+
+
+def test_n15_nonfinite_default_reject_and_explicit_fault_path() -> None:
+    """N15：NaN/Inf默认拒绝；仅显式故障注入路径跳过有限性检查且保留非有限值。"""
+    original = sample_observation()
+    cases = [
+        ("wheel_velocity_rad_s", (math.nan, 2.0, 3.0, 4.0)),
+        ("wheel_torque_nm", (0.1, math.inf, 0.3, 0.4)),
+        ("imu_acceleration_mps2", (0.5, -math.inf, 9.0)),
+        ("imu_gyroscope_rad_s", (0.01, 0.02, math.nan)),
+        ("imu_roll_rad", math.nan),
+        ("imu_pitch_rad", math.inf),
+        ("time_s", math.nan),
+        ("time_s", math.inf),
+    ]
+    disabled = SensorNoiseModel(SensorNoiseConfig(enabled=False), 1001)
+    enabled = SensorNoiseModel(SensorNoiseConfig(enabled=True), 1001)
+    for field_name, bad_value in cases:
+        bad_observation = replace(original, **{field_name: bad_value})
+        for action in (
+            lambda: validate_sensor_observation(bad_observation),
+            lambda: disabled.apply(bad_observation),
+            lambda: enabled.apply(bad_observation),
+        ):
+            try:
+                action()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"N15 default path accepted non-finite {field_name}={bad_value!r}"
+                )
+        # 独立、显式的科研故障注入路径：维度仍有效，只跳过有限性检查。
+        check(validate_sensor_observation(
+            bad_observation, allow_nonfinite_fault_injection=True) is None and
+              disabled.apply(
+                  bad_observation, allow_nonfinite_fault_injection=True
+              ) is bad_observation,
+              f"N15 explicit fault path preserves original non-finite {field_name}")
+    injected = replace(original, wheel_velocity_rad_s=(math.nan, 2.0, 3.0, 4.0))
+    output = enabled.apply(injected, allow_nonfinite_fault_injection=True)
+    check(math.isnan(output.wheel_velocity_rad_s[0]) and
+          all(math.isfinite(value) for value in output.wheel_velocity_rad_s[1:]),
+          "N15 enabled noise model with explicit fault opt-in does not mask injected NaN")
+    try:
+        validate_sensor_observation(
+            replace(injected, wheel_velocity_rad_s=(math.nan,)),
+            allow_nonfinite_fault_injection=True,
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("N15 fault-injection opt-in still must reject malformed dimensions")
+
+
 def main() -> int:
     """运行N01–N10公开回归，不读取私有实验数据。"""
     test_n01_n02_disabled_and_zero()
@@ -319,11 +405,14 @@ def main() -> int:
     test_n11_per_channel_statistics()
     test_n12_cross_channel_correlation()
     test_n13_distinct_std_configuration()
+    test_n14_abnormal_vector_dimensions_rejected()
+    test_n15_nonfinite_default_reject_and_explicit_fault_path()
     print(
         "PASS D14 N01 disabled / N02 zero / N03 same seed / N04 different seed / "
         "N05 negative / N06 NaN-Inf / N07 no mutation / N08 constant bias / "
         "N09 10000-sample statistics / N10 reset replay + unseeded new stream / "
-        "N11 per-channel mean-std / N12 cross-channel correlation / N13 distinct stds"
+        "N11 per-channel mean-std / N12 cross-channel correlation / N13 distinct stds / "
+        "N14 abnormal dimensions rejected / N15 NaN-Inf rejected with explicit fault path"
     )
     return 0
 

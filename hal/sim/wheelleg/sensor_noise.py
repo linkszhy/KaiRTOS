@@ -71,6 +71,95 @@ def _validate_seed(seed: int | None) -> None:
         raise ValueError("seed must be non-negative")
 
 
+def _validate_vector(value, name: str, expected_length: int) -> None:
+    """运行时验证传感器向量为一维、精确长度且元素可转float。
+
+    参数：
+        value: 待验证的tuple/list/ndarray等名义向量。
+        name: 字段名，用于可定位错误。
+        expected_length: 必须精确匹配的长度。
+    异常：
+        TypeError: 非数值/非法容器或bool元素。
+        ValueError: 非一维、长度不符或无法转换float。
+    """
+    if isinstance(value, (str, bytes, dict)):
+        raise TypeError(f"{name} must be a numeric vector")
+    try:
+        array = np.asarray(value)
+    except Exception as error:
+        raise TypeError(f"{name} must be a numeric vector") from error
+    if array.dtype.kind == "b":
+        raise TypeError(f"{name} must contain numeric values, not bool")
+    if array.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional, got ndim={array.ndim}")
+    if array.shape[0] != expected_length:
+        raise ValueError(
+            f"{name} must have length {expected_length}, got {array.shape[0]}"
+        )
+    try:
+        numeric = array.astype(np.float64)
+    except (TypeError, ValueError) as error:
+        raise TypeError(f"{name} must contain numeric values") from error
+    if numeric.ndim != 1 or numeric.shape[0] != expected_length:
+        raise ValueError(f"{name} must remain a one-dimensional vector")
+
+
+def _validate_scalar(value, name: str) -> None:
+    """运行时验证标量字段为实数类型而非数组/bool/字符串。
+
+    参数：
+        value: 待验证标量。
+        name: 字段名。
+    异常：
+        TypeError: 非实数值或bool。
+    """
+    if isinstance(value, bool) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be a real scalar")
+
+
+def validate_sensor_observation(
+    observation: SensorObservation, *, allow_nonfinite_fault_injection: bool = False
+) -> None:
+    """在噪声模型入口验证运行类型、四轮/三轴维度、有限标量时间与全部有限值。
+
+    参数：
+        observation: 待验证候选观测。
+        allow_nonfinite_fault_injection: 仅独立故障注入测试可显式True，
+            跳过有限性检查但保留类型/维度校验；正常科研噪声路径默认False。
+    异常：
+        TypeError: 输入类型/通道类型非法。
+        ValueError: 向量长度/维度非法，或默认路径含NaN/Inf。
+    """
+    if not isinstance(observation, SensorObservation):
+        raise TypeError("observation must be SensorObservation")
+    vector_requirements = (
+        ("wheel_velocity_rad_s", 4),
+        ("wheel_torque_nm", 4),
+        ("imu_acceleration_mps2", 3),
+        ("imu_gyroscope_rad_s", 3),
+    )
+    for name, expected_length in vector_requirements:
+        _validate_vector(getattr(observation, name), name, expected_length)
+    for name in ("imu_roll_rad", "imu_pitch_rad", "time_s"):
+        _validate_scalar(getattr(observation, name), name)
+    if not isinstance(observation.source_label, str) or not observation.source_label:
+        raise TypeError("source_label must be a non-empty string")
+    if allow_nonfinite_fault_injection:
+        return
+    for name, _expected_length in vector_requirements:
+        try:
+            numeric = np.asarray(getattr(observation, name), dtype=np.float64)
+        except (TypeError, ValueError) as error:
+            raise TypeError(f"{name} must contain real numbers") from error
+        if not np.all(np.isfinite(numeric)):
+            raise ValueError(f"{name} contains NaN or Inf")
+    for name in ("imu_roll_rad", "imu_pitch_rad", "time_s"):
+        if not math.isfinite(float(getattr(observation, name))):
+            raise ValueError(f"{name} must be finite")
+
+
 class SensorNoiseModel:
     """状态化噪声模型：每实验bias一次生成，每次apply采样新白噪声。
 
@@ -166,19 +255,26 @@ class SensorNoiseModel:
         self._rng = np.random.default_rng(self._base_seed)
         self._bias = self._draw_bias()
 
-    def apply(self, observation: SensorObservation) -> SensorObservation:
+    def apply(
+        self, observation: SensorObservation, *,
+        allow_nonfinite_fault_injection: bool = False,
+    ) -> SensorObservation:
         """对一份候选观测注入白噪声与本次实验固定零偏，不修改输入。
 
         参数：
             observation: 原始冻结SensorObservation。
+            allow_nonfinite_fault_injection: 仅独立故障注入测试可显式True；
+                默认False严格拒绝异常维度及NaN/Inf，不静默广播或掩盖上游故障。
         返回：
             enabled=False时原对象；否则新SensorObservation。
             时间戳、source_label、四轮独立采样顺序和通道映射不变。
         异常：
-            TypeError: 输入不是SensorObservation。
+            TypeError/ValueError: 输入类型、向量长度/维度或非有限值非法。
         """
-        if not isinstance(observation, SensorObservation):
-            raise TypeError("observation must be SensorObservation")
+        validate_sensor_observation(
+            observation,
+            allow_nonfinite_fault_injection=allow_nonfinite_fault_injection,
+        )
         if not self._config.enabled:
             return observation
         config = self._config
