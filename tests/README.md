@@ -56,3 +56,5 @@ Day 7 关节跟踪回归：`tests/wheelleg_joint_tracking_test.cpp` 验证默认
 Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.venv/pyvenv.cfg`。若 `uv` 把 `home` 指向 `WindowsApps` 下的商店 Python 别名，启动器可能在连续子进程间偶发返回 101（`Unable to create process using ...`）；脚本会把 `home` 改成 `py` 启动器找到的同主次版本稳定安装目录，并用虚拟环境 `python.exe` 探测一次。修复失败会恢复原 `pyvenv.cfg`，运行命令只重试一次 101，不改变测试断言或验收标准。
 
 所有命令从项目根目录执行。
+
+D14公开传感器噪声回归：`tests/wheelleg_sensor_noise_test.py`覆盖N01关闭原对象一致/N02全std与零偏为0一致/N03同种子全一致/N04异种子不同/N05负std拒绝/N06NaN-Inf拒绝/N07不改原观测/N08同实验固定零偏不变/N09 10000次白噪声统计/N10 reset同种子重放；已加入make check。F1–F8窗口、周期对齐、45组配对噪声与科研报告在ignored research_private/和results中，不公开数据/结论。

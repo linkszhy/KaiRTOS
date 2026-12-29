@@ -1,0 +1,221 @@
+"""D14 通用传感器测量噪声模型：固定零偏+逐周期白噪声，仅供辨识侧离线注入。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+
+import numpy as np
+
+from .sensor_observation import SensorObservation
+
+
+@dataclass(frozen=True)
+class SensorNoiseConfig:
+    """传感器各通道白噪声与慢变固定零偏假设参数；默认完全关闭。
+
+    字段：
+        enabled: 是否注入噪声；False时apply返回原观测对象，历史实验不变。
+        wheel_velocity_std_rad_s: 四轮轮速逐周期白噪声标准差，rad/s。
+        wheel_torque_std_nm: 四轮力矩白噪声标准差，N*m。
+        accelerometer_std_mps2: 三轴加速度计白噪声标准差，m/s^2。
+        gyroscope_std_rad_s: 三轴陀螺仪白噪声标准差，rad/s。
+        attitude_std_rad: roll/pitch白噪声标准差，rad。
+        wheel_velocity_bias_std_rad_s: 每次实验每轮固定零偏标准差，rad/s。
+        wheel_torque_bias_std_nm: 每次实验每轮固定零偏标准差，N*m。
+        accelerometer_bias_std_mps2: 每次实验每轴固定零偏标准差，m/s^2。
+        gyroscope_bias_std_rad_s: 每次实验每轴固定零偏标准差，rad/s。
+        attitude_bias_std_rad: 每次实验roll/pitch固定零偏标准差，rad。
+    """
+
+    enabled: bool = False
+    wheel_velocity_std_rad_s: float = 0.01
+    wheel_torque_std_nm: float = 0.02
+    accelerometer_std_mps2: float = 0.05
+    gyroscope_std_rad_s: float = 0.005
+    attitude_std_rad: float = 0.002
+    wheel_velocity_bias_std_rad_s: float = 0.002
+    wheel_torque_bias_std_nm: float = 0.005
+    accelerometer_bias_std_mps2: float = 0.02
+    gyroscope_bias_std_rad_s: float = 0.001
+    attitude_bias_std_rad: float = 0.001
+
+    def __post_init__(self) -> None:
+        """校验enabled为bool且所有标准差有限非负，拒绝bool伪装数值。"""
+        if not isinstance(self.enabled, bool):
+            raise ValueError("enabled must be bool")
+        for name in self.__dataclass_fields__:
+            if name == "enabled":
+                continue
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{name} must be a real number")
+            numeric = float(value)
+            if not math.isfinite(numeric) or numeric < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+
+
+def _validate_seed(seed: int | None) -> None:
+    """校验本地随机种子类型；None允许由default_rng产生独立流但不用于复现归档。
+
+    参数：
+        seed: 非负整数或None。
+    异常：
+        ValueError: bool/非整数/负数。
+    """
+    if seed is None:
+        return
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError("seed must be a non-negative integer or None")
+    if int(seed) < 0:
+        raise ValueError("seed must be non-negative")
+
+
+class SensorNoiseModel:
+    """状态化噪声模型：每实验bias一次生成，每次apply采样新白噪声。
+
+    使用numpy.random.default_rng本地生成器，不读写全局随机数状态。
+    固定种子与固定apply调用顺序可完全重放；同种子、同环境不同动作应各自创建模型，
+    这样通道、周期顺序一致时三条动作共享同一噪声实现。
+    """
+
+    CHANNEL_SHAPES = {
+        "wheel_velocity": 4,
+        "wheel_torque": 4,
+        "accelerometer": 3,
+        "gyroscope": 3,
+        "attitude": 2,
+    }
+
+    def __init__(self, config: SensorNoiseConfig, seed: int | None = None) -> None:
+        """保存配置并初始化实验级固定零偏。
+
+        参数：
+            config: SensorNoiseConfig；默认关闭。
+            seed: 本地numpy Generator种子；None时不保证跨进程可复现。
+        异常：
+            TypeError: config不是SensorNoiseConfig。
+            ValueError: seed非法。
+        """
+        if not isinstance(config, SensorNoiseConfig):
+            raise TypeError("config must be SensorNoiseConfig")
+        _validate_seed(seed)
+        self._config = config
+        self._base_seed = None if seed is None else int(seed)
+        self._rng = np.random.default_rng(self._base_seed)
+        self._bias = self._draw_bias()
+
+    @property
+    def config(self) -> SensorNoiseConfig:
+        """返回不可变配置。"""
+        return self._config
+
+    @property
+    def seed(self) -> int | None:
+        """返回构造/reset使用的本地基准种子。"""
+        return self._base_seed
+
+    @property
+    def bias(self) -> dict[str, tuple[float, ...]]:
+        """返回当前实验固定零偏只读副本，按通道和通道内索引排列。"""
+        return {
+            name: tuple(float(value) for value in values)
+            for name, values in self._bias.items()
+        }
+
+    def _draw_bias(self) -> dict[str, np.ndarray]:
+        """按固定通道顺序从本地RNG抽取一次实验固定零偏。
+
+        返回：
+            通道名到shape(n,)的标准差缩放零偏数组。
+        """
+        config = self._config
+        return {
+            "wheel_velocity": self._rng.normal(
+                0.0, config.wheel_velocity_bias_std_rad_s, 4
+            ),
+            "wheel_torque": self._rng.normal(
+                0.0, config.wheel_torque_bias_std_nm, 4
+            ),
+            "accelerometer": self._rng.normal(
+                0.0, config.accelerometer_bias_std_mps2, 3
+            ),
+            "gyroscope": self._rng.normal(
+                0.0, config.gyroscope_bias_std_rad_s, 3
+            ),
+            "attitude": self._rng.normal(
+                0.0, config.attitude_bias_std_rad, 2
+            ),
+        }
+
+    def reset(self, seed: int | None = None) -> None:
+        """从实验起点重置：重新生成零偏并重置白噪声序列。
+
+        参数：
+            seed: 新基准种子；None时复用当前基准种子，以重放完全相同的实验。
+        异常：
+            ValueError: seed非法。
+        """
+        _validate_seed(seed)
+        if seed is not None:
+            self._base_seed = int(seed)
+        self._rng = np.random.default_rng(self._base_seed)
+        self._bias = self._draw_bias()
+
+    def apply(self, observation: SensorObservation) -> SensorObservation:
+        """对一份候选观测注入白噪声与本次实验固定零偏，不修改输入。
+
+        参数：
+            observation: 原始冻结SensorObservation。
+        返回：
+            enabled=False时原对象；否则新SensorObservation。
+            时间戳、source_label、四轮独立采样顺序和通道映射不变。
+        异常：
+            TypeError: 输入不是SensorObservation。
+        """
+        if not isinstance(observation, SensorObservation):
+            raise TypeError("observation must be SensorObservation")
+        if not self._config.enabled:
+            return observation
+        config = self._config
+        rng = self._rng
+        wheel_velocity_noise = rng.normal(
+            0.0, config.wheel_velocity_std_rad_s, 4
+        )
+        wheel_torque_noise = rng.normal(
+            0.0, config.wheel_torque_std_nm, 4
+        )
+        acceleration_noise = rng.normal(
+            0.0, config.accelerometer_std_mps2, 3
+        )
+        gyroscope_noise = rng.normal(
+            0.0, config.gyroscope_std_rad_s, 3
+        )
+        attitude_noise = rng.normal(
+            0.0, config.attitude_std_rad, 2
+        )
+        noisy_velocity = np.asarray(
+            observation.wheel_velocity_rad_s, dtype=np.float64
+        ) + self._bias["wheel_velocity"] + wheel_velocity_noise
+        noisy_torque = np.asarray(
+            observation.wheel_torque_nm, dtype=np.float64
+        ) + self._bias["wheel_torque"] + wheel_torque_noise
+        noisy_acceleration = np.asarray(
+            observation.imu_acceleration_mps2, dtype=np.float64
+        ) + self._bias["accelerometer"] + acceleration_noise
+        noisy_gyroscope = np.asarray(
+            observation.imu_gyroscope_rad_s, dtype=np.float64
+        ) + self._bias["gyroscope"] + gyroscope_noise
+        noisy_attitude = np.array(
+            [observation.imu_roll_rad, observation.imu_pitch_rad],
+            dtype=np.float64,
+        ) + self._bias["attitude"] + attitude_noise
+        return replace(
+            observation,
+            wheel_velocity_rad_s=tuple(float(v) for v in noisy_velocity),
+            wheel_torque_nm=tuple(float(v) for v in noisy_torque),
+            imu_acceleration_mps2=tuple(float(v) for v in noisy_acceleration),
+            imu_gyroscope_rad_s=tuple(float(v) for v in noisy_gyroscope),
+            imu_roll_rad=float(noisy_attitude[0]),
+            imu_pitch_rad=float(noisy_attitude[1]),
+        )

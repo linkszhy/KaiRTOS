@@ -1,0 +1,222 @@
+"""D14公开噪声模型回归 N01–N10：本地RNG、固定零偏、逐周期白噪声、不修改原观测。"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import math
+from pathlib import Path
+import sys
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from hal.sim.wheelleg.sensor_noise import (  # noqa: E402
+    SensorNoiseConfig, SensorNoiseModel,
+)
+from hal.sim.wheelleg.sensor_observation import SensorObservation  # noqa: E402
+
+
+def check(condition: bool, message: str) -> None:
+    """断言条件，否则抛AssertionError。
+
+    参数：
+        condition: 待检查条件。
+        message: 失败说明。
+    """
+    if not condition:
+        raise AssertionError(message)
+
+
+def sample_observation(index: int = 0) -> SensorObservation:
+    """构造确定性冻结候选观测夹具。
+
+    参数：
+        index: 周期索引，用于微调轮速。
+    返回：
+        SensorObservation。
+    """
+    return SensorObservation(
+        time_s=0.02 * index,
+        wheel_velocity_rad_s=(1.0, 2.0, 3.0, 4.0 + 0.001 * index),
+        wheel_torque_nm=(0.1, 0.2, 0.3, 0.4),
+        imu_acceleration_mps2=(0.5, -0.2, 9.0),
+        imu_gyroscope_rad_s=(0.01, 0.02, 0.03),
+        imu_roll_rad=0.04, imu_pitch_rad=-0.05,
+        source_label="synthetic_public_test_candidate",
+    )
+
+
+def test_n01_n02_disabled_and_zero() -> None:
+    """N01默认关闭原对象一致；N02所有标准差含零偏全0完全一致。"""
+    original = sample_observation()
+    disabled = SensorNoiseModel(SensorNoiseConfig(), 101)
+    check(disabled.apply(original) is original,
+          "N01 disabled returns exact original observation")
+    # 字段名后缀混合，直接显式列举保证所有10个std参数归零。
+    zero_config = SensorNoiseConfig(
+        enabled=True,
+        wheel_velocity_std_rad_s=0.0, wheel_torque_std_nm=0.0,
+        accelerometer_std_mps2=0.0, gyroscope_std_rad_s=0.0,
+        attitude_std_rad=0.0, wheel_velocity_bias_std_rad_s=0.0,
+        wheel_torque_bias_std_nm=0.0, accelerometer_bias_std_mps2=0.0,
+        gyroscope_bias_std_rad_s=0.0, attitude_bias_std_rad=0.0,
+    )
+    zero_model = SensorNoiseModel(zero_config, 101)
+    output = zero_model.apply(original)
+    check(output == original and output is not original and
+          output.time_s == original.time_s and
+          output.source_label == original.source_label,
+          "N02 zero white/bias std yields field-identical observation, preserves time/source")
+
+
+def test_n03_n04_seed_reproducibility_and_difference() -> None:
+    """N03相同种子全输出一致；N04不同种子存在差异。"""
+    config = SensorNoiseConfig(enabled=True)
+    first = SensorNoiseModel(config, 101)
+    second = SensorNoiseModel(config, 101)
+    other = SensorNoiseModel(config, 202)
+    for index in range(8):
+        observation = sample_observation(index)
+        a, b, c = first.apply(observation), second.apply(observation), other.apply(observation)
+        check(a == b, "N03 same seed all outputs identical across models/cycles")
+        check(a != c, "N04 different seed output differs")
+    check(first.bias == second.bias and first.bias != other.bias,
+          "N03/N04 fixed bias also follows local seed")
+
+
+def test_n05_n06_invalid_config() -> None:
+    """N05负标准差拒绝；N06 NaN/Inf拒绝。"""
+    for field_name in SensorNoiseConfig.__dataclass_fields__:
+        if field_name == "enabled":
+            continue
+        for bad in (-0.001, math.nan, math.inf, -math.inf):
+            try:
+                SensorNoiseConfig(**{field_name: bad})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"N05/N06 invalid {field_name}={bad} accepted")
+    for bad_seed in (True, 1.5, -1, "101"):
+        try:
+            SensorNoiseModel(SensorNoiseConfig(enabled=True), bad_seed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid local seed accepted: {bad_seed!r}")
+
+
+def test_n07_n08_no_mutation_and_constant_bias() -> None:
+    """N07输出修改不影响原观测；N08一次实验内固定零偏不变。"""
+    original = sample_observation()
+    snapshot = original
+    config = SensorNoiseConfig(
+        enabled=True, wheel_velocity_std_rad_s=0.0, wheel_torque_std_nm=0.0,
+        accelerometer_std_mps2=0.0, gyroscope_std_rad_s=0.0,
+        attitude_std_rad=0.0,
+    )
+    model = SensorNoiseModel(config, 303)
+    check(original == snapshot, "N07 input observation unchanged")
+    outputs = [model.apply(original) for _ in range(12)]
+    check(original == snapshot and all(item is not original for item in outputs),
+          "N07 frozen original never mutated")
+    first_deltas = (
+        np.asarray(outputs[0].wheel_velocity_rad_s) - np.asarray(original.wheel_velocity_rad_s),
+        np.asarray(outputs[0].wheel_torque_nm) - np.asarray(original.wheel_torque_nm),
+        np.asarray(outputs[0].imu_acceleration_mps2) - np.asarray(original.imu_acceleration_mps2),
+        np.asarray(outputs[0].imu_gyroscope_rad_s) - np.asarray(original.imu_gyroscope_rad_s),
+        np.asarray([outputs[0].imu_roll_rad - original.imu_roll_rad,
+                    outputs[0].imu_pitch_rad - original.imu_pitch_rad]),
+    )
+    for index in range(1, len(outputs)):
+        next_deltas = (
+            np.asarray(outputs[index].wheel_velocity_rad_s) - np.asarray(original.wheel_velocity_rad_s),
+            np.asarray(outputs[index].wheel_torque_nm) - np.asarray(original.wheel_torque_nm),
+            np.asarray(outputs[index].imu_acceleration_mps2) - np.asarray(original.imu_acceleration_mps2),
+            np.asarray(outputs[index].imu_gyroscope_rad_s) - np.asarray(original.imu_gyroscope_rad_s),
+            np.asarray([outputs[index].imu_roll_rad - original.imu_roll_rad,
+                        outputs[index].imu_pitch_rad - original.imu_pitch_rad]),
+        )
+        check(all(np.array_equal(a, b) for a, b in zip(first_deltas, next_deltas)),
+              "N08 zero white noise leaves exactly constant fixed bias within one experiment")
+    bias = model.bias
+    check(np.allclose(first_deltas[0], bias["wheel_velocity"], atol=1e-15, rtol=0) and
+          np.allclose(first_deltas[1], bias["wheel_torque"], atol=1e-15, rtol=0) and
+          np.allclose(first_deltas[2], bias["accelerometer"], atol=1e-15, rtol=0) and
+          np.allclose(first_deltas[3], bias["gyroscope"], atol=1e-15, rtol=0) and
+          np.allclose(first_deltas[4], bias["attitude"], atol=1e-15, rtol=0),
+          "N08 offset equals exposed experiment-fixed bias for every channel")
+
+
+def test_n09_n10_statistics_and_reset_replay() -> None:
+    """N09 10000次白噪声均值/标准差符合预期；N10 reset同种子逐位重放。"""
+    noise_only = SensorNoiseConfig(
+        enabled=True, wheel_velocity_std_rad_s=1.0,
+        wheel_torque_std_nm=1.0, accelerometer_std_mps2=1.0,
+        gyroscope_std_rad_s=1.0, attitude_std_rad=1.0,
+        wheel_velocity_bias_std_rad_s=0.0, wheel_torque_bias_std_nm=0.0,
+        accelerometer_bias_std_mps2=0.0, gyroscope_bias_std_rad_s=0.0,
+        attitude_bias_std_rad=0.0,
+    )
+    model = SensorNoiseModel(noise_only, 404)
+    base = SensorObservation(
+        time_s=0.0, wheel_velocity_rad_s=(0.0, 0.0, 0.0, 0.0),
+        wheel_torque_nm=(0.0, 0.0, 0.0, 0.0),
+        imu_acceleration_mps2=(0.0, 0.0, 0.0),
+        imu_gyroscope_rad_s=(0.0, 0.0, 0.0),
+        imu_roll_rad=0.0, imu_pitch_rad=0.0,
+    )
+    values = []
+    for _ in range(10000):
+        output = model.apply(base)
+        values.extend((
+            *output.wheel_velocity_rad_s, *output.wheel_torque_nm,
+            *output.imu_acceleration_mps2, *output.imu_gyroscope_rad_s,
+            output.imu_roll_rad, output.imu_pitch_rad,
+        ))
+    samples = np.asarray(values, dtype=np.float64)
+    check(abs(float(np.mean(samples))) < 0.02 and
+          abs(float(np.std(samples)) - 1.0) < 0.02,
+          "N09 10000 samples: zero-bias unit-std channel mean≈0 and std≈1")
+    ones = SensorObservation(
+        time_s=1.25, wheel_velocity_rad_s=(1.0, 1.0, 1.0, 1.0),
+        wheel_torque_nm=(2.0, 2.0, 2.0, 2.0),
+        imu_acceleration_mps2=(3.0, 3.0, 3.0),
+        imu_gyroscope_rad_s=(4.0, 4.0, 4.0),
+        imu_roll_rad=5.0, imu_pitch_rad=6.0,
+        source_label="replay_source_label",
+    )
+    model.reset(505)
+    before_reset = [model.apply(ones) for _ in range(6)]
+    model.reset(505)
+    after_reset = [model.apply(ones) for _ in range(6)]
+    check(before_reset == after_reset, "N10 reset same seed replays all six outputs exactly")
+    model.reset()
+    replayed_without_new_seed = [model.apply(ones) for _ in range(6)]
+    check(after_reset == replayed_without_new_seed,
+          "N10 reset(None) reuses current seed for exact replay")
+    check(all(item.time_s == ones.time_s and item.source_label == ones.source_label
+              for item in after_reset),
+          "timestamps/source labels never perturbed")
+    check(any(item != ones for item in after_reset),
+          "enabled noise actually changes measurements")
+
+
+def main() -> int:
+    """运行N01–N10公开回归，不读取私有实验数据。"""
+    test_n01_n02_disabled_and_zero()
+    test_n03_n04_seed_reproducibility_and_difference()
+    test_n05_n06_invalid_config()
+    test_n07_n08_no_mutation_and_constant_bias()
+    test_n09_n10_statistics_and_reset_replay()
+    print(
+        "PASS D14 N01 disabled / N02 zero / N03 same seed / N04 different seed / "
+        "N05 negative / N06 NaN-Inf / N07 no mutation / N08 constant bias / "
+        "N09 10000-sample statistics / N10 reset replay"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

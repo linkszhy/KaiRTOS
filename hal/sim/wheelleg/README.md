@@ -113,6 +113,7 @@ python3 -m hal.sim.wheelleg --seconds 3 --vx 0.2 --delay-ms 40 --csv results/whe
 | [terrain.py](terrain.py) | D13公开：frozen `TerrainConfig`(滑动/扭转/滚动)，0.2/0.5/0.9预设，非负有限校验；仅指定实例floor+四轮geom应用并从`data.contact.friction`读取实际摩擦 | 整改：逐接触返回min_friction/max_friction/max_absolute_error/all_contacts_match及逐轮min/误差；单轮0.9异常不被聚合min掩盖。
 | [sensor_observation.py](sensor_observation.py) | D13公开：冻结候选观测接口；编码器轮速/电机反馈力矩/IMU加速度陀螺仪代理/roll-pitch，全部仿真代理显式标记，不含摩擦/接触力真值 |
 | [probe.py](probe.py) | D13公开：C++固定容量波形C ABI的Python适配；外部时间、三种模式、stop/reset/非法配置拒绝 | 整改：ProbeMode进入C ABI前拒绝bool/float/越界整数；私有共享库缺失给明确依赖提示。
+| [sensor_noise.py](sensor_noise.py) | D14公开：冻结`SensorNoiseConfig`默认关闭，所有噪声/零偏std有限非负校验；`SensorNoiseModel(config,seed)`用本地`numpy.random.default_rng`，每实验固定零偏一次+逐周期白噪声，四轮/三轴独立采样，返回新冻结`SensorObservation`，不改时间戳/来源/原观测 |
 | [support_geometry.py](support_geometry.py) | D12 C ABI适配器：`SupportGeometryAdapter.compute_polygon()`四/三/线/点/空退化凸包，`compute_static_stability_margin()`内正外负S；核心算法在C++共享库，Python不依赖MuJoCo |
 | [cpp_controller.py](cpp_controller.py) | v0.1 旧 C ABI 适配，保留对照 |
 | [unified_controller.py](unified_controller.py) | 新统一 C ABI 适配：原始观测、状态估计、动作、诊断与句柄生命周期 |

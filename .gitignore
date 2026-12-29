@@ -23,3 +23,5 @@ Thumbs.db
 /docs/architecture/wheelleg_active_probing.md
 /build_wheelleg_probe.ps1
 /tests/private/
+# D14 private research workspace (strategy/features/noise experiments): independent local VCS.
+/research_private/

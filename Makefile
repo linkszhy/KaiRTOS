@@ -47,6 +47,7 @@ check: c-test all wheelleg-controller-test wheelleg-kinematics-test
 	$(PYTHON) tests/wheelleg_model_test.py
 	$(PYTHON) tests/wheelleg_sim_test.py
 	$(PYTHON) tests/wheelleg_probe_test.py
+	$(PYTHON) tests/wheelleg_sensor_noise_test.py
 clean:
 	rm -rf build
 
@@ -83,6 +84,10 @@ $(PROBE_TEST): tests/private/wheelleg_probe_private_test.cpp controllers/wheelle
 
 wheelleg-probe-test:
 	$(PYTHON) tests/wheelleg_probe_test.py
+
+.PHONY: wheelleg-sensor-noise-test
+wheelleg-sensor-noise-test:
+	$(PYTHON) tests/wheelleg_sensor_noise_test.py
 
 wheelleg-probe-private-test:
 	@if [ ! -f controllers/wheelleg/probe.cpp ] || [ ! -f tests/private/wheelleg_probe_private_test.cpp ] || [ ! -f tests/private/wheelleg_probe_private_test.py ]; then echo "D13 private probe strategy/tests are not present in this public checkout. They are intentionally kept only in the private workspace; restore them under controllers/wheelleg/probe.cpp and tests/private/ before running."; exit 1; fi
