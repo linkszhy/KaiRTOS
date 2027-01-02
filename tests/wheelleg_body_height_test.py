@@ -35,6 +35,7 @@ from hal.sim.wheelleg.body_height_experiments import (  # noqa: E402
     _height_trial_set_report,
     _leg_names_from_mask,
     _protection_scenario_set_report,
+    _row_checks_for_trial,
     build_acceptance_summary,
     run_protection_scenarios,
 )
@@ -277,6 +278,40 @@ def test_acceptance_helpers() -> None:
     check(_leg_names_from_mask(8) == ["RR"], "mask 8 maps RR")
     check(_leg_names_from_mask(1 | 8) == ["FL", "RR"], "mask 9 maps FL/RR")
     check(_leg_names_from_mask(15) == ["FL", "FR", "RL", "RR"], "mask 15 maps all")
+
+    # 通过真实失败记录生成路径验证：IK 检查的 failed_legs 来自该帧 failed_leg_mask。
+    def fake_height_row(mask: int) -> dict:
+        row = {
+            "k": 225, "time_s": 4.5, "error_m": 0.0, "actual_offset_m": 0.0,
+            "desired_height_offset_m": 0.0, "support_mask": 15,
+            "support_polygon_valid": 1, "static_margin_m": 0.193,
+            "tilt_rad": 0.0, "ik_status": 10, "max_fk_error_m": 0.0,
+            "reference_valid": 1, "action_written": 1, "tracking_status": 0,
+            "planning_status": 0, "tracking_emergency_latched": 0,
+            "tracking_observation_latched": 0, "tracking_reference_latched": 0,
+            "failed_leg_mask": mask, "support_area_m2": 0.1, "max_y_offset_m": 0.0,
+        }
+        for leg in range(4):
+            row[f"target_wheel{leg}_rad_s"] = 0.0
+            row[f"target_hip{leg}_rad"] = 0.550
+            row[f"target_knee{leg}_rad"] = -1.125
+            row[f"actual_hip{leg}_rad"] = 0.550
+            row[f"actual_knee{leg}_rad"] = -1.125
+            row[f"ground_support_force{leg}_n"] = 4.4
+            row[f"target_wheel_body_z_m_{leg}"] = 0.0
+            row[f"fk_wheel_body_z_m_{leg}"] = 0.0
+        return row
+    for mask, expected_names in (
+        (1, ["FL"]), (2, ["FR"]), (4, ["RL"]), (8, ["RR"]),
+        (1 | 4, ["FL", "RL"]),
+    ):
+        _, failures = _row_checks_for_trial("H04", [fake_height_row(mask)])
+        ik_failure = next(item for item in failures if item["check"] == "ik_ok")
+        check(ik_failure["failed_leg_mask"] == mask,
+              f"IK failure must retain failed_leg_mask={mask}")
+        check(ik_failure["failed_legs"] == expected_names,
+              f"IK failure must map mask {mask} to {expected_names}, "
+              f"got {ik_failure['failed_legs']}")
 
     run_id = "run-1"
     good_stats = [_fake_stat(name) for name in EXPECTED_TRIAL_IDS]
