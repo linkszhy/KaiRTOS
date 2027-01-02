@@ -50,7 +50,7 @@ void check(bool condition, const char* group, const char* message) {
 
 RobotState default_state(double time_s = 0.0, double age_s = 0.0) {
     RobotState state{};
-    const RobotConfig robot = make_wheelleg_12dof_config();
+    RobotConfig robot = make_wheelleg_12dof_config();
     state.sequence = ++sequence_counter;
     state.joint_count = 12;
     state.valid = true;
@@ -380,6 +380,75 @@ void test_g06_to_g09_commands() {
             after.duration_s == at_minus.duration_s,
         "G06-G09", "rejected commands never change accepted target");
     (void)before;
+}
+
+void test_g09_endpoint_roundoff() {
+    // 复现 Linux/GCC 与不同起点下累计时间恰好等于段长时少若干 ULP 的问题。
+    // 只允许在终点 ULP 容差内吸附；1 ns 早到必须仍为未完成，且不得多等一个周期。
+    RobotConfig robot = make_wheelleg_12dof_config();
+    const BodyHeightConfig config{};
+    const JointTrackingConfig tracking{};
+    for (double duration : {1.0, 5.0}) {
+        const int frames = static_cast<int>(std::llround(duration / 0.02));
+        int failed_integer = 0;
+        int failed_relative = 0;
+        for (int index = 0; index < 300; ++index) {
+            const double start = index * 0.01;
+            {
+                BodyHeightController ctl{};
+                BodyHeightOutput out{};
+                initialize_default(ctl, robot, start, config);
+                ctl.start({1, 0.0, duration}, start, config);
+                update_at(ctl, robot, start, config, tracking, out);
+                BodyHeightStatus status = BodyHeightStatus::ok;
+                for (int k = 1; k <= frames; ++k) {
+                    const double now = start + k * 0.02;
+                    status = update_at(ctl, robot, now, config, tracking, out);
+                }
+                if (status != BodyHeightStatus::finished) {
+                    ++failed_integer;
+                }
+            }
+            {
+                BodyHeightController ctl{};
+                BodyHeightOutput out{};
+                initialize_default(ctl, robot, start, config);
+                ctl.start({1, 0.0, duration}, start, config);
+                double now = start;
+                update_at(ctl, robot, now, config, tracking, out);
+                BodyHeightStatus status = BodyHeightStatus::ok;
+                for (int k = 1; k <= frames; ++k) {
+                    now += 0.02;
+                    status = update_at(ctl, robot, now, config, tracking, out);
+                }
+                if (status != BodyHeightStatus::finished) {
+                    ++failed_relative;
+                }
+            }
+        }
+        char message[96]{};
+        std::snprintf(message, sizeof(message),
+            "integer-frame endpoint exact finish duration=%.0f s", duration);
+        check(failed_integer == 0, "G09-ENDPOINT", message);
+        std::snprintf(message, sizeof(message),
+            "relative-clock endpoint exact finish duration=%.0f s", duration);
+        check(failed_relative == 0, "G09-ENDPOINT", message);
+    }
+    {
+        BodyHeightController ctl{};
+        BodyHeightOutput out{};
+        initialize_default(ctl, robot, 0.0, config);
+        ctl.start({1, 0.0, 1.0}, 0.0, config);
+        update_at(ctl, robot, 0.0, config, tracking, out);
+        const BodyHeightStatus early = update_at(
+            ctl, robot, 1.0 - 1e-9, config, tracking, out);
+        check(early == BodyHeightStatus::ok, "G09-ENDPOINT",
+            "1 ns early must not be snapped to finished");
+        const BodyHeightStatus exact = update_at(
+            ctl, robot, 1.0, config, tracking, out);
+        check(exact == BodyHeightStatus::finished, "G09-ENDPOINT",
+            "exact endpoint must finish without an extra cycle");
+    }
 }
 
 void test_g10_topology() {
@@ -762,6 +831,7 @@ int main(int argc, char** argv) {
     test_g04_different_starts();
     test_g05_quintic_boundaries();
     test_g06_to_g09_commands();
+    test_g09_endpoint_roundoff();
     test_g10_topology();
     test_g11_rr_only_failure();
     test_g12_fk_threshold();
@@ -778,6 +848,19 @@ int main(int argc, char** argv) {
         }
         report << "{\n"
                << "  \"schema\": \"d15_native_test_v1\",\n"
+               << "  \"experiment_run_id\": ";
+        if (argc > 2) {
+            report << "\"" << argv[2] << "\"";
+        } else {
+            report << "null";
+        }
+        report << ",\n  \"git_commit\": ";
+        if (argc > 3 && argv[3][0] != '\0') {
+            report << "\"" << argv[3] << "\"";
+        } else {
+            report << "null";
+        }
+        report << ",\n"
                << "  \"checks\": " << checks << ",\n"
                << "  \"failures\": " << failures << ",\n"
                << "  \"status\": \"" << (failures == 0 ? "PASS" : "FAIL") << "\",\n"

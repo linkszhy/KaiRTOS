@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import operator
 import sys
 from pathlib import Path
 
@@ -47,6 +48,69 @@ BODY_HEIGHT_STATUS_NAMES = {
 
 class BodyHeightLibraryError(RuntimeError):
     """动态库缺失、符号/ABI 不匹配或句柄创建失败。"""
+
+
+class ModelTopologyError(ValueError):
+    """D15 只支持 12-DOF 固定髋外展模型；模型拓扑错误必须显式拒绝。"""
+
+
+def _uint64_sequence(value) -> int:
+    """把 Python 指令/观测序号严格转换为 C ABI 的 uint64_t。"""
+    if isinstance(value, bool):
+        raise ValueError("sequence must be an integer, not bool")
+    try:
+        sequence = operator.index(value)
+    except TypeError as exc:
+        raise ValueError("sequence must be an integer") from exc
+    if sequence < 0 or sequence > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError("sequence must be in [0, 2^64-1]")
+    return int(sequence)
+
+
+_MISSING = object()
+
+
+def _validate_model_topology(observation) -> None:
+    """拒绝真实 16-DOF/未知拓扑模型，绝不由适配器伪装成 12-DOF。
+
+    WheelLegModel(profile="16dof_reference").observe() 明确给出
+    wheel_fk_available=False、wheel_fk_profile=None；真实 12-DOF 则给出
+    True/"12dof"。测试中不含这些字段的轻量替身仍按显式数组维度校验。
+    """
+    fk_available = getattr(observation, "wheel_fk_available", _MISSING)
+    fk_profile = getattr(observation, "wheel_fk_profile", _MISSING)
+    if fk_available is not _MISSING and not bool(fk_available):
+        raise ModelTopologyError(
+            "D15 requires the 12-DOF wheel-leg model with available FK "
+            f"(got wheel_fk_available={fk_available!r})"
+        )
+    if (
+        fk_profile is not _MISSING
+        and fk_profile is not None
+        and str(fk_profile) != "12dof"
+    ):
+        raise ModelTopologyError(
+            f"D15 requires wheel_fk_profile='12dof', got {fk_profile!r}"
+        )
+    profile = getattr(observation, "model_profile", _MISSING)
+    if profile is _MISSING:
+        profile = getattr(observation, "profile", _MISSING)
+    if profile is not _MISSING and str(profile) not in ("12dof", "wheelleg_12dof"):
+        raise ModelTopologyError(
+            f"D15 rejects model profile {profile!r}; only 12-DOF is supported"
+        )
+    source_count = getattr(observation, "joint_count", _MISSING)
+    if source_count is _MISSING:
+        source_count = getattr(observation, "dof", _MISSING)
+    if source_count is not _MISSING:
+        try:
+            count = int(source_count)
+        except (TypeError, ValueError) as exc:
+            raise ModelTopologyError("model joint count must be an integer") from exc
+        if count != 12:
+            raise ModelTopologyError(
+                f"D15 rejects {count}-DOF model; only 12-DOF is supported"
+            )
 
 
 class Config(ctypes.Structure):
@@ -325,6 +389,7 @@ class BodyHeightAdapter:
                 f"无法创建机身高度控制器（status={code}）"
             )
         self._sequence = 0
+        self.last_observation_error: str | None = None
 
     def close(self) -> None:
         """释放 C++ 句柄；可重复调用。"""
@@ -374,8 +439,10 @@ class BodyHeightAdapter:
         返回：
             已填充的 C ABI 观测结构体。
         异常：
+            ModelTopologyError: 真实模型不是受支持的 12-DOF 拓扑。
             ValueError: 数组维度错误或有效帧含非有限必填值。
         """
+        _validate_model_topology(observation)
         valid_value = 1 if valid is True else 0 if valid is False else int(valid)
         if valid_value < 0:
             raise ValueError("valid must be a nonnegative integer")
@@ -434,7 +501,7 @@ class BodyHeightAdapter:
 
         raw = _CObservation()
         raw.sequence = (
-            int(sequence) if sequence is not None else self._next_sequence()
+            _uint64_sequence(sequence) if sequence is not None else self._next_sequence()
         )
         raw.joint_count = 12
         raw.valid = valid_value
@@ -470,6 +537,20 @@ class BodyHeightAdapter:
         raw.motor_saturated_mask = active_saturated
         return raw
 
+    def _invalid_observation_struct(self) -> _CObservation:
+        """为控制循环构造显式无效观测，让 C++ 进入保持/急停仲裁路径。
+
+        该对象只用于 update 的异常输入降级，不是对原始观测的合法转换；
+        不得用上一帧 command/action 冒充当前观测。
+        """
+        raw = _CObservation()
+        raw.sequence = self._next_sequence()
+        raw.joint_count = 12
+        raw.valid = 0
+        raw.sample_time_s = 0.0
+        raw.base_quaternion_wxyz[0] = 1.0
+        return raw
+
     def initialize(
         self,
         observation,
@@ -491,7 +572,11 @@ class BodyHeightAdapter:
         now_s: float,
         config: Config,
     ) -> int:
-        command = Command(int(sequence), float(height_offset_m), float(duration_s))
+        command = Command(
+            _uint64_sequence(sequence),
+            float(height_offset_m),
+            float(duration_s),
+        )
         return int(self.lib.wheelleg_body_height_start(
             self.h, ctypes.byref(command), float(now_s), ctypes.byref(config)
         ))
@@ -505,15 +590,28 @@ class BodyHeightAdapter:
         valid: bool | int = True,
         check_finite: bool = True,
     ) -> tuple[int, dict]:
-        raw = self.observation_struct(
-            observation, valid=valid, check_finite=check_finite
-        )
+        try:
+            raw = self.observation_struct(
+                observation, valid=valid, check_finite=check_finite
+            )
+        except ModelTopologyError:
+            raise
+        except (TypeError, ValueError) as error:
+            # 控制循环不能因传感器损坏而绕过 C++ 保护；构造明确的 valid=0
+            # 观测进入唯一跟踪器，由急停优先/观测保持路径给出安全动作。
+            # 禁止在这里吞掉异常后沿用上一帧运动指令。
+            self.last_observation_error = str(error)
+            raw = self._invalid_observation_struct()
+        else:
+            self.last_observation_error = None
         output = Output()
         status = int(self.lib.wheelleg_body_height_update(
             self.h, ctypes.byref(raw), float(now_s),
             ctypes.byref(config), ctypes.byref(output),
         ))
-        return status, decode_output(output)
+        decoded = decode_output(output)
+        decoded["observation_error"] = self.last_observation_error
+        return status, decoded
 
     def request_emergency_stop(self) -> int:
         return int(self.lib.wheelleg_body_height_request_emergency_stop(self.h))

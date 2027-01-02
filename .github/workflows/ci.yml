@@ -24,6 +24,8 @@ jobs:
         run: python -c "import numpy, mujoco; print('numpy', numpy.__version__, 'mujoco', mujoco.__version__)"
       - name: Build and verify runtime, simulation and docs
         run: make -j2 check
+      - name: Run D15 body-height H01-H05 and P01-P05 acceptance
+        run: make wheelleg-body-height-experiment
       - name: Show reference experiments
         run: make compare
       - name: Run the full 10-case Phase-1 simulation experiment set

@@ -14,6 +14,7 @@ import math
 import subprocess
 import sys
 import time
+import uuid
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -40,6 +41,11 @@ from .support_geometry import SupportGeometryAdapter
 ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_OUTPUT = ROOT / "results" / "wheelleg_body_height"
 TRIALS = (("H01", 0.0), ("H02", 0.010), ("H03", -0.010), ("H04", 0.020), ("H05", -0.020))
+EXPECTED_TRIAL_IDS = tuple(name for name, _ in TRIALS)
+EXPECTED_PROTECTION_IDS = ("P01", "P02", "P03", "P04", "P05")
+LEG_NAMES = ("FL", "FR", "RL", "RR")
+REFERENCE_TARGET_TOLERANCE_M = 1e-9
+CURRENT_EXPERIMENT_RUN_ID: str | None = None
 PHYSICS_STEPS_PER_CONTROL = 10
 SETTLE_FRAMES = 150
 HOLD_START_FRAME = 225
@@ -65,6 +71,7 @@ THRESHOLDS = {
     "static_margin_m": 0.0,
     "fk_xz_error_m": 1e-4,
     "support_force_n": SUPPORT_FORCE_THRESHOLD_N,
+    "steady_reference_target_m": REFERENCE_TARGET_TOLERANCE_M,
 }
 UNITS = {
     "height": "m",
@@ -94,6 +101,34 @@ def _phase_name(k: int) -> str:
     if k < 300:
         return "return"
     return "recovery"
+
+
+def _new_experiment_run_id() -> str:
+    """生成一次实验/回归运行的唯一标识，用于拒绝旧结果混用。"""
+    return uuid.uuid4().hex
+
+
+def _set_experiment_run_id(run_id: str | None) -> str:
+    global CURRENT_EXPERIMENT_RUN_ID
+    if run_id is None or str(run_id).strip() == "":
+        run_id = _new_experiment_run_id()
+    CURRENT_EXPERIMENT_RUN_ID = str(run_id).strip()
+    return CURRENT_EXPERIMENT_RUN_ID
+
+
+def _ensure_experiment_run_id() -> str:
+    if CURRENT_EXPERIMENT_RUN_ID is None:
+        return _set_experiment_run_id(None)
+    return CURRENT_EXPERIMENT_RUN_ID
+
+
+def _leg_names_from_mask(mask) -> list[str]:
+    """把 failed_leg_mask 的 bit0..3 映射为真实 FL/FR/RL/RR 列表。"""
+    try:
+        value = int(mask)
+    except (TypeError, ValueError):
+        return []
+    return [LEG_NAMES[leg] for leg in range(4) if value & (1 << leg)]
 
 
 def _finite(value) -> bool:
@@ -240,6 +275,7 @@ def make_row(
     torques = np.asarray(observation.joint_torques_nm, dtype=np.float64)
     row = {
         "run_id": run_id,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "k": int(k),
         "time_s": now,
         "phase": phase if phase is not None else _phase_name(k),
@@ -253,6 +289,7 @@ def make_row(
         "tracking_status": int(output["tracking_status"]),
         "tracking_status_name": output["tracking_status_name"],
         "reference_valid": 1 if output["reference_valid"] else 0,
+        "failed_leg_mask": int(output["failed_leg_mask"]),
         "accepted_sequence": int(output["accepted_sequence"]),
         "active": 1 if output["active"] else 0,
         "finished": 1 if output["finished"] else 0,
@@ -477,6 +514,59 @@ def _read_csv(path: Path) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
+def _direction_and_reference_checks(
+    commanded_offset_m: float,
+    actual_steady_mm: float,
+    reference_steady_m: float,
+) -> tuple[list[dict], list[dict]]:
+    """校验实际位移方向与稳态参考达到绝对指令，二者均独立判定。"""
+    checks: list[dict] = []
+    failures: list[dict] = []
+    reference_error_m = reference_steady_m - commanded_offset_m
+    reference_ok = (
+        math.isfinite(reference_error_m)
+        and abs(reference_error_m) <= REFERENCE_TARGET_TOLERANCE_M
+    )
+    checks.append({
+        "name": "steady_reference_matches_command",
+        "threshold": f"abs <= {REFERENCE_TARGET_TOLERANCE_M} m",
+        "actual": reference_error_m,
+        "actual_reference_m": reference_steady_m,
+        "commanded_offset_m": commanded_offset_m,
+        "pass": reference_ok,
+        "unit": "m",
+    })
+    if not reference_ok:
+        failures.append({
+            "check": "steady_reference_matches_command",
+            "k": 225, "time_s": 4.5,
+            "expected": commanded_offset_m,
+            "actual": reference_steady_m,
+            "unit": "m",
+        })
+    if abs(commanded_offset_m) > 1e-12:
+        commanded_mm = commanded_offset_m * 1000.0
+        direction_ok = (
+            math.isfinite(actual_steady_mm)
+            and np.sign(actual_steady_mm) == np.sign(commanded_mm)
+        )
+        checks.append({
+            "name": "nonzero_direction",
+            "threshold": "sign(actual displacement) == sign(commanded target)",
+            "actual": actual_steady_mm,
+            "commanded_offset_mm": commanded_mm,
+            "pass": bool(direction_ok),
+            "unit": "mm",
+        })
+        if not direction_ok:
+            failures.append({
+                "check": "nonzero_direction", "k": 225, "time_s": 4.5,
+                "expected": f"same sign as {commanded_mm:+.3f} mm command",
+                "actual": actual_steady_mm, "unit": "mm",
+            })
+    return checks, failures
+
+
 def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], list[dict]]:
     failures = []
     checks = []
@@ -527,18 +617,13 @@ def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], li
         })
 
     commanded = {name: offset for name, offset in TRIALS}[run_id]
-    if abs(commanded) > 1e-12:
-        direction_ok = abs(steady_error_mm) < 1e-9 or np.sign(steady_error_mm) == np.sign(commanded)
-        checks.append({
-            "name": "nonzero_direction", "threshold": "same sign as commanded",
-            "actual": "same" if direction_ok else "opposite", "pass": bool(direction_ok),
-            "unit": "sign",
-        })
-        if not direction_ok:
-            failures.append({
-                "check": "nonzero_direction", "k": 225, "time_s": 4.5,
-                "expected": "same sign as commanded", "actual": steady_error_mm,
-            })
+    actual_steady_mm = _mean(row["actual_offset_m"] for row in steady) * 1000.0
+    reference_steady_m = _mean(row["desired_height_offset_m"] for row in steady)
+    direction_checks, direction_failures = _direction_and_reference_checks(
+        commanded, actual_steady_mm, reference_steady_m
+    )
+    checks.extend(direction_checks)
+    failures.extend(direction_failures)
 
     check_defs = [
         ("support_mask_15", lambda row: int(row["support_mask"]) == 15, "0xF", "mask"),
@@ -570,6 +655,7 @@ def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], li
     for row in evaluated:
         for name, predicate, expected, unit in check_defs:
             if not predicate(row):
+                failed_leg_mask = int(row.get("failed_leg_mask", 0) or 0)
                 failures.append({
                     "check": name, "k": int(row["k"]), "time_s": float(row["time_s"]),
                     "expected": expected, "actual": row.get({
@@ -588,7 +674,9 @@ def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], li
                         "no_reference_latch": "tracking_reference_latched",
                         "wheel_targets_zero": "target_wheel0_rad_s",
                     }[name]),
-                    "unit": unit, "failed_leg": "RR" if name == "ik_ok" else None,
+                    "unit": unit,
+                    "failed_leg_mask": failed_leg_mask,
+                    "failed_legs": _leg_names_from_mask(failed_leg_mask),
                 })
         for key in required_finite:
             if not _finite(row.get(key)):
@@ -606,6 +694,8 @@ def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], li
                     "time_s": float(row["time_s"]),
                     "expected": "hip |q|<=2.58, knee |q|<=2.65",
                     "actual": {"hip": hip, "knee": knee}, "leg": leg,
+                    "failed_leg_mask": 1 << leg,
+                    "failed_legs": [LEG_NAMES[leg]],
                     "unit": "rad",
                 })
         for leg in range(4):
@@ -614,6 +704,7 @@ def _row_checks_for_trial(run_id: str, rows: list[dict]) -> tuple[list[dict], li
                     "check": "wheel_targets_zero", "k": int(row["k"]),
                     "time_s": float(row["time_s"]), "expected": 0.0,
                     "actual": row[f"target_wheel{leg}_rad_s"], "leg": leg,
+                    "failed_legs": [LEG_NAMES[leg]],
                 })
     for row in rows:
         if int(row["action_written"]) != 1:
@@ -754,6 +845,8 @@ def run_height_trial(
                     model.step()
         finalize_rows(rows)
         stat = summarize_height_trial(run_id, offset_m, rows)
+        stat["experiment_run_id"] = _ensure_experiment_run_id()
+        stat["git_commit"] = _git_metadata()["actual_head"]
     finally:
         adapter.close()
     if save:
@@ -799,6 +892,7 @@ def _git_metadata() -> dict:
 def _config_document(row_count_hint: int | None = None) -> dict:
     return {
         "schema": "wheelleg_body_height_config_v1",
+        "experiment_run_id": _ensure_experiment_run_id(),
         "git": _git_metadata(),
         "dependencies": _dependency_metadata(),
         "scope": "12-DOF free-base flat-ground simulation only",
@@ -1145,10 +1239,16 @@ def merge_height_parts(output_dir: Path) -> list[dict]:
     return stats
 
 
-def _run_height_subprocess(run_id: str, offset: float, output_dir: Path) -> dict:
+def _run_height_subprocess(
+    run_id: str,
+    offset: float,
+    output_dir: Path,
+    experiment_run_id: str,
+) -> dict:
     command = [
         sys.executable, "-m", "hal.sim.wheelleg.body_height_experiments",
         "--trial", run_id, "--offset", repr(offset), "--output", str(output_dir),
+        "--run-id", experiment_run_id,
     ]
     log_path = output_dir / "logs" / f"{run_id}.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1169,19 +1269,135 @@ def _run_height_subprocess(run_id: str, offset: float, output_dir: Path) -> dict
     return json.loads((output_dir / f"_{run_id}_stat.json").read_text(encoding="utf-8"))
 
 
+def _height_trial_set_report(
+    stats: list[dict],
+    expected_run_id: str | None = None,
+) -> dict:
+    """严格核对 H 工况集合、唯一性、PASS 布尔值和本次运行标识。"""
+    counts = Counter(str(stat.get("run_id")) for stat in stats)
+    missing = [name for name in EXPECTED_TRIAL_IDS if name not in counts]
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    unexpected = sorted(name for name in counts if name not in EXPECTED_TRIAL_IDS)
+    failed = [
+        stat.get("run_id") for stat in stats if stat.get("PASS") is not True
+    ]
+    identity_mismatch = []
+    if expected_run_id is not None:
+        identity_mismatch = [
+            stat.get("run_id")
+            for stat in stats
+            if stat.get("experiment_run_id") != expected_run_id
+        ]
+    passed = (
+        len(stats) == len(EXPECTED_TRIAL_IDS)
+        and not missing
+        and not duplicates
+        and not unexpected
+        and not failed
+        and not identity_mismatch
+        and all(stat.get("PASS") is True for stat in stats)
+    )
+    return {
+        "pass": bool(passed),
+        "expected": list(EXPECTED_TRIAL_IDS),
+        "actual": [stat.get("run_id") for stat in stats],
+        "missing": missing,
+        "duplicates": duplicates,
+        "unexpected": unexpected,
+        "failed": failed,
+        "experiment_run_id_mismatch": identity_mismatch,
+    }
+
+
+def _protection_scenario_set_report(
+    protection_summary: dict | None,
+    expected_run_id: str | None = None,
+) -> dict:
+    """严格核对 P 场景集合及布尔值，避免缺项/重复项被其它场景替代。"""
+    raw_scenarios = (
+        protection_summary.get("scenarios", {})
+        if isinstance(protection_summary, dict)
+        else {}
+    )
+    if not isinstance(raw_scenarios, dict):
+        raw_scenarios = {}
+    names = list(raw_scenarios.keys())
+    counts = Counter(names)
+    missing = [name for name in EXPECTED_PROTECTION_IDS if name not in counts]
+    duplicates = sorted(name for name, count in counts.items() if count > 1)
+    unexpected = sorted(
+        name for name in counts if name not in EXPECTED_PROTECTION_IDS
+    )
+    failed = []
+    for name in EXPECTED_PROTECTION_IDS:
+        scenario = raw_scenarios.get(name)
+        if not isinstance(scenario, dict) or scenario.get("PASS") is not True:
+            failed.append(name)
+    identity_ok = True
+    if expected_run_id is not None:
+        identity_ok = (
+            isinstance(protection_summary, dict)
+            and protection_summary.get("experiment_run_id") == expected_run_id
+        )
+    passed = (
+        len(names) == len(EXPECTED_PROTECTION_IDS)
+        and not missing
+        and not duplicates
+        and not unexpected
+        and not failed
+        and identity_ok
+    )
+    return {
+        "pass": bool(passed),
+        "expected": list(EXPECTED_PROTECTION_IDS),
+        "actual": names,
+        "missing": missing,
+        "duplicates": duplicates,
+        "unexpected": unexpected,
+        "failed": failed,
+        "experiment_run_id_matches": bool(identity_ok),
+    }
+
+
+def _native_report_trusted(
+    native,
+    expected_run_id: str | None,
+    git_commit: str | None,
+) -> bool:
+    return (
+        isinstance(native, dict)
+        and native.get("status") == "PASS"
+        and isinstance(native.get("groups"), dict)
+        and expected_run_id is not None
+        and native.get("experiment_run_id") == expected_run_id
+        and native.get("git_commit") == git_commit
+    )
+
+
 def build_acceptance_summary(
     stats: list[dict],
     protection_summary: dict | None,
     output_dir: Path,
+    *,
+    experiment_run_id: str | None = None,
+    git_commit: str | None = None,
 ) -> dict:
-    checks = {
-        "H01_H05": all(bool(stat.get("PASS")) for stat in stats),
-    }
+    stats = list(stats)
+    height_report = _height_trial_set_report(stats, experiment_run_id)
+    protection_report = _protection_scenario_set_report(
+        protection_summary, experiment_run_id
+    )
+    raw_scenarios = (
+        protection_summary.get("scenarios", {})
+        if isinstance(protection_summary, dict)
+        else {}
+    )
     scenarios = {}
-    if protection_summary is not None:
-        for name, scenario in protection_summary.get("scenarios", {}).items():
-            if isinstance(scenario, dict):
-                scenarios[name] = bool(scenario.get("PASS"))
+    for name in EXPECTED_PROTECTION_IDS:
+        scenario = raw_scenarios.get(name) if isinstance(raw_scenarios, dict) else None
+        scenarios[name] = (
+            isinstance(scenario, dict) and scenario.get("PASS") is True
+        )
     native_report = (output_dir / "native_summary.json").resolve()
     native = None
     if native_report.is_file():
@@ -1189,22 +1405,28 @@ def build_acceptance_summary(
             native = json.loads(native_report.read_text(encoding="utf-8"))
         except Exception:
             native = {"status": "unreadable"}
+    native_trusted = _native_report_trusted(
+        native, experiment_run_id, git_commit
+    )
     native_groups = None
-    if isinstance(native, dict):
+    if native_trusted:
         native_groups = native.get("groups")
     acceptance = {
         "schema": "d15_acceptance_evidence_v1",
+        "experiment_run_id": experiment_run_id,
+        "git_commit": git_commit,
         "evidence_source": "actual D15 C ABI runs and CSV/JSON/native logs; no preexperiment numbers used",
         "H01_H05": [
             {
-                "run": stat["run_id"], "PASS": bool(stat["PASS"]),
-                "commanded_offset_mm": stat["commanded_offset_mm"],
-                "actual_steady_offset_mm": stat["actual_steady_offset_mm"],
-                "steady_error_mm": stat["steady_error_mm"],
-                "final_abs_mm": stat["final_abs_mm"],
-                "peak_tilt_deg": stat["peak_tilt_deg"],
-                "min_margin_mm": stat["min_static_margin_mm"],
-                "support_rate": stat["support_rate_150_400"],
+                "run": stat.get("run_id"), "PASS": stat.get("PASS") is True,
+                "commanded_offset_mm": stat.get("commanded_offset_mm"),
+                "actual_steady_offset_mm": stat.get("actual_steady_offset_mm"),
+                "steady_error_mm": stat.get("steady_error_mm"),
+                "final_abs_mm": stat.get("final_abs_mm"),
+                "peak_tilt_deg": stat.get("peak_tilt_deg"),
+                "min_margin_mm": stat.get("min_static_margin_mm"),
+                "support_rate": stat.get("support_rate_150_400"),
+                "experiment_run_id": stat.get("experiment_run_id"),
                 "failed_checks": [c for c in stat.get("checks", []) if not c.get("pass")],
                 "failure_frames": stat.get("failures", [])[:20],
             }
@@ -1212,21 +1434,97 @@ def build_acceptance_summary(
         ],
         "P01_P05": scenarios,
         "G01_G16": native_groups if native_groups is not None
-            else "not present in this experiment run; see native test output",
+            else "not present/trusted for this experiment run; see native test output",
         "native_summary_path": str(native_report.relative_to(ROOT.resolve()))
             if native_report.is_file() else None,
+        "native_summary_trusted": bool(native_trusted),
+        "height_trial_set": height_report,
+        "protection_scenario_set": protection_report,
     }
     unverified = []
     if protection_summary is None:
         unverified.append("P01-P05 not run in this experiment invocation")
-    if native_groups is None:
-        unverified.append("G01-G16 native report not present next to experiment artifacts")
+    elif not protection_report["pass"]:
+        unverified.append("P01-P05 scenario set is incomplete, failed or from another run")
+    if not native_trusted:
+        unverified.append(
+            "G01-G16 native report absent, unreadable, or not matching this run/commit"
+        )
     acceptance["unverified"] = unverified
-    acceptance["all_experiment_checks_pass"] = (
-        acceptance["H01_H05"] and all(scenarios.values())
-        if scenarios else False
+    acceptance["all_experiment_checks_pass"] = bool(
+        height_report["pass"] and protection_report["pass"]
     )
     return acceptance
+
+
+def _clean_owned_artifacts(directory: Path) -> None:
+    """只删除 D15 自己生成的文件，确保本次失败时不会残留旧 PASS 报告。"""
+    for name in ("config.json", "height_trials.csv", "height_summary.json",
+                 "acceptance_summary.json", "execution.log", "native_summary.json"):
+        path = directory / name
+        if path.is_file():
+            path.unlink()
+    for run_id, _offset in TRIALS:
+        for suffix in ("part.csv", "stat.json"):
+            path = directory / f"_{run_id}_{suffix}"
+            if path.is_file():
+                path.unlink()
+    for path in directory.glob("protection_*.csv"):
+        path.unlink()
+    for path in directory.glob("protection_*.json"):
+        path.unlink()
+    figures = directory / "figures"
+    if figures.is_dir():
+        for path in figures.glob("body_height_*.svg"):
+            path.unlink()
+    logs = directory / "logs"
+    if logs.is_dir():
+        for path in logs.glob("*.log"):
+            path.unlink()
+
+
+def _clean_protection_artifacts(directory: Path) -> None:
+    for path in directory.glob("protection_*.csv"):
+        path.unlink()
+    for path in directory.glob("protection_*.json"):
+        path.unlink()
+    logs = directory / "logs"
+    if logs.is_dir():
+        for path in logs.glob("protection_*.log"):
+            path.unlink()
+
+
+def _native_test_executable() -> Path:
+    filename = "wheelleg_body_height_test.exe" if sys.platform == "win32" else "wheelleg_body_height_test"
+    return ROOT / "build" / filename
+
+
+def _run_native_test_for_run(
+    directory: Path,
+    experiment_run_id: str,
+    git_commit: str | None,
+) -> dict:
+    """为本次实验重跑原生回归并写入绑定 run_id/commit 的报告。"""
+    executable = _native_test_executable()
+    report_path = directory / "native_summary.json"
+    log_path = directory / "logs" / "native.log"
+    if not executable.is_file():
+        log_path.write_text(
+            f"native test executable not found: {executable}\n", encoding="utf-8"
+        )
+        return {"ran": False, "returncode": None, "reason": "executable missing"}
+    command = [
+        str(executable), str(report_path), experiment_run_id, git_commit or ""
+    ]
+    started = time.perf_counter()
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    log_path.write_text(
+        f"$ {' '.join(command)}\nreturncode={result.returncode}\n"
+        f"elapsed_s={time.perf_counter() - started:.6f}\n"
+        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}\n",
+        encoding="utf-8",
+    )
+    return {"ran": True, "returncode": result.returncode, "command": command}
 
 
 def _log_line(handle, message: str) -> None:
@@ -1240,15 +1538,13 @@ def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> d
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "figures").mkdir(exist_ok=True)
     (directory / "logs").mkdir(exist_ok=True)
-    # 清理本实验自己的旧 part，避免旧结果污染本次判定。
-    for run_id, _offset in TRIALS:
-        for suffix in ("part.csv", "stat.json"):
-            stale = directory / f"_{run_id}_{suffix}"
-            if stale.exists():
-                stale.unlink()
+    experiment_run_id = _ensure_experiment_run_id()
+    # 本次运行开始即移除所有 D15 自有旧产物，失败时不会留下旧 PASS 报告。
+    _clean_owned_artifacts(directory)
 
     with (directory / "execution.log").open("w", encoding="utf-8") as log:
         _log_line(log, "D15 body-height experiment: start")
+        _log_line(log, f"experiment_run_id={experiment_run_id}")
         _log_line(log, f"output_dir={directory}")
         config = _write_metadata(directory, 2005)
         _log_line(log, f"git_head={config['git']['actual_head']}")
@@ -1256,11 +1552,22 @@ def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> d
             log,
             "dependencies=" + json.dumps(config["dependencies"], ensure_ascii=False),
         )
+        native_result = _run_native_test_for_run(
+            directory, experiment_run_id, config["git"]["actual_head"]
+        )
+        _log_line(
+            log,
+            "native G01-G16 run=" + json.dumps(
+                native_result, ensure_ascii=False
+            ),
+        )
         stats = []
         for run_id, offset in TRIALS:
             started = time.perf_counter()
             _log_line(log, f"running {run_id} offset={offset:.6f} m ...")
-            stat = _run_height_subprocess(run_id, offset, directory)
+            stat = _run_height_subprocess(
+                run_id, offset, directory, experiment_run_id
+            )
             stats.append(stat)
             _log_line(
                 log,
@@ -1291,8 +1598,10 @@ def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> d
                 ),
             )
 
+        trial_set_report = _height_trial_set_report(stats, experiment_run_id)
         height_summary = {
             "schema": "wheelleg_body_height_experiment_v1",
+            "experiment_run_id": experiment_run_id,
             "git": config["git"],
             "dependencies": config["dependencies"],
             "control": config["control"],
@@ -1301,7 +1610,8 @@ def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> d
             "thresholds": THRESHOLDS,
             "trials": stats,
             "overall": {
-                "H01_H05_PASS": all(stat["PASS"] for stat in stats),
+                "H01_H05_PASS": trial_set_report["pass"],
+                "trial_set": trial_set_report,
                 "total_rows": sum(stat["rows"] for stat in stats),
                 "figures": [path.name for path in figures],
             },
@@ -1309,14 +1619,20 @@ def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> d
         (directory / "height_summary.json").write_text(
             json.dumps(height_summary, ensure_ascii=False, indent=2), encoding="utf-8"
         )
-        acceptance = build_acceptance_summary(stats, protection_summary, directory)
+        acceptance = build_acceptance_summary(
+            stats, protection_summary, directory,
+            experiment_run_id=experiment_run_id,
+            git_commit=config["git"]["actual_head"],
+        )
         (directory / "acceptance_summary.json").write_text(
             json.dumps(acceptance, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         _log_line(
             log,
-            "D15 body-height experiment: done; H01_H05_PASS="
-            f"{height_summary['overall']['H01_H05_PASS']}",
+            "D15 body-height experiment: done; experiment_run_id="
+            f"{experiment_run_id}; H01_H05_PASS="
+            f"{height_summary['overall']['H01_H05_PASS']}; "
+            f"all_experiment_checks_pass={acceptance['all_experiment_checks_pass']}",
         )
     return {"height_summary": height_summary, "acceptance": acceptance}
 
@@ -1928,21 +2244,18 @@ def run_protection_scenarios(output_dir: Path | None = None) -> dict:
     directory = Path(output_dir or DEFAULT_OUTPUT)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "logs").mkdir(parents=True, exist_ok=True)
+    experiment_run_id = _ensure_experiment_run_id()
+    _clean_protection_artifacts(directory)
     case_ids = ("P01", "P02_short", "P02_long", "P03", "P04", "P05")
     case_summary_paths = {
         case_id: directory / f"protection_{case_id}_summary.json"
         for case_id in case_ids
     }
     for case_id in case_ids:
-        for stale in (
-            case_summary_paths[case_id],
-            directory / f"protection_{case_id}.csv",
-        ):
-            if stale.exists():
-                stale.unlink()
         command = [
             sys.executable, "-m", "hal.sim.wheelleg.body_height_experiments",
             "--protection-case", case_id, "--output", str(directory),
+            "--run-id", experiment_run_id,
         ]
         log_path = directory / "logs" / f"protection_{case_id}.log"
         started = time.perf_counter()
@@ -1965,6 +2278,8 @@ def run_protection_scenarios(output_dir: Path | None = None) -> dict:
         case_id: json.loads(case_summary_paths[case_id].read_text(encoding="utf-8"))
         for case_id in case_ids
     }
+    for case_id in case_ids:
+        loaded[case_id]["experiment_run_id"] = experiment_run_id
     part_rows = {
         case_id: _read_csv(directory / f"protection_{case_id}.csv")
         for case_id in case_ids
@@ -1986,6 +2301,8 @@ def run_protection_scenarios(output_dir: Path | None = None) -> dict:
     _write_csv(directory / "protection_trials.csv", all_rows)
     summary = {
         "schema": "wheelleg_body_height_protection_v1",
+        "experiment_run_id": experiment_run_id,
+        "git_commit": _git_metadata()["actual_head"],
         "rows": len(all_rows),
         "scenarios": scenarios,
         "row_counts": {
@@ -2003,6 +2320,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--trial", choices=[name for name, _ in TRIALS])
     parser.add_argument("--offset", type=float, default=None)
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--run-id", default=None)
     parser.add_argument("--protection-only", action="store_true")
     parser.add_argument(
         "--protection-case",
@@ -2013,6 +2331,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    experiment_run_id = _set_experiment_run_id(args.run_id)
     if args.trial is not None:
         offset = args.offset
         if offset is None:
@@ -2023,9 +2342,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.protection_only:
         summary = run_protection_scenarios(args.output)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
-        return 0 if all(
-            bool(item.get("PASS")) for item in summary["scenarios"].values()
-        ) else 1
+        return 0 if _protection_scenario_set_report(
+            summary, experiment_run_id
+        )["pass"] else 1
     if args.protection_case is not None:
         directory = Path(args.output)
         directory.mkdir(parents=True, exist_ok=True)

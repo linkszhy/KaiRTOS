@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace kairtos::wheelleg {
 namespace {
@@ -11,6 +12,10 @@ namespace {
 bool finite(double value) noexcept {
     return std::isfinite(value) != 0;
 }
+
+// 累计多次外部时刻差后，恰好等于段长的理论终点可能比 duration 小若干个 ULP。
+// D15 在交给严格采样器前只消除这一量级的舍入误差；真实倒退仍由外部时钟检查拒绝。
+inline constexpr double kTrajectoryEndpointToleranceUlps = 1024.0;
 
 bool finite_position(const WheelPosition& position) noexcept {
     return finite(position.x) && finite(position.y) && finite(position.z);
@@ -656,6 +661,17 @@ BodyHeightStatus BodyHeightController::update(
                 skip_planning = true;
             } else {
                 candidate_elapsed = segment_planned_elapsed_ + tick_delta;
+                const double endpoint_scale = std::max({
+                    1.0, std::abs(now_s), std::abs(segment_tick_time_),
+                    duration_, candidate_elapsed,
+                });
+                const double endpoint_tolerance =
+                    kTrajectoryEndpointToleranceUlps *
+                    std::numeric_limits<double>::epsilon() * endpoint_scale;
+                if (candidate_elapsed < duration_ &&
+                    duration_ - candidate_elapsed <= endpoint_tolerance) {
+                    candidate_elapsed = duration_;
+                }
                 TrajectorySegment segment{};
                 segment.start_m.z = -segment_start_offset_;
                 segment.end_m.z = -target_offset_;

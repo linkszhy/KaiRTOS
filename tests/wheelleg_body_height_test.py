@@ -1,4 +1,4 @@
-"""D15 Python/ABI 与真实 MuJoCo P01–P05 回归。
+"""D15 Python/ABI、验收汇总与真实 MuJoCo P01–P05 回归。
 
 P01–P05 在独立临时目录和独立子进程中运行，避免 MuJoCo 模型跨工况滞留内存；
 失败直接抛出异常并以非零退出码结束。
@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import ctypes
 import json
-import math
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -25,9 +25,17 @@ from hal.sim.wheelleg.body_height import (  # noqa: E402
     BODY_HEIGHT_ABI_VERSION,
     BodyHeightAdapter,
     Config,
+    ModelTopologyError,
     default_config,
 )
 from hal.sim.wheelleg.body_height_experiments import (  # noqa: E402
+    EXPECTED_PROTECTION_IDS,
+    EXPECTED_TRIAL_IDS,
+    _direction_and_reference_checks,
+    _height_trial_set_report,
+    _leg_names_from_mask,
+    _protection_scenario_set_report,
+    build_acceptance_summary,
     run_protection_scenarios,
 )
 from hal.sim.wheelleg.model import WheelLegModel  # noqa: E402
@@ -38,12 +46,21 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+def _assert_raises(exception_type, function, *args, **kwargs) -> Exception:
+    try:
+        function(*args, **kwargs)
+    except exception_type as error:
+        return error
+    raise AssertionError(f"expected {exception_type.__name__}")
+
+
 def test_abi_and_validation() -> None:
     # Windows 上必须先构造 MuJoCo 模型，再加载 libwheelleg_kinematics；
-    # 反向顺序会让模型编译进入病态慢路径（实测约 200 s/模型）。
-    model = WheelLegModel()
-    observation = model.observe()
+    # 反向顺序会让模型编译进入病态慢路径。本进程只保留一个真实模型。
+    model12 = WheelLegModel()
+    observation = model12.observe()
     adapter = BodyHeightAdapter()
+    adapter_invalid = BodyHeightAdapter()
     try:
         check(adapter.lib.wheelleg_body_height_abi_version() == BODY_HEIGHT_ABI_VERSION,
               "ABI version must be 1")
@@ -71,46 +88,275 @@ def test_abi_and_validation() -> None:
               "start null handle")
         adapter.lib.wheelleg_body_height_destroy(handle)
         adapter.lib.wheelleg_body_height_destroy(None)
-        check(adapter.request_emergency_stop() == 0, "emergency request code")
-        check(adapter.reset_for_recovery() == 0, "reset recovery code")
 
         check(adapter.initialize(observation, 0.0, python_config, 0.42) == 0,
-              "initialize")
-        # 非法整数 valid=2 走观测保护，而不是当作普通有效帧。
-        status, output = adapter.update(observation, 0.0, python_config, valid=2)
+              "initialize 12-DOF")
+        obs02 = replace(observation, time_s=0.02)
+        status, output = adapter.update(obs02, 0.02, python_config, valid=2)
         check(status == 14 and output["status"] == 14,
               "valid>1 must route to tracking failure")
         check(output["tracking"]["last_status"] == 2 and output["action_written"],
               "valid>1 must trigger invalid-state hold action")
 
-        # Python 维度/有限性检查在进入 C ABI 前显式失败。
+        # 指令序号在进入 uint64_t ABI 前严格检查，禁止负数和溢出回绕。
+        for bad_sequence in (-1, 2**64, 2**64 + 5, 1.5, True, "1"):
+            _assert_raises(
+                ValueError, adapter.start, bad_sequence,
+                0.01, 1.0, 0.04, python_config,
+            )
+        check(adapter.start(1, 0.01, 1.0, 0.04, python_config) == 0,
+              "valid positive sequence must still be accepted after rejected ones")
+
+        # 急停叠加 NaN、非法维度、非法观测时间戳、非法控制时间戳：
+        # 控制循环不能先抛异常绕过 C++；必须进入有效保护动作路径。
+        check(adapter.request_emergency_stop() == 0, "emergency request")
+        bad_nan = np.asarray(observation.leg_joint_positions_rad, dtype=np.float64).copy()
+        bad_nan[1] = float("nan")
+        invalid_observations = [
+            ("NaN leg encoder", replace(observation, leg_joint_positions_rad=bad_nan), 0.06),
+            ("wrong dimension", replace(
+                observation, leg_joint_positions_rad=np.zeros(11, dtype=np.float64)
+            ), 0.08),
+            ("NaN observation time", replace(observation, time_s=float("nan")), 0.10),
+            ("NaN control time", observation, float("nan")),
+        ]
+        for label, bad_observation, now_s in invalid_observations:
+            status, output = adapter.update(bad_observation, now_s, python_config)
+            check(status == 15 and output["status_name"] == "emergency_stop",
+                  f"emergency must win for {label}")
+            check(output["action_written"] and output["tracking"]["emergency_stop_latched"],
+                  f"emergency latch/action missing for {label}")
+            check(output["action"]["joint_count"] == 12,
+                  f"emergency action shape wrong for {label}")
+            check(all(float(value) == 0.0
+                      for value in output["action"]["velocity_rad_s"][8:12]),
+                  f"emergency wheel targets must be zero for {label}")
+            check(output["reference_valid"] is False,
+                  f"illegal observation must not submit new reference for {label}")
+            if label != "NaN control time":
+                check(bool(output.get("observation_error")),
+                      f"invalid observation reason must be recorded for {label}")
+
+        # 普通数据转换接口保持严格校验，不把错误数据悄悄转为有效观测。
         bad_dimension = replace(
             observation,
             leg_joint_positions_rad=np.zeros(11, dtype=np.float64),
         )
-        try:
-            adapter.observation_struct(bad_dimension)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("wrong leg dimension must be rejected")
+        _assert_raises(ValueError, adapter.observation_struct, bad_dimension)
         bad_finite = replace(observation, time_s=float("nan"))
-        try:
-            adapter.observation_struct(bad_finite)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("non-finite observation time must be rejected")
+        _assert_raises(ValueError, adapter.observation_struct, bad_finite)
         bad_base = observation.base_position_m.copy()
         bad_base[2] = float("nan")
-        try:
-            adapter.observation_struct(replace(observation, base_position_m=bad_base))
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("non-finite valid observation must be rejected")
+        _assert_raises(
+            ValueError, adapter.observation_struct,
+            replace(observation, base_position_m=bad_base),
+        )
+        check(adapter.reset_for_recovery() == 0, "reset recovery code")
+
+        # 无急停时非法观测也必须给出保护动作，而不是沿用上一帧运动指令。
+        check(adapter_invalid.initialize(observation, 0.0, python_config, 0.42) == 0,
+              "invalid-path adapter initialize")
+        check(adapter_invalid.start(1, 0.01, 1.0, 0.0, python_config) == 0,
+              "invalid-path adapter start")
+        status, baseline = adapter_invalid.update(observation, 0.0, python_config)
+        check(status == 0 and baseline["action_written"] and baseline["reference_valid"],
+              "invalid-path baseline motion frame")
+        status, protected = adapter_invalid.update(
+            replace(observation, leg_joint_positions_rad=bad_nan),
+            0.02, python_config,
+        )
+        check(status == 14 and protected["status"] == 14,
+              "illegal observation without emergency must enter tracking protection")
+        check(protected["tracking"]["last_status"] == 2,
+              "illegal observation must be treated as invalid state by C++")
+        check(protected["action_written"] and not protected["reference_valid"],
+              "illegal observation must write hold action and submit no reference")
+        check(protected["tracking"]["max_command_rate_rad_s"] == 0.0
+              or protected["reference_valid"] is False,
+              "illegal observation must not continue previous motion reference")
+        check(bool(protected.get("observation_error")),
+              "illegal observation fallback reason must be retained")
     finally:
         adapter.close()
+        adapter_invalid.close()
+
+
+def _check_real_16dof_rejected() -> None:
+    """独立子进程入口：真实 16-DOF 参考模型必须被适配层拒绝。"""
+    model16 = WheelLegModel(profile="16dof_reference")
+    observation16 = model16.observe()
+    check(
+        getattr(observation16, "wheel_fk_available", None) is False
+        and getattr(observation16, "wheel_fk_profile", "missing") is None,
+        "real 16-DOF observation must carry unavailable-FK topology",
+    )
+    adapter = BodyHeightAdapter()
+    try:
+        config = default_config()
+        _assert_raises(
+            ModelTopologyError, adapter.observation_struct, observation16
+        )
+        _assert_raises(
+            ModelTopologyError, adapter.initialize,
+            observation16, 0.0, config, 0.42,
+        )
+        _assert_raises(
+            ModelTopologyError, adapter.update,
+            observation16, 0.0, config,
+        )
+    finally:
+        adapter.close()
+
+
+def test_real_16dof_model_rejected() -> None:
+    """在独立子进程中验证真实 16-DOF 模型，避免同进程多模型 Windows 慢路径。"""
+    result = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--check-16dof"],
+        cwd=ROOT, capture_output=True, text=True, timeout=300,
+    )
+    check(
+        result.returncode == 0,
+        f"real 16-DOF rejection subprocess failed ({result.returncode}): "
+        f"{result.stdout}\n{result.stderr}",
+    )
+
+
+def _fake_stat(run_id: str, *, passed=True, experiment_run_id="run-1") -> dict:
+    return {
+        "run_id": run_id,
+        "PASS": passed,
+        "experiment_run_id": experiment_run_id,
+        "commanded_offset_mm": 0.0,
+        "actual_steady_offset_mm": 0.0,
+        "steady_error_mm": 0.0,
+        "final_abs_mm": 0.0,
+        "peak_tilt_deg": 0.0,
+        "min_static_margin_mm": 193.0,
+        "support_rate_150_400": 1.0,
+        "checks": [],
+        "failures": [],
+    }
+
+
+def _fake_protection(*, experiment_run_id="run-1") -> dict:
+    return {
+        "experiment_run_id": experiment_run_id,
+        "scenarios": {
+            name: {"PASS": True} for name in EXPECTED_PROTECTION_IDS
+        },
+    }
+
+
+def test_acceptance_helpers() -> None:
+    # 方向：比较实际位移与指令，而不是比较误差方向；参考目标单独校验。
+    checks, failures = _direction_and_reference_checks(0.020, 19.0, 0.020)
+    by_name = {item["name"]: item for item in checks}
+    check(by_name["nonzero_direction"]["pass"] is True,
+          "19 mm actual rise must still be in the commanded +20 mm direction")
+    check(by_name["steady_reference_matches_command"]["pass"] is True,
+          "steady reference equal to command must pass")
+    check(not failures, "19 mm actual rise must not fail direction/reference checks")
+    checks, _ = _direction_and_reference_checks(0.020, 0.0, 0.0)
+    by_name = {item["name"]: item for item in checks}
+    check(by_name["steady_reference_matches_command"]["pass"] is False,
+          "zero reference cannot satisfy +20 mm command")
+    check(by_name["nonzero_direction"]["pass"] is False,
+          "zero actual displacement must fail direction")
+    checks, _ = _direction_and_reference_checks(0.020, -21.0, 0.020)
+    check({item["name"]: item for item in checks}["nonzero_direction"]["pass"] is False,
+          "opposite actual displacement must fail direction")
+    checks, _ = _direction_and_reference_checks(0.020, 22.0, 0.021)
+    check({item["name"]: item for item in checks}["steady_reference_matches_command"]["pass"] is False,
+          "reference deviating 1 mm from command must fail independent reference check")
+
+    # 失败轮位必须来自 mask 的真实位图，而不是固定 RR。
+    check(_leg_names_from_mask(0) == [], "zero mask maps to no legs")
+    check(_leg_names_from_mask(1) == ["FL"], "mask 1 maps FL")
+    check(_leg_names_from_mask(2) == ["FR"], "mask 2 maps FR")
+    check(_leg_names_from_mask(4) == ["RL"], "mask 4 maps RL")
+    check(_leg_names_from_mask(8) == ["RR"], "mask 8 maps RR")
+    check(_leg_names_from_mask(1 | 8) == ["FL", "RR"], "mask 9 maps FL/RR")
+    check(_leg_names_from_mask(15) == ["FL", "FR", "RL", "RR"], "mask 15 maps all")
+
+    run_id = "run-1"
+    good_stats = [_fake_stat(name) for name in EXPECTED_TRIAL_IDS]
+    good_protection = _fake_protection()
+    check(_height_trial_set_report(good_stats, run_id)["pass"] is True,
+          "complete unique five H trials must pass set check")
+    one_failed = [dict(stat) for stat in good_stats]
+    one_failed[3]["PASS"] = False
+    report = _height_trial_set_report(one_failed, run_id)
+    check(report["pass"] is False and report["failed"] == ["H04"],
+          "a single failed H trial must fail aggregate set check")
+    check(_height_trial_set_report(good_stats[:-1], run_id)["pass"] is False,
+          "missing H trial must fail aggregate set check")
+    duplicate = [dict(stat) for stat in good_stats[:4]] + [dict(good_stats[3])]
+    report = _height_trial_set_report(duplicate, run_id)
+    check(report["pass"] is False and "H04" in report["duplicates"]
+          and "H05" in report["missing"],
+          "duplicate H trial substituting for missing trial must fail")
+    wrong_run = [dict(stat) for stat in good_stats]
+    wrong_run[0]["experiment_run_id"] = "other-run"
+    check(_height_trial_set_report(wrong_run, run_id)["pass"] is False,
+          "H trial from another run must be rejected")
+
+    check(_protection_scenario_set_report(good_protection, run_id)["pass"] is True,
+          "complete protection set must pass")
+    missing_p = {"experiment_run_id": run_id, "scenarios": {
+        name: {"PASS": True} for name in EXPECTED_PROTECTION_IDS if name != "P04"
+    }}
+    check(_protection_scenario_set_report(missing_p, run_id)["pass"] is False,
+          "missing P04 must fail protection set")
+    failed_p = {"experiment_run_id": run_id, "scenarios": {
+        name: {"PASS": name != "P03"} for name in EXPECTED_PROTECTION_IDS
+    }}
+    check(_protection_scenario_set_report(failed_p, run_id)["pass"] is False,
+          "failed P03 must fail protection set")
+    extra_p = {"experiment_run_id": run_id, "scenarios": {
+        **{name: {"PASS": True} for name in EXPECTED_PROTECTION_IDS},
+        "P06": {"PASS": True},
+    }}
+    check(_protection_scenario_set_report(extra_p, run_id)["pass"] is False,
+          "unexpected protection case must fail set")
+    other_run_p = _fake_protection(experiment_run_id="other-run")
+    check(_protection_scenario_set_report(other_run_p, run_id)["pass"] is False,
+          "protection report from another run must be rejected")
+
+    build = ROOT / "build"
+    build.mkdir(exist_ok=True)
+    output_dir = build / f"d15_acceptance_test_{os.getpid()}"
+    output_dir.mkdir(exist_ok=True)
+    acceptance = build_acceptance_summary(
+        good_stats, good_protection, output_dir,
+        experiment_run_id=run_id, git_commit="commit-x",
+    )
+    check(acceptance["all_experiment_checks_pass"] is True,
+          "complete H/P sets must make experiment acceptance true")
+    acceptance = build_acceptance_summary(
+        one_failed, good_protection, output_dir,
+        experiment_run_id=run_id, git_commit="commit-x",
+    )
+    check(acceptance["all_experiment_checks_pass"] is False,
+          "one failed H trial must make experiment acceptance false")
+    acceptance = build_acceptance_summary(
+        duplicate, good_protection, output_dir,
+        experiment_run_id=run_id, git_commit="commit-x",
+    )
+    check(acceptance["all_experiment_checks_pass"] is False,
+          "duplicate/missing H trial must make experiment acceptance false")
+    acceptance = build_acceptance_summary(
+        good_stats, missing_p, output_dir,
+        experiment_run_id=run_id, git_commit="commit-x",
+    )
+    check(acceptance["all_experiment_checks_pass"] is False,
+          "missing protection case must make experiment acceptance false")
+    old_acceptance = build_acceptance_summary(
+        good_stats, good_protection, output_dir,
+        experiment_run_id="other-run", git_commit="commit-x",
+    )
+    check(old_acceptance["all_experiment_checks_pass"] is False,
+          "other-run H/P evidence must not pass current-run acceptance")
+    shutil.rmtree(output_dir, ignore_errors=True)
 
 
 def test_protection_dynamics() -> None:
@@ -122,6 +368,8 @@ def test_protection_dynamics() -> None:
     directory.mkdir(parents=True, exist_ok=True)
     try:
         summary = run_protection_scenarios(directory)
+        check(bool(summary.get("experiment_run_id")),
+              "protection run must carry an experiment_run_id")
         check(
             set(summary["scenarios"]) == {"P01", "P02", "P03", "P04", "P05"},
             "protection scenario set",
@@ -145,8 +393,14 @@ def test_protection_dynamics() -> None:
 
 
 if __name__ == "__main__":
+    if "--check-16dof" in sys.argv:
+        _check_real_16dof_rejected()
+        print("PASS real 16-DOF model rejected by D15 Python adapter")
+        raise SystemExit(0)
     # 先跑子进程隔离的动力学回归，再在本进程加载 libwheelleg_kinematics；
     # 避免父进程持有该 DLL 时子进程 Windows MuJoCo 模型编译变慢。
     test_protection_dynamics()
+    test_acceptance_helpers()
+    test_real_16dof_model_rejected()
     test_abi_and_validation()
-    print("PASS D15 Python ctypes/ABI validation and P01-P05 MuJoCo protection")
+    print("PASS D15 Python ABI/validation, acceptance sets and P01-P05 MuJoCo protection")

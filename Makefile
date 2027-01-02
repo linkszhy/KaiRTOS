@@ -105,5 +105,5 @@ wheelleg-body-height-test: $(WHEEL_LEG_BODY_HEIGHT_TEST) $(WHEEL_LEG_KINEMATICS_
 	@mkdir -p results/wheelleg_body_height
 	./$(WHEEL_LEG_BODY_HEIGHT_TEST) results/wheelleg_body_height/native_summary.json
 	$(PYTHON) tests/wheelleg_body_height_test.py
-wheelleg-body-height-experiment: $(WHEEL_LEG_KINEMATICS_LIB)
+wheelleg-body-height-experiment: $(WHEEL_LEG_KINEMATICS_LIB) $(WHEEL_LEG_BODY_HEIGHT_TEST)
 	$(PYTHON) -m hal.sim.wheelleg.body_height_experiments
