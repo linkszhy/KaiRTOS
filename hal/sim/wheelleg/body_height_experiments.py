@@ -1374,6 +1374,22 @@ def _native_report_trusted(
     )
 
 
+def _validate_protection_child_summary(
+    case_id: str,
+    report,
+    expected_run_id: str,
+) -> None:
+    """子报告先校验自身运行编号，再允许进入本次 P 场景汇总。"""
+    if not isinstance(report, dict):
+        raise RuntimeError(f"{case_id} protection child report is not an object")
+    reported_run_id = report.get("experiment_run_id")
+    if reported_run_id != expected_run_id:
+        raise RuntimeError(
+            f"{case_id} protection child report run id mismatch: "
+            f"expected {expected_run_id}, got {reported_run_id!r}"
+        )
+
+
 def build_acceptance_summary(
     stats: list[dict],
     protection_summary: dict | None,
@@ -1533,12 +1549,18 @@ def _log_line(handle, message: str) -> None:
     handle.flush()
 
 
-def run_all(output_dir: Path | None = None, *, run_protection: bool = True) -> dict:
+def run_all(
+    output_dir: Path | None = None,
+    *,
+    run_protection: bool = True,
+    experiment_run_id: str | None = None,
+) -> dict:
     directory = Path(output_dir or DEFAULT_OUTPUT)
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "figures").mkdir(exist_ok=True)
     (directory / "logs").mkdir(exist_ok=True)
-    experiment_run_id = _ensure_experiment_run_id()
+    # 每次 run_all 调用代表一次新的实验运行；只有显式传入同一标识才复用。
+    experiment_run_id = _set_experiment_run_id(experiment_run_id)
     # 本次运行开始即移除所有 D15 自有旧产物，失败时不会留下旧 PASS 报告。
     _clean_owned_artifacts(directory)
 
@@ -1775,6 +1797,7 @@ def run_p01(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows),
         "emergency_start_k": 160,
@@ -1845,6 +1868,7 @@ def run_p02_short(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows), "outage_k": outage_k,
     }
@@ -2008,6 +2032,7 @@ def run_p02_long(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows), "latched_at_k": latched_at,
         "recovered": recovered, "rearm_seen": rearm_seen,
@@ -2080,6 +2105,7 @@ def run_p03(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows), "rejections": rejections,
     }
@@ -2146,6 +2172,7 @@ def run_p04(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows), "reject_code": reject_code,
     }
@@ -2220,6 +2247,7 @@ def run_p05(output_dir: Path | None = None) -> dict:
     }]
     result = {
         "run_id": run_id, "rows": rows, "checks": checks,
+        "experiment_run_id": _ensure_experiment_run_id(),
         "PASS": all(check["pass"] for check in checks),
         "row_count": len(rows), "cycles": cycles,
     }
@@ -2279,7 +2307,9 @@ def run_protection_scenarios(output_dir: Path | None = None) -> dict:
         for case_id in case_ids
     }
     for case_id in case_ids:
-        loaded[case_id]["experiment_run_id"] = experiment_run_id
+        _validate_protection_child_summary(
+            case_id, loaded[case_id], experiment_run_id
+        )
     part_rows = {
         case_id: _read_csv(directory / f"protection_{case_id}.csv")
         for case_id in case_ids
@@ -2331,7 +2361,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    experiment_run_id = _set_experiment_run_id(args.run_id)
+    if args.run_id is not None:
+        _set_experiment_run_id(args.run_id)
     if args.trial is not None:
         offset = args.offset
         if offset is None:
@@ -2340,12 +2371,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(stat, ensure_ascii=False))
         return 0 if stat["PASS"] else 1
     if args.protection_only:
+        experiment_run_id = _set_experiment_run_id(args.run_id)
         summary = run_protection_scenarios(args.output)
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0 if _protection_scenario_set_report(
             summary, experiment_run_id
         )["pass"] else 1
     if args.protection_case is not None:
+        _set_experiment_run_id(args.run_id)
         directory = Path(args.output)
         directory.mkdir(parents=True, exist_ok=True)
         if args.protection_case == "P01":
@@ -2363,7 +2396,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({k: v for k, v in result.items() if k != "rows"},
                          ensure_ascii=False, indent=2))
         return 0 if result["PASS"] else 1
-    result = run_all(args.output)
+    result = run_all(args.output, experiment_run_id=args.run_id)
     print(json.dumps(result["acceptance"], ensure_ascii=False, indent=2))
     return 0 if result["acceptance"]["all_experiment_checks_pass"] else 1
 

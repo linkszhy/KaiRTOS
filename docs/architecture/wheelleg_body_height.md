@@ -59,7 +59,7 @@ a_peak = (10 sqrt(3) / 3) |h_g - h_s| / T^2
 
 - 轨迹段以 `TrajectorySegment` 的 Z 表示高度偏移，X/Y 为 0，使用任务的峰速 `0.05 m/s`、峰加速度 `0.20 m/s²` 与 FK 回差 `0.1 mm`。
 - 段内时间由外部控制时刻累计，不由墙钟驱动。每周期只从上次评估时刻推进增量；保护期间冻结段内时间。
-- 段内时间累计后、调用严格采样器前，若 `candidate_elapsed` 落在 `duration` 以下且差值不超过 `1024 × ε × max(1, |now|, |segment_tick|, duration, elapsed)` 的机器精度容差，则吸附到 `duration`。这消除多次浮点累计导致“理论 5 s 实际少若干 ULP”的误判；真实时间倒退仍由严格时钟检查拒绝，不额外多等一个控制周期。
+- 段内时间累计后、调用严格采样器前，若 `candidate_elapsed` 落在 `duration` 以下且差值不超过 `1024 × ε × max(1, duration, elapsed, planned_elapsed)` 的机器精度容差，则吸附到 `duration`。容差只随相对段内时间/段长增长，不随绝对控制时钟增长；长时间运行后“提前 1 ns”（1.8e9 s 处为可表示的大约 100 us）仍必须保持未完成。真实时间倒退仍由严格时钟检查拒绝，不额外多等一个控制周期。
 - `start(command, now_s, config)` 只在给定外部时刻锚定新段，不调用跟踪器、不推进物理或时间。
 - 指令序号语义：
   - 相同序号且 `height_offset_m`、`duration_s` 完全相同：幂等返回 `ok`，不重置当前段时间。
@@ -110,8 +110,9 @@ C ABI 版本独立为 `WHEEL_LEG_BODY_HEIGHT_ABI_VERSION = 1`，符号编入既�
   - 初始化冻结的 `p0` 与规划段内时间。
 - 入口：`abi_version`、`default_config`、`create/destroy`、`reset`、`reset_for_recovery`、`request_emergency_stop`、`initialize`、`start`、`update`、`status_name`。
 - 空指针、`observation.valid > 1`、错误拓扑、非有限值均有明确状态；`valid > 1` 进入观测故障保护而不是伪装普通有效帧。
-- Python `BodyHeightAdapter` 只做观测字段整理、ABI 调用与输出解码。`observation_struct` 保留普通数据转换接口的严格维度/有限性检查；`update` 捕获普通观测转换失败时构造 `valid=0` 的显式无效观测交给 C++，由跟踪器执行急停优先/观测保持，绝不吞掉异常后沿用上一帧运动指令。真实 16-DOF 参考模型（`wheel_fk_available=False`/`wheel_fk_profile=None`）及未知拓扑在适配层以 `ModelTopologyError` 明确拒绝。
+- Python `BodyHeightAdapter` 只做观测字段整理、ABI 调用与输出解码。`observation_struct` 保留普通数据转换接口的严格维度/有限性检查；`update` 遇到 `observation is None`、缺失属性或普通观测转换失败时构造 `valid=0` 的显式无效观测交给 C++，由跟踪器执行急停优先/观测保持，绝不吞掉异常后沿用上一帧运动指令。真实 16-DOF 参考模型（`wheel_fk_available=False`/`wheel_fk_profile=None`）及未知拓扑在适配层以 `ModelTopologyError` 明确拒绝。
 - Python 指令序号在写入 `uint64_t` 前严格检查整数类型和 `[0, 2^64-1]` 范围；负数、溢出、浮点或布尔值在进入 ABI 前以 `ValueError` 拒绝，不会回绕后阻塞后续正常序号。
+- `valid` 标志在写入 `uint32_t` 前严格检查整数类型和 `[0, 2^32-1]` 范围，禁止 `1.5` 截断、`inf`/`OverflowError` 和大整数 ctypes 回绕；控制循环收到非法标志时统一进入无效观测保护。
 - `body_height_experiments.py` 只做 MuJoCo 步进、动作写回、逐帧落盘、统计和 SVG。控制周期内不分配、不做文件 I/O、不读墙钟。
 
 ## 6. 仿真工况与实测结果
@@ -155,20 +156,20 @@ C ABI 版本独立为 `WHEEL_LEG_BODY_HEIGHT_ABI_VERSION = 1`，符号编入既�
 
 `height_trials.csv` 字段按组包括：实验运行标识/身份因果与状态、机身高度/速度/姿态/水平位移、八关节目标与实际角/角速度/力矩/跟踪误差、四轮目标速度、机体系目标与 FK 世界系轮心、IK 状态/迭代、失败轮位 `failed_leg_mask`、XZ 回差/Y 偏移、contact/support 位图、四轮支撑力/间隙、CoM 投影/静态裕度。数组顺序固定在列名中：轮位 FL/FR/RL/RR，关节髋/膝，单位见 `config.json`。
 
-每次 `run_all` 生成唯一 `experiment_run_id`，在开始前删除 D15 自有的旧汇总/分区/图/日志，再以同一运行标识和当前 `git HEAD` 重新运行原生回归、H01–H05 与 P01–P05；H/P 行、`config.json`、`height_summary.json` 与 `acceptance_summary.json` 都带该标识。`acceptance_summary.json` 只在 H01–H05 编号集合完整且唯一、每个 PASS 为真、P01–P05 编号集合完整且为真，且每项统计的 `experiment_run_id` 与本次运行一致时才把 `all_experiment_checks_pass` 置为真；原生报告还必须匹配本次运行和提交才采信 G 组结果。
+每次 `run_all` 调用生成新的唯一 `experiment_run_id`（只有显式传入同一标识才复用），在开始前删除 D15 自有的旧汇总/分区/图/日志，再以同一运行标识和当前 `git HEAD` 重新运行原生回归、H01–H05 与 P01–P05；H/P 行、每个 P 子报告、`config.json`、`height_summary.json` 与 `acceptance_summary.json` 都带该标识。父进程先校验每个 P 子报告原有的 `experiment_run_id` 与本次一致后才采信，禁止把旧子报告直接改写为当前编号。`acceptance_summary.json` 只在 H01–H05 编号集合完整且唯一、每个 PASS 为真、P01–P05 编号集合完整且为真，且每项统计的 `experiment_run_id` 与本次运行一致时才把 `all_experiment_checks_pass` 置为真；原生报告还必须匹配本次运行和提交才采信 G 组结果。
 
 六张 SVG 均由导出后的 `height_trials.csv` 重新读取绘制，保留原始逐帧折线，不替换异常点；图中标出静站/上升/保持/回零/恢复阶段及保护事件摘要。
 
 ## 7. 自动断言与故障回归
 
-### 7.1 G01–G16 原生/接口回归（288 个断言，全部 PASS）
+### 7.1 G01–G16 原生/接口回归（304 个断言，全部 PASS）
 
 | 编号 | 覆盖 |
 |---|---|
 | G01–G03 | 零/正/负偏移，零参考连续，升降方向正确，四腿独立基准 |
 | G04 | 四个不同起点连续起段，每段从上一个已提交端点开始 |
 | G05 | 五次轨迹起点、半程、终点的位置/解析速度/加速度 |
-| G06–G09 | NaN/Inf、非正时长、高度超限、峰速/峰加速度超限；旧目标不改变、不截断；G09 加入 1 s/5 s × 300 个起始时刻 × 整数帧/相对时钟共 1200 个终点扫描，并断言提前 1 ns 不会被吸附、精确终点不需额外等待一个周期 |
+| G06–G09 | NaN/Inf、非正时长、高度超限、峰速/峰加速度超限；旧目标不改变、不截断；G09 加入 1 s/5 s × 300 个起始时刻 × 整数帧/相对时钟共 1200 个终点扫描，并断言提前 1 ns 不会被吸附、精确终点不需额外等待一个周期；另覆盖 0/5000/86400/1.8e9 s 长时间运行，提前 1 ns/约 100 us 均不得变成 finished |
 | G10 | 16-DOF、主动髋外展、错误状态拓扑拒绝 |
 | G11 | 仅 RR 髋限位注入失败：失败轮位 RR、整组不提交、规划段冻结、须新序号重起 |
 | G12 | 人工收紧 FK 阈值注入：`fk_error_exceeded`、参考无效、段冻结 |
@@ -176,7 +177,7 @@ C ABI 版本独立为 `WHEEL_LEG_BODY_HEIGHT_ABI_VERSION = 1`，符号编入既�
 | G14 | 过期观测首次停车、连续 5 帧锁存、显式复位前持续 |
 | G15 | 同序同内容幂等、不重置时钟；同序冲突拒绝；终点不累计 |
 | G16 | 规划 reset 不解除急停/观测锁存；`reset_for_recovery` 后 rearm 限速返回 `ok` |
-| C ABI / Python | 空指针、默认配置、版本、结构映射、`valid>1` 进入观测保护；Python 端负/溢出序号拒绝、非法观测与急停叠加进入保护、真实 16-DOF 模型拒绝 |
+| C ABI / Python | 空指针、默认配置、版本、结构映射、`valid>1` 进入观测保护；Python 端负/溢出序号拒绝、`valid` 严格类型/范围、None/非法标志/NaN/非法维度与急停叠加进入保护、真实 16-DOF 模型拒绝 |
 
 原生测试入口：
 
@@ -220,8 +221,8 @@ powershell -ExecutionPolicy Bypass -File .\run_wheelleg_simulation_tests.ps1 -He
 
 ### 8.1 本机验证边界
 
-- **通过**：D15 原生 G01–G16/C ABI（288 断言，含 1200 个终点扫描场景）；D15 Python ABI/急停异常观测/16-DOF 拒绝/汇总集合与 P01–P05；D15 H01–H05 五组 2005 行与六张 SVG；`wheelleg_kinematics_test`、`wheelleg_trajectory_test`、`wheelleg_joint_tracking_test`、`wheelleg_support_geometry_test`、`wheelleg_velocity_test`、`wheelleg_controller_architecture_test` 原生可执行；`docs_test.py`、`wheelleg_model_test.py`、`wheelleg_sensor_noise_test.py`、`wheelleg_probe_test.py`、`wheelleg_trajectory_test.py`、`wheelleg_ik_lift_test.py`。
-- **干净临时构建**：在独立 `build/d15_clean_verify/` 目录从头编译 `libwheelleg_kinematics.dll` 与 D15 原生测试，288 断言通过；随后以该临时 DLL 通过 ctypes 加载 ABI v1 并完成 10 帧上升闭环冒烟。
+- **通过**：D15 原生 G01–G16/C ABI（304 断言，含 1200 个终点扫描场景和长绝对时钟提前量回归）；D15 Python ABI/None/非法 valid/急停异常观测/16-DOF 拒绝/汇总集合/连续 run_all 新编号与 P01–P05；D15 H01–H05 五组 2005 行与六张 SVG；`wheelleg_kinematics_test`、`wheelleg_trajectory_test`、`wheelleg_joint_tracking_test`、`wheelleg_support_geometry_test`、`wheelleg_velocity_test`、`wheelleg_controller_architecture_test` 原生可执行；`docs_test.py`、`wheelleg_model_test.py`、`wheelleg_sensor_noise_test.py`、`wheelleg_probe_test.py`、`wheelleg_trajectory_test.py`、`wheelleg_ik_lift_test.py`。
+- **干净临时构建**：在独立 `build/d15_clean_verify/` 目录从头编译 `libwheelleg_kinematics.dll` 与 D15 原生测试，304 断言通过；随后以该临时 DLL 通过 ctypes 加载 ABI v1 并完成 10 帧上升闭环冒烟。
 - **未完成**：`make -j2 check`（本机无 `make`）；`tests/system_test.py`（需要 Linux `build/kairtos` 与 `timing`，本机未构建）；完整 `run_wheelleg_simulation_tests.ps1 -Headless` 与其余历史 MuJoCo Python 用例（在本机既有 acceptance 用例处停滞）；Linux `Makefile` 目标未在本机执行。
 - 以上未完成项不应被解读为通过；D15 的核心代码、G/P 故障矩阵、H01–H05 实测和图表均有本次本地证据。
 

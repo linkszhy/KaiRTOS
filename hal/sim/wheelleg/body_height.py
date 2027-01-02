@@ -67,6 +67,19 @@ def _uint64_sequence(value) -> int:
     return int(sequence)
 
 
+def _valid_flag(value) -> int:
+    """严格校验 C ABI 的 uint32 valid 标志，禁止截断和 ctypes 回绕。"""
+    if isinstance(value, (bool, np.bool_)):
+        return 1 if bool(value) else 0
+    try:
+        flag = operator.index(value)
+    except TypeError as exc:
+        raise ValueError("valid must be a boolean or integer") from exc
+    if flag < 0 or flag > 0xFFFFFFFF:
+        raise ValueError("valid must be in [0, 2^32-1]")
+    return int(flag)
+
+
 _MISSING = object()
 
 
@@ -443,9 +456,7 @@ class BodyHeightAdapter:
             ValueError: 数组维度错误或有效帧含非有限必填值。
         """
         _validate_model_topology(observation)
-        valid_value = 1 if valid is True else 0 if valid is False else int(valid)
-        if valid_value < 0:
-            raise ValueError("valid must be a nonnegative integer")
+        valid_value = _valid_flag(valid)
         age_s = float(getattr(observation, "age_s", 0.0))
         if not math.isfinite(age_s):
             raise ValueError("observation.age_s must be finite")
@@ -590,20 +601,24 @@ class BodyHeightAdapter:
         valid: bool | int = True,
         check_finite: bool = True,
     ) -> tuple[int, dict]:
-        try:
-            raw = self.observation_struct(
-                observation, valid=valid, check_finite=check_finite
-            )
-        except ModelTopologyError:
-            raise
-        except (TypeError, ValueError) as error:
-            # 控制循环不能因传感器损坏而绕过 C++ 保护；构造明确的 valid=0
-            # 观测进入唯一跟踪器，由急停优先/观测保持路径给出安全动作。
-            # 禁止在这里吞掉异常后沿用上一帧运动指令。
-            self.last_observation_error = str(error)
+        if observation is None:
+            self.last_observation_error = "observation is None"
             raw = self._invalid_observation_struct()
         else:
-            self.last_observation_error = None
+            try:
+                raw = self.observation_struct(
+                    observation, valid=valid, check_finite=check_finite
+                )
+            except ModelTopologyError:
+                raise
+            except (AttributeError, OverflowError, TypeError, ValueError) as error:
+                # 控制循环不能因传感器损坏/缺失而绕过 C++ 保护；构造明确的
+                # valid=0 观测进入唯一跟踪器，由急停优先/观测保持路径给出安全动作。
+                # 禁止在这里吞掉异常后沿用上一帧运动指令。
+                self.last_observation_error = str(error)
+                raw = self._invalid_observation_struct()
+            else:
+                self.last_observation_error = None
         output = Output()
         status = int(self.lib.wheelleg_body_height_update(
             self.h, ctypes.byref(raw), float(now_s),

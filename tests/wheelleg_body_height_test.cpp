@@ -449,6 +449,40 @@ void test_g09_endpoint_roundoff() {
         check(exact == BodyHeightStatus::finished, "G09-ENDPOINT",
             "exact endpoint must finish without an extra cycle");
     }
+    // 长时间运行：容差不得随绝对时钟增长而把“提前 1 ns”吸附为 finished；
+    // 1.8e9 s 处仅验证可表示的大约 100 us 提前量。
+    const double clock_starts[] = {0.0, 5000.0, 86400.0, 1800000000.0};
+    for (double duration : {1.0, 5.0}) {
+        const int frames = static_cast<int>(std::llround(duration / 0.02));
+        for (double start : clock_starts) {
+            for (int early = 0; early < 2; ++early) {
+                BodyHeightController ctl{};
+                BodyHeightOutput out{};
+                initialize_default(ctl, robot, start, config);
+                ctl.start({1, 0.0, duration}, start, config);
+                update_at(ctl, robot, start, config, tracking, out);
+                BodyHeightStatus status = BodyHeightStatus::ok;
+                for (int k = 1; k <= frames; ++k) {
+                    double now = start + k * 0.02;
+                    if (early != 0 && k == frames) {
+                        const double margin = start > 1.0e6 ? 1.0e-4 : 1.0e-9;
+                        now = start + duration - margin;
+                    }
+                    status = update_at(ctl, robot, now, config, tracking, out);
+                }
+                char message[128]{};
+                std::snprintf(
+                    message, sizeof(message),
+                    "start=%.0f s duration=%.0f s %s endpoint", start,
+                    duration, early != 0 ? "early" : "exact");
+                check(
+                    early != 0
+                        ? status == BodyHeightStatus::ok
+                        : status == BodyHeightStatus::finished,
+                    "G09-ENDPOINT", message);
+            }
+        }
+    }
 }
 
 void test_g10_topology() {

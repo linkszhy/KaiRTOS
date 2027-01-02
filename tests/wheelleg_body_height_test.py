@@ -7,6 +7,8 @@ P01–P05 在独立临时目录和独立子进程中运行，避免 MuJoCo 模�
 from __future__ import annotations
 
 import ctypes
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -14,6 +16,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -28,6 +31,7 @@ from hal.sim.wheelleg.body_height import (  # noqa: E402
     ModelTopologyError,
     default_config,
 )
+import hal.sim.wheelleg.body_height_experiments as d15_experiments  # noqa: E402
 from hal.sim.wheelleg.body_height_experiments import (  # noqa: E402
     EXPECTED_PROTECTION_IDS,
     EXPECTED_TRIAL_IDS,
@@ -36,6 +40,7 @@ from hal.sim.wheelleg.body_height_experiments import (  # noqa: E402
     _leg_names_from_mask,
     _protection_scenario_set_report,
     _row_checks_for_trial,
+    _validate_protection_child_summary,
     build_acceptance_summary,
     run_protection_scenarios,
 )
@@ -114,15 +119,22 @@ def test_abi_and_validation() -> None:
         bad_nan = np.asarray(observation.leg_joint_positions_rad, dtype=np.float64).copy()
         bad_nan[1] = float("nan")
         invalid_observations = [
-            ("NaN leg encoder", replace(observation, leg_joint_positions_rad=bad_nan), 0.06),
+            ("NaN leg encoder", replace(observation, leg_joint_positions_rad=bad_nan), 0.06, True),
             ("wrong dimension", replace(
                 observation, leg_joint_positions_rad=np.zeros(11, dtype=np.float64)
-            ), 0.08),
-            ("NaN observation time", replace(observation, time_s=float("nan")), 0.10),
-            ("NaN control time", observation, float("nan")),
+            ), 0.08, True),
+            ("NaN observation time", replace(observation, time_s=float("nan")), 0.10, True),
+            ("NaN control time", observation, float("nan"), True),
+            ("observation is None", None, 0.12, True),
+            ("valid float 1.5", observation, 0.14, 1.5),
+            ("valid out of uint32", observation, 0.16, 4294967297),
+            ("valid infinite", observation, 0.18, float("inf")),
+            ("valid negative", observation, 0.20, -1),
         ]
-        for label, bad_observation, now_s in invalid_observations:
-            status, output = adapter.update(bad_observation, now_s, python_config)
+        for label, bad_observation, now_s, valid_flag in invalid_observations:
+            status, output = adapter.update(
+                bad_observation, now_s, python_config, valid=valid_flag
+            )
             check(status == 15 and output["status_name"] == "emergency_stop",
                   f"emergency must win for {label}")
             check(output["action_written"] and output["tracking"]["emergency_stop_latched"],
@@ -152,6 +164,11 @@ def test_abi_and_validation() -> None:
             ValueError, adapter.observation_struct,
             replace(observation, base_position_m=bad_base),
         )
+        for bad_valid in (1.5, -1, 2**32, 4294967297, float("inf"), "1"):
+            _assert_raises(
+                ValueError, adapter.observation_struct,
+                observation, valid=bad_valid,
+            )
         check(adapter.reset_for_recovery() == 0, "reset recovery code")
 
         # 无急停时非法观测也必须给出保护动作，而不是沿用上一帧运动指令。
@@ -177,6 +194,22 @@ def test_abi_and_validation() -> None:
               "illegal observation must not continue previous motion reference")
         check(bool(protected.get("observation_error")),
               "illegal observation fallback reason must be retained")
+        status, protected_none = adapter_invalid.update(
+            None, 0.04, python_config
+        )
+        check(status == 14 and protected_none["action_written"]
+              and not protected_none["reference_valid"],
+              "observation=None must enter C++ hold protection")
+        check(protected_none.get("observation_error") == "observation is None",
+              "observation=None reason must be retained")
+        status, protected_flag = adapter_invalid.update(
+            observation, 0.06, python_config, valid=1.5
+        )
+        check(status == 14 and protected_flag["action_written"]
+              and not protected_flag["reference_valid"],
+              "illegal valid flag must enter C++ hold protection")
+        check(bool(protected_flag.get("observation_error")),
+              "illegal valid flag reason must be retained")
     finally:
         adapter.close()
         adapter_invalid.close()
@@ -227,6 +260,7 @@ def _fake_stat(run_id: str, *, passed=True, experiment_run_id="run-1") -> dict:
         "run_id": run_id,
         "PASS": passed,
         "experiment_run_id": experiment_run_id,
+        "rows": 401,
         "commanded_offset_mm": 0.0,
         "actual_steady_offset_mm": 0.0,
         "steady_error_mm": 0.0,
@@ -356,6 +390,19 @@ def test_acceptance_helpers() -> None:
     other_run_p = _fake_protection(experiment_run_id="other-run")
     check(_protection_scenario_set_report(other_run_p, run_id)["pass"] is False,
           "protection report from another run must be rejected")
+    _validate_protection_child_summary(
+        "P01", {"experiment_run_id": run_id, "PASS": True}, run_id
+    )
+    for bad_report in (
+        None,
+        {},
+        {"experiment_run_id": "other-run", "PASS": True},
+        "not-a-dict",
+    ):
+        _assert_raises(
+            RuntimeError, _validate_protection_child_summary,
+            "P01", bad_report, run_id,
+        )
 
     build = ROOT / "build"
     build.mkdir(exist_ok=True)
@@ -393,6 +440,58 @@ def test_acceptance_helpers() -> None:
           "other-run H/P evidence must not pass current-run acceptance")
     shutil.rmtree(output_dir, ignore_errors=True)
 
+    # 同一 Python 进程连续调用 run_all() 必须产生不同的本次运行标识。
+    run_dir = build / f"d15_run_id_test_{os.getpid()}"
+    shutil.rmtree(run_dir, ignore_errors=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    def fake_native(directory, experiment_run_id, git_commit):
+        return {"ran": True, "returncode": 0}
+
+    def fake_height(run_id, offset, output_dir, experiment_run_id):
+        return _fake_stat(run_id, experiment_run_id=experiment_run_id)
+
+    def fake_protection_for_current_run(output_dir):
+        return _fake_protection(
+            experiment_run_id=d15_experiments._ensure_experiment_run_id()
+        )
+
+    try:
+        with mock.patch.object(
+            d15_experiments, "_run_native_test_for_run", side_effect=fake_native
+        ), mock.patch.object(
+            d15_experiments, "_run_height_subprocess", side_effect=fake_height
+        ), mock.patch.object(
+            d15_experiments, "merge_height_parts", return_value=[]
+        ), mock.patch.object(
+            d15_experiments, "generate_figures_from_csv", return_value=[]
+        ), mock.patch.object(
+            d15_experiments, "run_protection_scenarios",
+            side_effect=fake_protection_for_current_run,
+        ), mock.patch.object(
+            d15_experiments, "_git_metadata",
+            return_value={
+                "actual_head": "commit-x", "working_tree_status": "", "baseline": "x"
+            },
+        ):
+            with contextlib.redirect_stdout(io.StringIO()):
+                first = d15_experiments.run_all(run_dir)
+                second = d15_experiments.run_all(run_dir)
+        first_id = first["height_summary"]["experiment_run_id"]
+        second_id = second["height_summary"]["experiment_run_id"]
+        check(first_id != second_id,
+              "consecutive run_all() calls in one process must get new run ids")
+        check(first["acceptance"]["all_experiment_checks_pass"] is True
+              and second["acceptance"]["all_experiment_checks_pass"] is True,
+              "mocked complete runs must pass H/P set validation")
+        for result in (first, second):
+            check(all(
+                stat["experiment_run_id"] == result["height_summary"]["experiment_run_id"]
+                for stat in result["height_summary"]["trials"]
+            ), "H stats must be bound to the current run id")
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
 
 def test_protection_dynamics() -> None:
     build = ROOT / "build"
@@ -419,7 +518,11 @@ def test_protection_dynamics() -> None:
         for case_id in ("P01", "P02_short", "P02_long", "P03", "P04", "P05"):
             part = directory / f"protection_{case_id}_summary.json"
             check(part.is_file(), f"missing summary for {case_id}")
-            json.loads(part.read_text(encoding="utf-8"))
+            part_data = json.loads(part.read_text(encoding="utf-8"))
+            check(
+                part_data.get("experiment_run_id") == summary["experiment_run_id"],
+                f"{case_id} child summary must carry its own current run id",
+            )
         check((directory / "protection_trials.csv").is_file(),
               "protected trial CSV must be written")
     finally:

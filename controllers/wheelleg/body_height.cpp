@@ -661,9 +661,10 @@ BodyHeightStatus BodyHeightController::update(
                 skip_planning = true;
             } else {
                 candidate_elapsed = segment_planned_elapsed_ + tick_delta;
+                // 容差只随相对段内时间/段长增长，不随绝对控制时钟增长；
+                // 长时间运行后“提前 1 ns”仍必须保持未完成。
                 const double endpoint_scale = std::max({
-                    1.0, std::abs(now_s), std::abs(segment_tick_time_),
-                    duration_, candidate_elapsed,
+                    1.0, duration_, candidate_elapsed, segment_planned_elapsed_,
                 });
                 const double endpoint_tolerance =
                     kTrajectoryEndpointToleranceUlps *
