@@ -134,3 +134,5 @@ Windows DLL 链接必须使用 `-Wl,--exclude-all-symbols`；MinGW 默认导出 
 - 不要把旧 `velocity.hpp` 改写成新接口的薄壳；它必须保持 v0.1 数值，才能做旧新对照。
 - 12-DOF 只是取消主动髋外展；不能删除对应 link 的质量/惯量或把整机变轻。
 - 当前没有实现转向、运动学/动力学模型、LQR/MPC/RL 或真机 STM32/CAN；接口与数据字段已预留，但真实执行仍只有直线速度控制。
+
+D15：`body_height.hpp/cpp` 实现固定容量四腿协调、五次高度前馈、外部时钟与 IK/限位/独立 FK 回代事务，每周期只调用一次 `JointTrackingController::update`；`body_height_c_api.cpp` 与 `include/kairtos/wheelleg_body_height.h` 提供独立 ABI v1 并编入既有运动学库。急停/观测保护优先于普通参数校验，规划失败冻结该段并要求新序号重起，`reset` 不解除跟踪器锁存。详细状态机、G01–G16 与 H/P 回归见 [D15 架构文档](../../docs/architecture/wheelleg_body_height.md)。

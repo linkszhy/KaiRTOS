@@ -75,3 +75,4 @@ sequenceDiagram
 **下位机分支**　先验证离线报文和断联处理。若确需在 MCU 运行独立 RTOS，可用它负责本地快速环和故障保护。上位机和下位机约定一套命令有效期、状态回报和时钟映射，避免两边同时争用执行器。
 
 参考阅读可从 [Linux 调度概览](https://man7.org/linux/man-pages/man7/sched.7.html)、[OSTEP](https://pages.cs.wisc.edu/~remzi/OSTEP/) 和 [seL4 FAQ](https://docs.sel4.systems/projects/sel4/frequently-asked-questions.html) 开始。
+- [D15 自由机身高度控制与四腿协调运动](wheelleg_body_height.md)：C++接口、几何前馈、状态机/保护、H01–H05实测、P01–P05及六张图。

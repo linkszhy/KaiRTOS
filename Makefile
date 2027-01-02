@@ -41,7 +41,7 @@ paced: $(B)/kairtos
 	./$(B)/kairtos --paced
 timing: $(B)/timing
 	./$(B)/timing
-check: c-test all wheelleg-controller-test wheelleg-kinematics-test
+check: c-test all wheelleg-controller-test wheelleg-kinematics-test wheelleg-body-height-test
 	python3 tests/system_test.py
 	python3 tests/docs_test.py
 	$(PYTHON) tests/wheelleg_model_test.py
@@ -99,3 +99,11 @@ wheelleg-probe-experiment:
 	@if [ ! -f controllers/wheelleg/probe.cpp ] || [ ! -f hal/sim/wheelleg/probe_experiments.py ]; then echo "D13 private probe strategy/experiment driver is not present in this public checkout. This target requires the private workspace files; public terrain/sensor tests remain available via make wheelleg-probe-test and make check."; exit 1; fi
 	$(MAKE) $(PROBE_LIB)
 	$(PYTHON) -m hal.sim.wheelleg.probe_experiments
+
+.PHONY: wheelleg-body-height-test wheelleg-body-height-experiment
+wheelleg-body-height-test: $(WHEEL_LEG_BODY_HEIGHT_TEST) $(WHEEL_LEG_KINEMATICS_LIB)
+	@mkdir -p results/wheelleg_body_height
+	./$(WHEEL_LEG_BODY_HEIGHT_TEST) results/wheelleg_body_height/native_summary.json
+	$(PYTHON) tests/wheelleg_body_height_test.py
+wheelleg-body-height-experiment: $(WHEEL_LEG_KINEMATICS_LIB)
+	$(PYTHON) -m hal.sim.wheelleg.body_height_experiments

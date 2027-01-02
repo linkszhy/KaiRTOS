@@ -58,3 +58,5 @@ Windows 一键脚本调用 [wheelleg_venv.ps1](../wheelleg_venv.ps1) 检查 `.ve
 所有命令从项目根目录执行。
 
 D14公开传感器噪声回归：`tests/wheelleg_sensor_noise_test.py`覆盖N01–N15：N01关闭原对象一致/N02全std与零偏为0一致/N03同种子全一致/N04异种子不同/N05负std拒绝/N06NaN-Inf拒绝/N07不改原观测/N08同实验固定零偏不变/N09 10000次白噪声统计/N10 reset同种子重放且seed=None reset生成新随机流/N11逐16通道逐通道均值与std/N12通道间Pearson相关近0/N13非默认独立std配置逐通道校验/N14四轮与三轴异常长度或嵌套维度默认拒绝/N15 NaN与Inf默认拒绝且独立显式故障注入路径保留非有限原值；已加入make check。F1–F8窗口、周期对齐、45组配对噪声与科研报告在ignored research_private/和results中，不公开数据/结论。
+
+D15：`wheelleg_body_height_test.cpp` 覆盖 G01–G16、C ABI 与规划/跟踪双锁存，282 个断言全部通过；`wheelleg_body_height_test.py` 覆盖 ctypes/ABI 校验与 P01–P05 真实 MuJoCo 故障回归（每场景独立子进程），全部通过。`make wheelleg-body-height-test` 同时运行原生 C++、Python 故障回归并写 `results/wheelleg_body_height/native_summary.json`；`make wheelleg-body-height-experiment` 运行 H01–H05 五组 401 行实验、P01–P05 并生成六张 SVG。详见 [D15 架构文档](../docs/architecture/wheelleg_body_height.md)。

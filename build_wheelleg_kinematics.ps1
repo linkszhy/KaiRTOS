@@ -29,8 +29,8 @@ if ($null -eq $Compiler) {
     Stop-KinematicsBuild '未找到 g++。请安装 MinGW-w64 并把 g++ 加入 PATH。'
 }
 
-$OutputDirectory = Join-Path $PSScriptRoot 'build'
-$Library = Join-Path $OutputDirectory 'libwheelleg_kinematics.dll'
+$OutputDirectory = Join-Path -Path $PSScriptRoot -ChildPath 'build'
+$Library = Join-Path -Path $OutputDirectory -ChildPath 'libwheelleg_kinematics.dll'
 $Inputs = @(
     'controllers\wheelleg\kinematics.cpp',
     'controllers\wheelleg\kinematics_c_api.cpp',
@@ -38,10 +38,14 @@ $Inputs = @(
     'controllers\wheelleg\trajectory.cpp',
     'controllers\wheelleg\trajectory.hpp',
     'controllers\wheelleg\joint_tracking.cpp',
+    'controllers\wheelleg\joint_tracking_c_api.cpp',
     'controllers\wheelleg\joint_tracking.hpp',
     'controllers\wheelleg\support_geometry.cpp',
     'controllers\wheelleg\support_geometry.hpp',
     'controllers\wheelleg\support_geometry_c_api.cpp',
+    'controllers\wheelleg\body_height.cpp',
+    'controllers\wheelleg\body_height.hpp',
+    'controllers\wheelleg\body_height_c_api.cpp',
     'controllers\wheelleg\leg_geometry.hpp',
     'controllers\wheelleg\robot_config.hpp',
     'controllers\wheelleg\robot_topology.hpp',
@@ -49,7 +53,9 @@ $Inputs = @(
     'include\kairtos\wheelleg_kinematics.h',
     'include\kairtos\wheelleg_trajectory.h',
     'include\kairtos\wheelleg_joint_tracking.h',
+    'include\kairtos\wheelleg_controller.h',
     'include\kairtos\wheelleg_support_geometry.h',
+    'include\kairtos\wheelleg_body_height.h',
     'build_wheelleg_kinematics.ps1'
 )
 foreach ($InputPath in $Inputs) {
@@ -87,10 +93,13 @@ $CompilerArguments = @(
     'controllers\wheelleg\joint_tracking_c_api.cpp',
     'controllers\wheelleg\support_geometry.cpp',
     'controllers\wheelleg\support_geometry_c_api.cpp',
+    'controllers\wheelleg\body_height.cpp',
+    'controllers\wheelleg\body_height_c_api.cpp',
     '-lm', '-o', $Library
 )
-& $Compiler.Source @CompilerArguments
+Write-Host ('使用编译器：' + $Compiler.Path)
+& $Compiler.Path @CompilerArguments
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Library -PathType Leaf)) {
     Stop-KinematicsBuild '正运动学 g++ 编译或链接失败。'
 }
-Write-Host "构建完成：$Library" -ForegroundColor Green
+Write-Host ('构建完成：' + $Library) -ForegroundColor Green

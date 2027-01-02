@@ -142,3 +142,5 @@ KaiRTOS 目前处于软件原型阶段。运行时采用单线程非抢占式调
 ## 参与贡献
 
 欢迎通过 Issue 提交可复现的实验结果、故障案例或接口提案。提交代码前请运行 `make check`。涉及性能的改动，请附上测试平台、负载、参数和对照结果。详见[贡献指南](CONTRIBUTING.md)。
+
+D15 已在本地完成自由机身高度与四腿协调运动：C++ 五次轨迹/四腿 IK/独立 FK 回代/单一关节跟踪器、独立 C ABI v1、Python 仿真与实验、G01–G16 原生回归、P01–P05 动力学故障回归，以及 H01–H05 五组各 401 行实测和六张 SVG。实现说明与实测结果见 [D15 架构文档](docs/architecture/wheelleg_body_height.md)；构建验证命令为 `make wheelleg-body-height-test`、`make wheelleg-body-height-experiment` 和 `make -j2 check`。本轮仅完成 12-DOF 平地仿真，不包含 D16 高度外环，未推送远端。

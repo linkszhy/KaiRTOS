@@ -160,3 +160,5 @@ Day 7 由 `tests/wheelleg_joint_tracking_test.py` 验证：联合C++ JointTracki
 - 不要在 Windows MinGW DLL 中恢复默认全符号导出。`-Wl,--exclude-all-symbols` 只导出 `wheelleg_*` C ABI；否则 libstdc++ 静态符号会干扰同进程 MuJoCo 模型加载。C ABI 句柄也使用 `malloc + placement new`，不在控制周期调用全局 new/delete。
 - 不要把 `kp` 当成轮执行器的 `Kd`；它是外环车身速度比例增益。前馈 `target_vx / radius` 来自无滑动滚动 `v=Rω`。
 - 80 ms 名义仿真能保持直立不代表真机或所有路面安全；当前没有硬实时保证或实物验证。
+
+D15：`body_height.py` 是机身高度 C ABI ctypes 适配并复用既有运动学库；`body_height_experiments.py` 通过新增 C++ 接口运行 H01–H05 五组自由机身实验（各 401 行，共 2005 行）及 P01–P05 故障回归，生成 CSV、JSON 和六张 SVG，Python 不实现 IK 或高度控制。每个 MuJoCo 工况在独立子进程运行，避免模型资源跨工况滞留；运行时测试先构造 `WheelLegModel` 再加载运动学 DLL。详见 [D15 架构文档](../../../docs/architecture/wheelleg_body_height.md)。

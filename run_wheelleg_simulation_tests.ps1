@@ -127,6 +127,40 @@ if ($LASTEXITCODE -ne 0) {
     Stop-SimulationTest '正运动学 C++ 核心构建失败。'
 }
 
+# D15 原生回归：直接编译 C++/C ABI 测试并写机器可读报告。
+$D15ReportDirectory = Join-Path -Path $PSScriptRoot -ChildPath 'results\wheelleg_body_height'
+New-Item -ItemType Directory -Force -Path $D15ReportDirectory | Out-Null
+$D15Compiler = Get-Command 'g++' -ErrorAction SilentlyContinue
+if ($null -eq $D15Compiler) {
+    Stop-SimulationTest '未找到 g++，无法构建 D15 原生回归。'
+}
+$D15NativeExe = Join-Path -Path $PSScriptRoot -ChildPath 'build\wheelleg_body_height_test.exe'
+$D15CompilerArgs = @(
+    '-std=c++17', '-O2', '-g',
+    '-Wall', '-Wextra', '-Wpedantic', '-Werror',
+    '-Iinclude', '-I.',
+    'tests\wheelleg_body_height_test.cpp',
+    'controllers\wheelleg\kinematics.cpp',
+    'controllers\wheelleg\kinematics_c_api.cpp',
+    'controllers\wheelleg\trajectory.cpp',
+    'controllers\wheelleg\joint_tracking.cpp',
+    'controllers\wheelleg\joint_tracking_c_api.cpp',
+    'controllers\wheelleg\support_geometry.cpp',
+    'controllers\wheelleg\support_geometry_c_api.cpp',
+    'controllers\wheelleg\body_height.cpp',
+    'controllers\wheelleg\body_height_c_api.cpp',
+    '-lm', '-o', $D15NativeExe
+)
+Write-Host '正在构建 D15 机身高度原生回归（G01–G16 / C ABI）...'
+& $D15Compiler.Path @D15CompilerArgs
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $D15NativeExe -PathType Leaf)) {
+    Stop-SimulationTest 'D15 原生回归编译或链接失败。'
+}
+& $D15NativeExe (Join-Path -Path $D15ReportDirectory -ChildPath 'native_summary.json')
+if ($LASTEXITCODE -ne 0) {
+    Stop-SimulationTest 'D15 原生 G01–G16 回归失败。'
+}
+
 # 明确禁止 SKIP：任何测试脚本发现缺少依赖都必须返回非零，而不是绿色退出。
 $env:KAIRTOS_REQUIRE_SIM_DEPS = '1'
 
@@ -150,6 +184,13 @@ Invoke-PythonSuite -Title 'Day 7 关节跟踪与真实动力学：静态站立�
     -Arguments @('tests\wheelleg_joint_tracking_test.py')
 Invoke-PythonSuite -Title 'D12 整机接触力、质心、支撑多边形与静态稳定裕度' `
     -Arguments @('tests\wheelleg_support_test.py')
+Invoke-PythonSuite -Title 'D15 自由机身高度：C ABI / P01–P05 故障回归' `
+    -Arguments @('tests\wheelleg_body_height_test.py')
+Invoke-PythonSuite -Title 'D15 自由机身高度：H01–H05 五组实测、CSV 与六张 SVG' `
+    -Arguments @(
+        '-m', 'hal.sim.wheelleg.body_height_experiments',
+        '--output', 'results\wheelleg_body_height'
+    )
 Invoke-PythonSuite -Title '真实 MuJoCo 实验：固定 10 组 Phase-1 工况与验收' `
     -Arguments @(
         '-m', 'hal.sim.wheelleg.experiments',
